@@ -88,7 +88,12 @@ enum NVLayoutProbe {
              .cloudLada, .cloudLtx, .cloud4k, .cloudOther:
             return CoverStore.officialPosterAspect          // 147:200
         case .eutvb, .eutvbPack, .western, .eu4k, .kakaSub:
-            return VGScene.portraitAspect                   // 640:724
+            return VGScene.portraitAspect                   // 640×724
+        case .cloud115:
+            // 4.372/422：115 库原来落进 default 的 2:3。实测这一格缓存里的图
+            // 平均 0.884（官网竖版主图那一档），2:3 框把它左右各切掉一截，
+            // 421 报告里「平均裁掉 25% · 裁超 20% 的 15 张」就是这条。
+            return VGScene.portraitAspect
         default:
             return 2.0 / 3.0
         }
@@ -120,8 +125,18 @@ enum NVLayoutProbe {
                 continue
             }
             z.withImage += 1
-            let imgAR = px.width / px.height
-            z.imgARSum += Double(imgAR)
+            let rawAR = px.width / px.height
+            z.imgARSum += Double(rawAR)
+
+            // 4.372/422：日系那几格拿到的是官网「封面+封底」拼图（1.34~1.62），
+            // 渲染层（CoverImage.autoJacket）会按框高裁出**右半正面**再铺 ——
+            // 屏幕上根本不裁，可探针一直拿整张拼图的比例去比框，于是
+            // 421 报告里 LTXDA 合集写着「平均裁掉 42% · 最多 60%」，
+            // 那条是误报（那一区屏幕上跟别的日系卡一模一样）。
+            // 这里先按渲染层的真实结果折算，再算裁切。
+            let imgAR: CGFloat = (z.boxAR < 0.9 && rawAR > 1.30 && rawAR < 1.68)
+                ? CoverStore.officialPosterAspect
+                : rawAR
 
             // 框按这张图的比例摆的那几格（日系 147:200 / 欧美 640:724）：
             // 比例差不多的就是「整张铺进去、一个像素都不裁」，别记成一笔裁切。
@@ -203,7 +218,8 @@ enum NVLayoutProbe {
 /// 卡顿卡在哪个阶段、有多少卡根本拿不到封面地址。
 enum NVVerdict {
 
-    static func lines(maskRows: Int, maskTotal: Int, warmFinished: Bool, catalogReady: Bool,
+    static func lines(maskRows: Int, maskTotal: Int, warmFinished: Bool, maskComplete: Bool,
+                      catalogReady: Bool,
                       stalls: [NVStallHit],
                       zoneTops: [(title: String, seg: String, ms: Double, total: Double)],
                       coverNil: Int) -> [String] {
@@ -226,8 +242,13 @@ enum NVVerdict {
                     + "每个区都在逐条把 14 个专区重算一遍")
             }
         }
-        if !warmFinished {
-            add("预热没跑完（warmFinished=false）—— 自检量到的切区耗时里，有一部分是在替后台补课")
+        // 4.372/422：这两条以前只报一个 `warmFinished`，报告里就出现了
+        // 「位图表 24740/24745 建全了」+「预热没跑完」自相矛盾的两行 ——
+        // 建全和「这一轮结束」本来是两件事，现在分开说。
+        if !maskComplete {
+            add("位图表没建全（maskComplete=false）—— 缺的那些条目每切一次区都在现算 14 个专区")
+        } else if !warmFinished {
+            add("这一轮预热还没收尾 —— 表是全的，缺的只是厂牌/欧美场景那层缓存（只影响欧美区去重）")
         }
         if !catalogReady {
             add("官网总账还没就绪 —— 「欧美TVB」那一位没进表，该区仍走兜底匹配")

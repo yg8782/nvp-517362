@@ -109,19 +109,26 @@ final class NVSelfCheck: ObservableObject {
         NVSelfCheckProbe.shared.setPhase("准备：预热")
         t0 = CFAbsoluteTimeGetCurrent()
         let finalSnap = store.items
-        DispatchQueue.global(qos: .userInitiated).async { VideoItem.warmFacts(finalSnap) }
+        // 4.372/422：这里以前是 `warmFacts(finalSnap)` —— 一份**同步整份**预热，
+        // 开在 .userInitiated 上。而开机时 AppStore 已经起了一条分块预热（.background），
+        // 两条在同一个双核上同时跑：各自慢一倍，主线程抢不到 CPU，
+        // 于是「切区 4.9 秒、单次卡顿 9.3 秒」全被记到了界面头上。
+        //
+        // 现在只**推**那一条（token 换新，旧的自然作废），然后等它把位图表建完。
+        // 等的是 `maskComplete`（表全不全），不是 `warmFinished`（这一轮结束没结束）。
+        VideoItem.warmFactsInBackground(finalSnap)
         var waited = 0
-        // 4.370/420：上限从 12 秒提到 24 秒。预热现在不管官网总账就绪与否都会建表，
-        // 两万四千多条 × 13 个专区，老机器上要几秒；等不到的话下面量到的就是空表兜底，
-        // 数字会一直难看（而且不是真卡）。
-        while !VideoItem.warmFinished, waited < 96 {
+        // 阶段一只做 facts + 13 个专区的位图（厂牌那种贵的活已经挪到阶段二），
+        // 两万四千条在 A10X 上几秒就够。12 秒还没建完，就是真出问题了，
+        // 与其干等，不如把「没建完」如实写进报告。
+        while !VideoItem.maskComplete, waited < 48 {
             try? await Task.sleep(nanoseconds: 250_000_000)
             waited += 1
         }
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        try? await Task.sleep(nanoseconds: 300_000_000)
         let warmMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         prep.append(("预热", Int(warmMS.rounded())))
-        NVTrace.mark("selfcheck-prep", "预热 \(Int(warmMS.rounded()))ms · 等 \(waited * 250)ms")
+        NVTrace.mark("selfcheck-prep", "预热 \(Int(warmMS.rounded()))ms · 等 \(waited * 250)ms · 表\(VideoItem.maskComplete ? "全" : "缺")")
         #endif
 
         NVSelfCheckProbe.shared.setPhase("开量")
@@ -309,6 +316,7 @@ final class NVSelfCheck: ObservableObject {
         let verdict = NVVerdict.lines(maskRows: mask.rows,
                                       maskTotal: max(store.items.count, 1),
                                       warmFinished: mask.finished,
+                                      maskComplete: mask.complete,
                                       catalogReady: VixenGroupCatalog.shared.ready,
                                       stalls: stalls,
                                       zoneTops: zoneTops,
@@ -322,7 +330,8 @@ final class NVSelfCheck: ObservableObject {
         }
         out += "\n【内部状态】\n"
         out += "  位图表 \(mask.rows) 条 / 主片单 \(store.items.count) 条 · "
-        out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · 预热\(mask.finished ? "跑完了" : "没跑完")\n"
+        out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · "
+        out += "表\(mask.complete ? "建全了" : "没建全")\(mask.finished ? "" : " · 这一轮预热还没结束")\n"
         out += "  官网总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪（欧美TVB 走兜底匹配）")\n"
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
         out += "  最近一次失败：\(img.lastFail.isEmpty ? "无" : img.lastFail)\n"
@@ -567,10 +576,11 @@ extension AppStore {
         NVTrace.mark("selfcheck-sample", "灌了 \(items.count) 条")
 
         // 真机上这份「认厂牌 / 判 4K / 算去重键」的重活是在 mergeAll（后台）预热的，
-        // 自检这里也照同一个节奏在后台跑一遍，否则量出来的切区耗时会把
+        // 自检这里也照同一个节奏跑一遍，否则量出来的切区耗时会把
         // 后台本来该干的活算到主线程头上，越量越难看。
+        // 4.372/422：跟自检主体一样，只推**同一条**分块预热，不再另起一份同步的。
         let snapshot = items
-        DispatchQueue.global(qos: .userInitiated).async { VideoItem.warmFacts(snapshot) }
+        VideoItem.warmFactsInBackground(snapshot)
     }
 }
 #endif

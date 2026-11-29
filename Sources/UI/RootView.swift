@@ -1372,7 +1372,10 @@ struct RootView: View {
             // 以前这里不传（走 2:3），官网竖图 0.884 塞进 0.667 的框，左右各砍掉一截。
             let zoneAspect: CGFloat? = japanWideZone
                 ? CoverStore.officialPosterAspect
-                : (euZone ? VGScene.portraitAspect : nil)
+                : ((euZone || store.category == .cloud115) ? VGScene.portraitAspect : nil)
+            // 4.372/422：115 库也按 0.884 摆框。这一格缓存里的图平均就是 0.884
+            // （官网竖版主图那一档），以前落进 2:3，左右各切一截 ——
+            // 421 报告里「平均裁掉 25% · 裁超 20% 的 15 张」就是它。
             // 列宽也回到统一那一档：横版宽列宽配竖版海报，卡片会被拉得又扁又大。
             let columnWidth = cover.columnWidth
             let cols = max(2, Int((geo.size.width - 52 + gap) / columnWidth))

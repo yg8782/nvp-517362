@@ -74,6 +74,16 @@ final class NVSelfCheckProbe {
         lock.unlock()
     }
 
+    /// 自检正在跑。
+    ///
+    /// 4.372/422：给「厂牌预热」那一段让路用。预热是 .background，自检量的是主线程
+    /// 切区耗时 —— 后台那条再怎么低优先级也在抢同一个双核。自检期间它原地等着，
+    /// 量出来的数字才是界面的真实耗时，不是「跟预热抢 CPU 抢输了」。
+    var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active
+    }
+
     // MARK: - 落盘
 
     private func tick() {

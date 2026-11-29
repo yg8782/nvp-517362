@@ -174,7 +174,18 @@ struct VideoItem: Identifiable, Hashable {
     /// 切进欧美区就会空。凡是「表不是就绪后建的」，这一格一律现算。
     private static var maskHasCatalog = false
     /// 预热跑完了没有。自检要等它，不然量到的是冷缓存。
+    ///
+    /// 4.372/422：语义收窄成「这一轮预热结束了」—— 被掐断也算结束。
+    /// 「表建全没有」另看 `maskComplete`。混成一个的后果见那一位的注释。
     private(set) static var warmFinished = false
+    /// 位图表是不是**全部**条目都进去了。
+    ///
+    /// 4.372/422：以前只有 `warmFinished` 一个位，而它有两个含义：
+    /// ①这一轮跑完了 ②表是全的。计时探针醒来一掐（HeavyGuard），预热直接 return，
+    /// ①永远 false、②其实只做了一半 —— 于是 `inZone` 每遇到表里没有的条目
+    /// 就去算「14 个专区全量」，主线程上一条两百来微秒，几千条就是几秒。
+    /// 现在分开：没建全就只算当前这一个区（便宜），建全了才算全量并写回。
+    private(set) static var maskComplete = false
     /// 每条的 facts（身份 / 4K / 中字）算完没有。
     ///
     /// 跟 `warmFinished` 分开（4.328/377）：facts 不依赖官网总账，总账没就绪也能先算；
@@ -184,11 +195,11 @@ struct VideoItem: Identifiable, Hashable {
     /// 自检用：位图表建了多少条 / 建的时候总账就绪没有。
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
     /// 报告里没这一行，就只能看着各区毫秒数干猜。
-    static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool) {
+    static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool, complete: Bool) {
         maskLock.lock()
         let n = maskCache.count
         maskLock.unlock()
-        return (n, warmFinished, maskHasCatalog)
+        return (n, warmFinished, maskHasCatalog, maskComplete)
     }
 
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
@@ -206,13 +217,16 @@ struct VideoItem: Identifiable, Hashable {
             return mask & c.bit != 0
         }
 
-        // 预热还没跑完（刚启动、片单刚落地那一瞬）：**只算当前这一个区**就返回。
+        // 预热还没建全（刚启动、片单刚落地那一瞬）：**只算当前这一个区**就返回。
         //
         // 以前这里不分场合，一口气把 14 个区全算一遍再写回。首屏一屏三千张卡，
         // 那就是四万次 matches（里面还要认厂牌、查官网总账），老 iPad 上
         // 直接按死几秒 —— 「打开就点不动、滑不动」有它一大份。
         // 预热是分块边跑边写回的，等多跑几块，这里就自然全是查表了。
-        if !Self.warmFinished {
+        //
+        // 4.372/422：判断从 `warmFinished` 换成 `maskComplete`。前者被掐断时
+        // 永远是 false，于是「还没建全」被当成「表是全的」，每条 miss 都算 14 遍。
+        if !Self.maskComplete {
             return c.matches(self, favorites: favorites)
         }
 
@@ -273,8 +287,18 @@ struct VideoItem: Identifiable, Hashable {
 
     /// 后台预热：把重活提前在后台算完，主线程切区时就只剩查表。
     /// 由 `AppStore.mergeAll`（本来就在后台线程）调，界面完全感觉不到。
+    ///
+    /// 4.372/422：**只建位图表**。厂牌 / 严格厂牌（要对着官网总账逐场比）挪到
+    /// `warmStudios` 去慢慢补 —— 它们在阶段一里，等于让「切区能不能查表」
+    /// 这件事被几万次字符串+总账比对拖着。421 的「预热没跑完」就是这么来的。
     static func warmFacts(_ list: [VideoItem]) {
+        // 先把在跑的那条分块预热作废，再自己建。
+        // 421 报告里两条预热是同时在跑的（自检这条 + 开机那条），
+        // 双核被占满，主线程切区只能排队等 CPU。
+        let token = nextWarmToken()
         Self.warmFinished = false
+        Self.maskComplete = false
+        Self.factsWarmed = false
         // 4.370/420：这里以前是 `guard VixenGroupCatalog.shared.ready else { return }`。
         //
         // 官网总账是开机后异步读的，而自检（以及冷启动头几秒）的预热正好撞在它前面：
@@ -293,32 +317,62 @@ struct VideoItem: Identifiable, Hashable {
             warmIdx += 1
             if warmIdx % 512 == 0 { NVStage.tick("预热·位图表 \(warmIdx)/\(list.count)") }
             _ = it.facts
-            // 欧美区去重那一步的「厂牌 / 日期 / 词表」也是正则，这里预热进全局缓存，
-            // 切区时 AppStore 那边就只查表（自检里「去重·解析 909ms」就是它没命中）。
-            _ = WesternScene.info(it.displayTitle)
-            if catalogReady {
-                // 厂牌要对着官网总账逐场比，认一次记一次。
-                // 总账没就绪时先不算：那会儿算出来的是「片名开头」占位，
-                // 存进缓存也没用（stamp 里带 ready，就绪后照样重算）。
-                _ = it.studio
-                _ = it.strictStudio
-            }
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
                 if c == .eutvb && !catalogReady { continue }
                 if c.matches(it, favorites: []) { m |= c.bit }
             }
             masks[it.id] = m
+            if warmIdx % 2048 == 0, !warmIsCurrent(token) { return }
         }
         Self.maskLock.lock()
         Self.maskCache = masks
         Self.maskHasCatalog = catalogReady
         Self.maskLock.unlock()
+        Self.maskComplete = true
         Self.warmFinished = true
+        Self.factsWarmed = true
         // 索菲娅那一格是「独立页面」，挑片要全库逐条认她的名字（两万四千条字符串）；
         // 主线程第一次算就是自检里那 3.7 秒。预热阶段顺手把结果备好，
         // 切进去时 pickCached 的 key 一致，直接命中。
         _ = SophiaVault.pickCached(from: list)
+        // 厂牌预热排在后面：它慢，但慢了只影响欧美区那一步去重，不影响切区能不能查表。
+        warmStudios(list, token: token, catalogReady: catalogReady)
+    }
+
+    /// 阶段二：把「厂牌 / 严格厂牌 / 欧美场景」这些去重时要用的解析结果备进缓存。
+    ///
+    /// 4.372/422：从 `warmFacts` 里拆出来的。它们在阶段一里每条约要几百微秒
+    /// （`strictStudio` 要对着官网总账逐场比），两万四千条就是十几秒 ——
+    /// 位图表早就建完了，`warmFinished` 却要等它们，报告里就永远「预热没跑完」。
+    static func warmStudios(_ list: [VideoItem], token: UInt64, catalogReady: Bool) {
+        DispatchQueue.global(qos: .background).async {
+            let chunk = 240
+            var i = 0
+            var yielded = 0
+            while i < list.count {
+                // 这一段可以掐：掐了只影响欧美区去重那一步，不影响任何区切过去查表。
+                if !Self.warmIsCurrent(token) || HeavyGuard.aborted { return }
+                // 4.372/422：自检在跑就让路。自检量的是主线程切区耗时，
+                // 后台这条再低优先级也在抢同一个双核，量出来的就不是界面的真实数字了。
+                // 最多让 90 秒（自检一般 30 秒内结束），过后照常跑。
+                if NVSelfCheckProbe.shared.isRunning, yielded < 360 {
+                    yielded += 1
+                    Thread.sleep(forTimeInterval: 0.25)
+                    continue
+                }
+                let end = min(i + chunk, list.count)
+                for it in list[i..<end] {
+                    _ = WesternScene.info(it.displayTitle)
+                    if catalogReady {
+                        _ = it.studio
+                        _ = it.strictStudio
+                    }
+                }
+                i = end
+                if i < list.count { Thread.sleep(forTimeInterval: 0.03) }
+            }
+        }
     }
 
     /// 预热代数：后一轮一起来，前一轮就作废（片单连着变的时候别让旧的盖新的）。
@@ -346,6 +400,7 @@ struct VideoItem: Identifiable, Hashable {
         guard !list.isEmpty else { return }
         let token = nextWarmToken()
         Self.warmFinished = false
+        Self.maskComplete = false
         Self.factsWarmed = false
         // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
         // 以前 .utility + 每块只歇 6ms，等于跟主线程抢一半 CPU，
@@ -359,20 +414,19 @@ struct VideoItem: Identifiable, Hashable {
             let chunk = 240
             var i = 0
             while i < list.count {
-                // 闸一拉（主线程被按住过）就别再算了：这时候少预热一点无所谓，
-                // 界面点得动才是第一位的。
-                if !Self.warmIsCurrent(token) || HeavyGuard.aborted { return }
+                // 4.372/422：这一段**不再看 HeavyGuard.aborted**。
+                //
+                // 以前闸一拉就直接 return，等于「系统觉得你卡，就把正在解卡的那件事停掉」：
+                // 表建到一半、warmFinished 永远 false，之后每个区切过去都在现算 14 个区。
+                // 421 的 Jasna 4.9 秒、9341ms 卡顿，一半是这个死循环。
+                // 现在只有「这一轮被新一轮顶掉」才退出；GC 压力靠 .background + 每块歇
+                // 一口气来控制，不再整段自杀。
+                if !Self.warmIsCurrent(token) { return }
                 let end = min(i + chunk, list.count)
                 var part: [String: UInt64] = [:]
-                if catalogReady { part.reserveCapacity(end - i) }
+                part.reserveCapacity(end - i)
                 for it in list[i..<end] {
                     _ = it.facts
-                    // 同上：欧美区去重要在切区那一刻认一万三千条厂牌/日期，先在这儿算掉
-                    _ = WesternScene.info(it.displayTitle)
-                    if catalogReady {
-                        _ = it.studio
-                        _ = it.strictStudio
-                    }
                     var m: UInt64 = 0
                     for c in VaultCategory.allCases where c != .favorite {
                         // 4.370/420：总账没就绪时不再整块跳过，只空出「欧美TVB」这一位。
@@ -406,6 +460,7 @@ struct VideoItem: Identifiable, Hashable {
             // 4.370/420：总账没就绪也把「预热完成」放出去 —— 13 个区的位图已经齐了，
             // 只差「欧美TVB」那一位，那个由 readyNote 后的重建补。
             // 不置这一位的话，界面永远走单区兜底，看到的内容对、但每次切区都在现算。
+            Self.maskComplete = true
             Self.warmFinished = true
             // 索菲娅那一格是独立页面：挑片要全库逐条认她的名字，主线程第一次算
             // 就是自检里那 3.7 秒。放在 .background 上顺手备好，切进去直接命中。
@@ -415,6 +470,10 @@ struct VideoItem: Identifiable, Hashable {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .nvWarmDone, object: nil)
             }
+            // 4.372/422：厂牌 / 欧美场景排在这儿 —— 它慢，但慢了只影响欧美区那一步去重，
+            // 不影响「切区能不能查表」。以前它挤在阶段一里，位图表早建完了却迟迟不报完成，
+            // 报告里就是「位图表 24740/24745 建全了、但预热没跑完」这种自相矛盾的行。
+            Self.warmStudios(list, token: token, catalogReady: catalogReady)
         }
     }
 
