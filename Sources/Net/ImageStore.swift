@@ -245,6 +245,23 @@ final class ImageStore {
     /// 只读不写：删文件走面板那条路（它自己按文件删，删完再叫这里丢内存）。
     var diskCacheDirectory: URL { dir }
 
+    /// 磁盘缓存里这张图的**像素尺寸**，只读文件头，不解码整张。
+    ///
+    /// 自检要算「这张图塞进这个框会裁掉多少 / 会不会糊」——那是纯几何，
+    /// 但前提是知道图有多大。真去 `cached()` 会把几十张图全解进内存（自检自己就把机器压垮），
+    /// 所以这里只拿 ImageIO 的头部元数据，一张几百微秒。
+    /// 没缓存过就返回 nil（报告里记成「缓存里没有」，不冒充「没问题」）。
+    func cachedPixelSize(_ url: URL) -> CGSize? {
+        let file = dir.appendingPathComponent(hashKey(url.absoluteString) + ".img")
+        guard FileManager.default.fileExists(atPath: file.path),
+              let src = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else { return nil }
+        return CGSize(width: w, height: h)
+    }
+
     /// **只查内存**，绝不读盘、绝不解码。
     ///
     /// 4.329/378 这一条是「进去就卡死」的真正病根：

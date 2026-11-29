@@ -181,6 +181,16 @@ struct VideoItem: Identifiable, Hashable {
     /// 去重只要能读 facts 就能走完整版，不用跟着总账一起等。
     private(set) static var factsWarmed = false
 
+    /// 自检用：位图表建了多少条 / 建的时候总账就绪没有。
+    /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
+    /// 报告里没这一行，就只能看着各区毫秒数干猜。
+    static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool) {
+        maskLock.lock()
+        let n = maskCache.count
+        maskLock.unlock()
+        return (n, warmFinished, maskHasCatalog)
+    }
+
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
     func inZone(_ c: VaultCategory, favorites: Set<String>) -> Bool {
         if c == .favorite { return favorites.contains(id) }
@@ -277,7 +287,11 @@ struct VideoItem: Identifiable, Hashable {
         let catalogReady = VixenGroupCatalog.shared.ready
         var masks: [String: UInt64] = [:]
         masks.reserveCapacity(list.count)
+        var warmIdx = 0
         for it in list {
+            // 卡在预热里要知道走到第几条了：两万多条，卡在开头和卡在末尾是两种病
+            warmIdx += 1
+            if warmIdx % 512 == 0 { NVStage.tick("预热·位图表 \(warmIdx)/\(list.count)") }
             _ = it.facts
             // 欧美区去重那一步的「厂牌 / 日期 / 词表」也是正则，这里预热进全局缓存，
             // 切区时 AppStore 那边就只查表（自检里「去重·解析 909ms」就是它没命中）。

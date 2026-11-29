@@ -27,7 +27,7 @@ final class NVSelfCheck: ObservableObject {
 
     private init() {}
 
-    private var stalls: [(ms: Double, at: Double, zone: String)] { NVStallWatcher.shared.stalls }
+    private var stalls: [NVStallHit] { NVStallWatcher.shared.stalls }
 
     /// 真机带 `-nvSelfCheck` 才跑；模拟器里默认就跑（那条流水线本来就是用来验的）。
     static var autoOnLaunch: Bool {
@@ -60,12 +60,17 @@ final class NVSelfCheck: ObservableObject {
         var zones: [[String: Any]] = []
         var lines: [String] = []
         var sampleLines: [String] = []
+        var geoLines: [String] = []
+        var geoDict: [[String: Any]] = []
+        var zoneTops: [(title: String, seg: String, ms: Double, total: Double)] = []
+        var coverNilTotal = 0
 
         // 黑匣子先起来：之后主线程不管被什么占住，它都照旧每 5 秒把「当前阶段」写进
         // Documents/nv-selfcheck-progress.json。上一轮连挂两次，就是报告只在最后写，
         // 一卡就一份都拿不到，云端只看到「应用没跑自检」。
         NVSelfCheckProbe.shared.start()
         NVSelfCheckProbe.shared.setPhase("开始")
+        NVStage.reset()
 
         // 一开跑就先落一份（哪怕还是空的）：云端至少能确认「自检真的起来了」。
         Self.writePartial(version: Self.versionText, began: began,
@@ -139,6 +144,7 @@ final class NVSelfCheck: ObservableObject {
             // 卡顿探针记下来的这一刻在哪个区：报告里「2845ms@4.6s」这种
             // 光看秒数根本不知道是谁按住的，带上区名才有用。
             NVStallWatcher.shared.currentZone = cat.title
+            NVStage.enter("切区 \(cat.title)")
             let t0 = CFAbsoluteTimeGetCurrent()
             store.category = cat
             var list = store.visibleList
@@ -213,6 +219,23 @@ final class NVSelfCheck: ObservableObject {
             for it in list.prefix(60) {
                 if store.coverURL(for: it) != nil { withURL += 1 } else { nilURL += 1 }
             }
+            coverNilTotal += nilURL
+
+            // 封面几何：卡框是代码里定死的比例，图的真实像素在磁盘缓存文件头里。
+            // 两者一比就能说出「裁掉多少 / 会不会糊」，不用把界面画出来，也不用截图。
+            let geo = NVLayoutProbe.sample(category: cat, section: store.section, list: list,
+                                           coverURL: { store.coverURL(for: $0) })
+            geoLines.append(NVLayoutProbe.line(title: cat.title, geo))
+            var geoRow = NVLayoutProbe.dict(geo)
+            geoRow["zone"] = cat.title
+            geoDict.append(geoRow)
+
+            // 这一区耗时里最贵的那一段：报告顶部「主因」就靠它点名
+            let topSeg = NVPerf.topSegment
+            let segTotal = NVPerf.totalMS
+            if topSeg.ms > 0, segTotal > 0 {
+                zoneTops.append((cat.title, topSeg.key, topSeg.ms, segTotal))
+            }
 
             // 卡片上到底显示的是哪串字：有番号就是番号，没有就退回片名。
             // 「番号错了」这种事光看数字判断不了，得看它跟片名的对应关系。
@@ -235,6 +258,9 @@ final class NVSelfCheck: ObservableObject {
                           "coverNil": nilURL,
                           "noCode": noCode,
                           "perf": NVPerf.line,
+                          "topSeg": topSeg.key,
+                          "topSegMs": Int(topSeg.ms.rounded()),
+                          "topSegShare": segTotal > 0 ? topSeg.ms / segTotal : 0,
                           "pageNote": pageNote,
                           "sample": samples])
             lines.append("\(cat.title)：\(list.count) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
@@ -251,13 +277,24 @@ final class NVSelfCheck: ObservableObject {
 
         try? await Task.sleep(nanoseconds: 400_000_000)
         stopWatch()
+        NVStage.reset()
 
         // 汇总
         let img = ImageDiag.shared.summary
         let kinds = img.kinds.prefix(4).map { "\($0.0)×\($0.1)" }.joined(separator: " / ")
         let slow = stalls.sorted { $0.ms > $1.ms }.prefix(5)
         let stallText = slow.isEmpty ? "没有超过 300ms 的卡顿"
-            : slow.map { String(format: "%.0fms@%.1fs", $0.ms, $0.at) + ($0.zone.isEmpty ? "" : "（\($0.zone)）") }.joined(separator: "、")
+            : slow.map { hit -> String in
+                var s = String(format: "%.0fms@%.1fs", hit.ms, hit.at)
+                if !hit.zone.isEmpty { s += "（\(hit.zone)）" }
+                if hit.stage != "-" && !hit.stage.isEmpty {
+                    s += " ← \(hit.stage)"
+                    if hit.heldMS > 300 { s += "·已 \(Int(hit.heldMS.rounded()))ms" }
+                } else {
+                    s += " ← 无打点"
+                }
+                return s
+            }.joined(separator: "、")
 
         var out = ""
         out += "夜匣自检 · \(Self.versionText)\n"
@@ -266,8 +303,27 @@ final class NVSelfCheck: ObservableObject {
         if !prep.isEmpty {
             out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
         }
+        // 报告最上面先给结论：位图表建全没有、一区的耗时花在哪段、卡在哪个阶段。
+        // 用户只发报告也要能定案，就不能让读报告的人再从二十行数字里自己推。
+        let mask = VideoItem.maskStats
+        let verdict = NVVerdict.lines(maskRows: mask.rows,
+                                      maskTotal: max(store.items.count, 1),
+                                      warmFinished: mask.finished,
+                                      catalogReady: VixenGroupCatalog.shared.ready,
+                                      stalls: stalls,
+                                      zoneTops: zoneTops,
+                                      coverNil: coverNilTotal)
+        out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
+        if !geoLines.isEmpty {
+            out += "\n【封面几何】（卡框比例 vs 缓存里图片的实际像素，不用截图）\n"
+            out += geoLines.map { "  " + $0 }.joined(separator: "\n") + "\n"
+        }
+        out += "\n【内部状态】\n"
+        out += "  位图表 \(mask.rows) 条 / 主片单 \(store.items.count) 条 · "
+        out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · 预热\(mask.finished ? "跑完了" : "没跑完")\n"
+        out += "  官网总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪（欧美TVB 走兜底匹配）")\n"
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
         out += "  最近一次失败：\(img.lastFail.isEmpty ? "无" : img.lastFail)\n"
         out += "\n【115 截帧】\(CloudFrameQueue.shared.statsLine)\n"
@@ -297,8 +353,14 @@ final class NVSelfCheck: ObservableObject {
             "seconds": Int(Date().timeIntervalSince(began)),
             "items": store.items.count,
             "prep": prep.map { ["step": $0.0, "ms": $0.1] },
-            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10), "zone": $0.zone] as [String: Any] },
+            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10),
+                                    "zone": $0.zone, "stage": $0.stage,
+                                    "stageHeldMs": Int($0.heldMS.rounded())] as [String: Any] },
             "zones": zones,
+            "verdict": verdict,
+            "geometry": geoDict,
+            "mask": ["rows": mask.rows, "total": store.items.count,
+                     "finished": mask.finished, "hasCatalog": mask.hasCatalog],
             "images": ["hits": img.hits,
                        "misses": img.misses,
                        "lastFail": img.lastFail,
@@ -348,11 +410,21 @@ final class NVSelfCheck: ObservableObject {
     /// 跑到一半就先写一份：让「卡住了」也能留下证据。
     private static func writePartial(version: String, began: Date,
                                      zones: [[String: Any]], lines: [String],
-                                     stalls: [(ms: Double, at: Double, zone: String)],
+                                     stalls: [NVStallHit],
                                      items: Int, prep: [(String, Int)]) {
         let slow = stalls.sorted { $0.ms > $1.ms }.prefix(5)
         let stallText = slow.isEmpty ? "暂无超过 300ms 的卡顿"
-            : slow.map { String(format: "%.0fms@%.1fs", $0.ms, $0.at) + ($0.zone.isEmpty ? "" : "（\($0.zone)）") }.joined(separator: "、")
+            : slow.map { hit -> String in
+                var s = String(format: "%.0fms@%.1fs", hit.ms, hit.at)
+                if !hit.zone.isEmpty { s += "（\(hit.zone)）" }
+                if hit.stage != "-" && !hit.stage.isEmpty {
+                    s += " ← \(hit.stage)"
+                    if hit.heldMS > 300 { s += "·已 \(Int(hit.heldMS.rounded()))ms" }
+                } else {
+                    s += " ← 无打点"
+                }
+                return s
+            }.joined(separator: "、")
         var out = ""
         out += "夜匣自检 · \(version)（进行中）\n"
         out += "触发 · \(dateText(began)) · 已跑 \(Int(Date().timeIntervalSince(began))) 秒\n"
@@ -370,7 +442,9 @@ final class NVSelfCheck: ObservableObject {
             "seconds": Int(Date().timeIntervalSince(began)),
             "items": items,
             "prep": prep.map { ["step": $0.0, "ms": $0.1] },
-            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10), "zone": $0.zone] as [String: Any] },
+            "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10),
+                                    "zone": $0.zone, "stage": $0.stage,
+                                    "stageHeldMs": Int($0.heldMS.rounded())] as [String: Any] },
             "zones": zones,
             "text": out
         ]
@@ -404,6 +478,19 @@ final class NVSelfCheck: ObservableObject {
 }
 
 
+/// 一次主线程卡顿。
+///
+/// 只记「卡了多久、在哪个区」不够 —— 4.369 那轮就是靠人从别的数字倒推才找出
+/// 「表没建起来」这件事。`stage` 是卡住那一刻主线程**正在做的那一步**
+/// （由 NVStage 在贵函数入口打点），`heldMS` 是进这一步之后已经过了多久。
+struct NVStallHit {
+    let ms: Double
+    let at: Double
+    let zone: String
+    let stage: String
+    let heldMS: Double
+}
+
 /// 主线程卡顿探针。
 ///
 /// 一个 100ms 的定时器挂在主 runloop 的 common 模式上（滚动时也走）。
@@ -412,7 +499,7 @@ final class NVSelfCheck: ObservableObject {
 final class NVStallWatcher {
     static let shared = NVStallWatcher()
 
-    private(set) var stalls: [(ms: Double, at: Double, zone: String)] = []
+    private(set) var stalls: [NVStallHit] = []
     /// 自检正在量哪个区：卡顿记下来时带上它，报告里才分得清是谁按住的
     var currentZone: String = ""
     private var timer: Timer?
@@ -429,7 +516,12 @@ final class NVStallWatcher {
             let now = CFAbsoluteTimeGetCurrent()
             let late = (now - self.lastTick - 0.1) * 1000
             if late > 300 {
-                self.stalls.append((late, now - self.startedAt, self.currentZone))
+                let spot = NVStage.current()
+                self.stalls.append(NVStallHit(ms: late,
+                                              at: now - self.startedAt,
+                                              zone: self.currentZone,
+                                              stage: spot.name,
+                                              heldMS: spot.heldMS))
             }
             self.lastTick = now
         }
@@ -499,5 +591,20 @@ enum NVPerf {
         if top.isEmpty { return "" }
         return top.map { "\($0.key) \(Int($0.value.rounded()))ms×\(cnt[$0.key] ?? 0)" }
                   .joined(separator: " · ")
+    }
+
+    /// 这一区最贵的那一段 + 它占这一区总耗时的几成。
+    /// 「Jasna 列表 4914ms」这种数字看不出该修哪，得知道里面 4699ms 是「分区筛选」。
+    static var topSegment: (key: String, ms: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let m = acc.max(by: { $0.value < $1.value }) else { return ("", 0) }
+        return (m.key, m.value)
+    }
+
+    static var totalMS: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return acc.values.reduce(0, +)
     }
 }

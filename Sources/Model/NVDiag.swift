@@ -1,0 +1,265 @@
+import Foundation
+import UIKit
+import ImageIO
+
+// MARK: - 阶段归因
+
+/// 卡顿探针只知道「卡了 7.3 秒、当时在 Jasna 区」。
+/// 但 Jasna 里还有筛选、去重、剪枝、算封面地址五六步，到底是哪一步按住了主线程？
+/// 以前得靠人从别的数字倒推（4.369 那次就是猜了一轮才猜对）。
+///
+/// 这里在关键路径上打一个极轻的点：只写一个字符串 + 一个时间戳，加一把锁，
+/// 不落盘、不建对象。卡顿发生时探针把「最后进入的阶段」和「已经在这个阶段里
+/// 待了多久」一起记下来 —— 报告里就直接写「卡在『去重·欧美』已 6800ms」。
+enum NVStage {
+
+    private static let lock = NSLock()
+    private static var spotName = "-"
+    private static var spotSince: CFAbsoluteTime = 0
+    private static var lastThrottle: CFAbsoluteTime = 0
+
+    /// 进入一个新阶段（每进一个贵函数调一次，随便调，便宜）
+    static func enter(_ name: String) {
+        lock.lock()
+        spotName = name
+        spotSince = CFAbsoluteTimeGetCurrent()
+        lastThrottle = spotSince
+        lock.unlock()
+    }
+
+    /// 循环里用：100ms 内只更新一次名字，别让打点自己变成开销。
+    /// 名字里带上进度（8000/24745），卡在循环中段也看得出走到哪了。
+    static func tick(_ name: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if now - lastThrottle > 0.1 {
+            spotName = name
+            spotSince = now
+            lastThrottle = now
+        }
+        lock.unlock()
+    }
+
+    /// 卡顿探针醒来时调这里：拿到「卡在什么阶段 + 在这个阶段里待了多久」
+    static func current() -> (name: String, heldMS: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard spotSince > 0 else { return ("-", 0) }
+        return (spotName, (CFAbsoluteTimeGetCurrent() - spotSince) * 1000)
+    }
+
+    static func reset() {
+        lock.lock()
+        spotName = "-"
+        spotSince = 0
+        lastThrottle = 0
+        lock.unlock()
+    }
+}
+
+// MARK: - 封面几何（不用截图，按布局常量 + 图片头像素算）
+
+/// 「封面裁掉了 / 留了黑边 / 糊」这三件事，以前只能靠人眼看截图。
+/// 其实它们都是纯几何：卡片框是固定比例（代码里定死），图片的真实像素在磁盘缓存里
+/// （读文件头就有，不用解码）。两者一比，裁掉多少、会不会糊，全是数字。
+enum NVLayoutProbe {
+
+    struct Zone {
+        var boxAR: CGFloat = 2.0 / 3.0
+        var sampled = 0
+        var withImage = 0
+        var noCache = 0
+        var crops: [Double] = []
+        var worstLabel = ""
+        var worstCrop = 0.0
+        var over20 = 0
+        var wholeFit = 0          // 图比例≈框比例，整张铺进去不裁
+        var small480 = 0          // 图宽 < 480px：大卡上会糊
+        var small360 = 0
+        var imgARSum = 0.0
+    }
+
+    /// 这一格卡片的框比例 —— 跟 `RootView` 里 `euZone` / `japanWideZone` 那两段
+    /// 是同一套规则。改了那边要顺手改这边，否则报告里的比例是假的。
+    static func boxAspect(_ cat: VaultCategory, section: HomeSection) -> CGFloat {
+        guard section == .home else { return 2.0 / 3.0 }
+        switch cat {
+        case .jasna, .ltx, .ltxLadaPack, .missav,
+             .cloudLada, .cloudLtx, .cloud4k, .cloudOther:
+            return CoverStore.officialPosterAspect          // 147:200
+        case .eutvb, .eutvbPack, .western, .eu4k, .kakaSub:
+            return VGScene.portraitAspect                   // 640:724
+        default:
+            return 2.0 / 3.0
+        }
+    }
+
+    /// 铺满模式：图要盖住框，多出来的那边被裁。返回裁掉的比例。
+    static func cropRatio(imgAR: CGFloat, boxAR: CGFloat) -> Double {
+        guard imgAR > 0, boxAR > 0 else { return 0 }
+        if imgAR > boxAR { return max(0, 1 - Double(boxAR / imgAR)) }  // 图更宽 → 左右裁
+        return max(0, 1 - Double(imgAR / boxAR))                       // 图更瘦 → 上下裁
+    }
+
+    /// 取一个区的样本。`limit` 跟报告里「封面地址 60/60」那一行用同一个数，
+    /// 两份数字能对上。
+    @MainActor
+    static func sample(category: VaultCategory, section: HomeSection,
+                       list: [VideoItem],
+                       coverURL: (VideoItem) -> URL?,
+                       limit: Int = 60) -> Zone {
+
+        var z = Zone()
+        z.boxAR = boxAspect(category, section: section)
+
+        for it in list.prefix(limit) {
+            z.sampled += 1
+            guard let url = coverURL(it) else { continue }
+            guard let px = ImageStore.shared.cachedPixelSize(url), px.width > 8, px.height > 8 else {
+                z.noCache += 1
+                continue
+            }
+            z.withImage += 1
+            let imgAR = px.width / px.height
+            z.imgARSum += Double(imgAR)
+
+            // 框按这张图的比例摆的那几格（日系 147:200 / 欧美 640:724）：
+            // 比例差不多的就是「整张铺进去、一个像素都不裁」，别记成一笔裁切。
+            let near = abs(imgAR - z.boxAR) / z.boxAR < 0.10
+            if near {
+                z.wholeFit += 1
+                z.crops.append(0)
+                continue
+            }
+            let c = cropRatio(imgAR: imgAR, boxAR: z.boxAR)
+            z.crops.append(c)
+            if c > 0.20 { z.over20 += 1 }
+            if c > z.worstCrop {
+                z.worstCrop = c
+                z.worstLabel = it.code.isEmpty ? String(it.displayTitle.prefix(18)) : it.code
+            }
+            if px.width < 480 { z.small480 += 1 }
+            if px.width < 360 { z.small360 += 1 }
+        }
+        return z
+    }
+
+    /// 报告里那一行。样本不够就说样本不够，别拿 0 冒充「没问题」——
+    /// 「这一区根本没落地封面」和「封面比例正好」是两件完全不同的事。
+    static func line(title: String, _ z: Zone) -> String {
+        guard z.sampled > 0 else { return "\(title)：没有条目，测不了" }
+        guard z.withImage > 0 else {
+            return "\(title)：框 \(fmt(z.boxAR)) · 取样 \(z.sampled) 张，磁盘里一张封面都没有"
+                + "（从没进过这一区，或者图全没落地）"
+        }
+        var s = "\(title)：框 \(fmt(z.boxAR)) · 取样 \(z.sampled) 张（有图 \(z.withImage)"
+        s += z.noCache > 0 ? " · 缓存里没有 \(z.noCache)）" : "）"
+        let avg = z.crops.isEmpty ? 0 : z.crops.reduce(0, +) / Double(z.crops.count)
+        s += "\n    平均裁掉 \(pct(avg))"
+        if z.worstCrop > 0.05 {
+            s += " · 最多 \(pct(z.worstCrop))（\(z.worstLabel)）"
+        }
+        if z.over20 > 0 { s += " · 裁超 20% 的 \(z.over20) 张" }
+        if z.wholeFit > 0 { s += " · 整张不裁 \(z.wholeFit) 张" }
+        if z.small480 > 0 {
+            s += "\n    图宽 < 480px \(z.small480) 张（大卡会糊）"
+            if z.small360 > 0 { s += " · < 360px \(z.small360) 张（明显糊）" }
+        }
+        if z.withImage > 0 {
+            s += "\n    框 \(fmt(z.boxAR)) vs 图平均 \(fmt(CGFloat(z.imgARSum / Double(z.withImage))))"
+        }
+        return s
+    }
+
+    static func fmt(_ v: CGFloat) -> String { String(format: "%.3f", Double(v)) }
+    static func pct(_ v: Double) -> String { String(format: "%.0f%%", v * 100) }
+
+    /// 给 JSON 用
+    static func dict(_ z: Zone) -> [String: Any] {
+        var d: [String: Any] = [
+            "boxAR": Double(z.boxAR),
+            "sampled": z.sampled,
+            "withImage": z.withImage,
+            "noCache": z.noCache,
+            "avgCrop": z.crops.isEmpty ? 0 : z.crops.reduce(0, +) / Double(z.crops.count),
+            "worstCrop": z.worstCrop,
+            "over20": z.over20,
+            "wholeFit": z.wholeFit,
+            "small480": z.small480,
+            "small360": z.small360
+        ]
+        if !z.worstLabel.isEmpty { d["worstLabel"] = z.worstLabel }
+        return d
+    }
+}
+
+// MARK: - 主因判断
+
+/// 报告最上面的那几行结论。
+///
+/// 以前一份报告二十几行数字，是哪一步慢、是哪一层退回了兜底，都得我自己对着历史推。
+/// 这里把「能一眼认定」的几条规则写成判断，报告自己把主因排出来：
+/// 位图表建全没有、预热跑完没有、这一区的耗时里最大那段占几成、
+/// 卡顿卡在哪个阶段、有多少卡根本拿不到封面地址。
+enum NVVerdict {
+
+    static func lines(maskRows: Int, maskTotal: Int, warmFinished: Bool, catalogReady: Bool,
+                      stalls: [NVStallHit],
+                      zoneTops: [(title: String, seg: String, ms: Double, total: Double)],
+                      coverNil: Int) -> [String] {
+
+        var out: [String] = []
+        var n = 0
+        func add(_ s: String) { n += 1; out.append("  \(n). " + s) }
+
+        // 1. 位图表：这一条是切区慢的总开关。表没建全，每个区都在逐条现算，
+        //    界面上的表现是「切过去先卡两三秒，之后才顺」。
+        if maskTotal > 0 {
+            let cover = Double(maskRows) / Double(maskTotal)
+            if cover >= 0.95 {
+                add("位图表 \(maskRows)/\(maskTotal) 条 —— 建全了，切区走查表，正常")
+            } else if cover >= 0.30 {
+                add("位图表只有 \(maskRows)/\(maskTotal) 条（\(Int(cover * 100))%）—— 没建完，"
+                    + "没建到的那部分区还在逐条现算")
+            } else {
+                add("位图表几乎空的（\(maskRows)/\(maskTotal)）—— 这就是切区慢的总根："
+                    + "每个区都在逐条把 14 个专区重算一遍")
+            }
+        }
+        if !warmFinished {
+            add("预热没跑完（warmFinished=false）—— 自检量到的切区耗时里，有一部分是在替后台补课")
+        }
+        if !catalogReady {
+            add("官网总账还没就绪 —— 「欧美TVB」那一位没进表，该区仍走兜底匹配")
+        }
+
+        // 2. 每区耗时里最大那一段占几成
+        for t in zoneTops where t.total > 250 {
+            let share = t.total > 0 ? t.ms / t.total : 0
+            if share >= 0.45 && t.ms >= 200 {
+                add("\(t.title) 列表 \(Int(t.total.rounded()))ms 里 \(Int(share * 100))% 花在「\(t.seg)」"
+                    + "（\(Int(t.ms.rounded()))ms）")
+            }
+        }
+
+        // 3. 卡顿卡在哪个阶段
+        if let worst = stalls.max(by: { $0.ms < $1.ms }), worst.ms > 800 {
+            var s = "最长一次卡顿 \(Int(worst.ms.rounded()))ms（\(worst.zone.isEmpty ? "未知区" : worst.zone)）"
+            if worst.stage != "-" && !worst.stage.isEmpty {
+                s += " 卡在「\(worst.stage)」"
+                if worst.heldMS > 300 { s += "，进这一步已经 \(Int(worst.heldMS.rounded()))ms" }
+            } else {
+                s += " · 没有阶段打点，说明卡在没埋点的那段（数据层以外）"
+            }
+            add(s)
+        }
+
+        // 4. 封面地址
+        if coverNil > 0 {
+            add("\(coverNil) 张卡拿不到封面地址 —— 不是取图失败，是连地址都没算出来（片单/官网对不上）")
+        }
+
+        if out.isEmpty { add("这一轮没发现异常项") }
+        return out
+    }
+}

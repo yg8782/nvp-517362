@@ -1763,8 +1763,11 @@ final class AppStore: ObservableObject {
         func mark(_ k: String) {
             let now = CFAbsoluteTimeGetCurrent()
             NVPerf.add(k, (now - tLast) * 1000)
+            // 卡顿探针醒来时读的就是这里写的名字：哪一段按住主线程，报告里直接写出来
+            NVStage.enter("列表·\(k)")
             tLast = now
         }
+        NVStage.enter("列表·分区筛选")
         defer { mark("其它") }
 
         // 本地片单 + MissAV 站内现搜出来的那批。
@@ -2023,6 +2026,7 @@ final class AppStore: ObservableObject {
     /// 仍然认不准的一律不并 —— 宁可多一张，也不把两部不同的片合成一部。
     private func dedupeSameScene(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        NVStage.enter("列表·去重·同场景")
         var pos: [String: Int] = [:]
         var out: [VideoItem] = []
         out.reserveCapacity(list.count)
@@ -2087,6 +2091,7 @@ final class AppStore: ObservableObject {
 
     private func dedupeZoneFilms(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        NVStage.enter("列表·去重·专区同片")
         var pos: [String: Int] = [:]
         pos.reserveCapacity(list.count)
         var out: [VideoItem] = []
@@ -2120,6 +2125,7 @@ final class AppStore: ObservableObject {
 
     private func dedupeByIdentity(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        NVStage.enter("列表·去重·身份")
         // 4.328/377：冷启动降级。
         //
         // `identityKey` 要「认番号 + 规范化片名」，一条不便宜；三千条一次性算
@@ -2164,6 +2170,7 @@ final class AppStore: ObservableObject {
     /// 只在欧美片之间做：日本片有番号，走上面那条路就够了。
     private func dedupeWestern(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        NVStage.enter("列表·去重·欧美")
         let tSetup = CFAbsoluteTimeGetCurrent()
 
         var infos: [Int: WesternScene.Info] = [:]
@@ -2262,6 +2269,7 @@ final class AppStore: ObservableObject {
     /// 现在每条只算一次，之后比较全是整数。
     private func sortedNewerFirst(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        NVStage.enter("列表·排序")
         var keys: [String: Int] = [:]
         keys.reserveCapacity(list.count)
         for it in list where keys[it.id] == nil { keys[it.id] = dayKey(it) }
@@ -2281,6 +2289,7 @@ final class AppStore: ObservableObject {
     /// 最后按番号兜底——保证每次打开顺序都一模一样，不会抖。
     private static func sortedByRelease(_ list: [VideoItem], feedOrder: [String]) -> [VideoItem] {
         guard list.count > 1 else { return list }
+        NVStage.enter("列表·排序·发行日")
         var rank: [String: Int] = [:]
         for (i, c) in feedOrder.enumerated() where rank[c] == nil { rank[c] = i }
         var keys: [String: Int] = [:]
