@@ -19,6 +19,8 @@ final class NVSelfCheckProbe {
     private var started = Date()
     private var beat = 0
     private var active = false
+    /// 已经进入「开量」阶段（准备阶段不算，见 isMeasuring）
+    private var measuring = false
     private var timer: DispatchSourceTimer?
 
     private init() {}
@@ -32,6 +34,7 @@ final class NVSelfCheckProbe {
         started = Date()
         beat = 0
         active = true
+        measuring = false
         lock.unlock()
         NVTrace.note("selfcheck-probe start")
         NSLog("NVPROBE start")
@@ -69,6 +72,7 @@ final class NVSelfCheckProbe {
     func stop() {
         lock.lock()
         active = false
+        measuring = false
         timer?.cancel()
         timer = nil
         lock.unlock()
@@ -82,6 +86,22 @@ final class NVSelfCheckProbe {
     var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return active
+    }
+
+    /// 自检**已经开始量**了（准备阶段不算）。
+    ///
+    /// 4.374/424：让路条件从「自检在跑」收窄成「自检在量」。
+    /// 原来一启动就让路，而自检自己又要先等预热跑完 —— 互等，最后量到的是冷缓存，
+    /// 423 里 Jasna 2589ms、欧美TVB 去重·解析 736ms 都是这么来的。
+    var isMeasuring: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return measuring
+    }
+
+    func setMeasuring(_ v: Bool) {
+        lock.lock()
+        measuring = v
+        lock.unlock()
     }
 
     // MARK: - 落盘

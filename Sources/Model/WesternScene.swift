@@ -103,26 +103,23 @@ enum WesternScene {
         return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
     }()
 
-    private static let cache: NSCache<NSString, Box> = {
-        let c = NSCache<NSString, Box>()
-        // 4.373/423：20000 → 40000。
-        // 欧美TVB 13945 条 + 115 库两万多条一起过这个缓存，上限压在 2 万时
-        // 它**自己把自己挤出去**：进一个区算一遍、下一个区又从头算一遍。
-        // 422 报告里「去重·解析 744ms」在欧美TVB 和 115 库各出现一次，就是这个。
-        c.countLimit = 40000
-        return c
-    }()
-
-    private final class Box {
-        let info: Info
-        init(_ info: Info) { self.info = info }
-    }
+    // 4.374/424：NSCache → 普通字典（带锁）。
+    //
+    // NSCache 的 countLimit 只是「建议」，内存一紧张系统就整批回收 ——
+    // 两三万条的 Info 在 3GB 机型上几乎每次都被清掉，所以 423 把 2 万抬到 4 万
+    // 一点效果都没有（422 744ms → 423 736ms）。字典只受我们自己控制，
+    // 6 万条 Info 大概两三兆，到顶也不再清空，只是不再收新的。
+    private static let cacheLock = NSLock()
+    private static var cache: [String: Info] = [:]
 
     static func info(_ title: String) -> Info {
-        let key = title as NSString
-        if let hit = cache.object(forKey: key) { return hit.info }
+        cacheLock.lock()
+        if let hit = cache[title] { cacheLock.unlock(); return hit }
+        cacheLock.unlock()
         let made = compute(title)
-        cache.setObject(Box(made), forKey: key)
+        cacheLock.lock()
+        if cache.count < 60_000 { cache[title] = made }
+        cacheLock.unlock()
         return made
     }
 

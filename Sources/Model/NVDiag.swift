@@ -53,7 +53,28 @@ enum NVStage {
         spotName = "-"
         spotSince = 0
         lastThrottle = 0
+        backgroundName = "-"
         lock.unlock()
+    }
+
+    // MARK: - 后台在干什么（4.374/424）
+    //
+    // 主线程卡住的时候，报告里以前只说得出「卡在哪个阶段」。
+    // 423 有两条卡顿写着「这一段本身没耗时，是别的活按住的主线程」——
+    // 知道被按住了，但不知道被谁按住。后台那条预热是 .background，
+    // 可在这台双核机上它照样能吃掉一半 CPU。
+    // 现在后台每跑一块就报一次名字，卡顿那一刻它跑到哪，报告里直接写出来。
+    private static var backgroundName = "-"
+
+    static func background(_ name: String) {
+        lock.lock()
+        backgroundName = name
+        lock.unlock()
+    }
+
+    static func backgroundNow() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return backgroundName
     }
 }
 

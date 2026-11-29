@@ -186,6 +186,8 @@ final class AppStore: ObservableObject {
 
     private var wLikeMemo: [String: (stamp: ItemStamp, value: Bool)] = [:]
     private var dayKeyMemo: [String: (stamp: ItemStamp, value: Int)] = [:]
+    /// 日期键预热任务（片单落地后分小片算，别等用户切进欧美区才现算）
+    private var dayKeyWarmTask: Task<Void, Never>?
     private var hideMemo: [String: (stamp: ItemStamp, hit: Bool)] = [:]
 
     /// 这算不算欧美片（正则，贵）
@@ -215,6 +217,36 @@ final class AppStore: ObservableObject {
         if dayKeyMemo.count > 40000 { dayKeyMemo.removeAll(keepingCapacity: true) }
         dayKeyMemo[it.id] = (s, v)
         return v
+    }
+
+    /// 把整库的日期键分小片备好（在让用户切进欧美区之前就算完）。
+    ///
+    /// 4.374/424：欧美TVB 13945 条第一次排序要 839ms —— 慢的不是排序，
+    /// 是每条都要现抠一遍发行日期（片名两条正则 + 文件名两条 + 系列片查官网总账）。
+    /// 423 只把比较器里的字典查找去掉了，冷算那 800ms 一点没动（422 832ms → 423 839ms，
+    /// 正好证明比较器不是瓶颈）。现在片单落地后按 120 条一小片算，每片歇 4ms。
+    func warmDayKeys() {
+        dayKeyWarmTask?.cancel()
+        let snapshot = items
+        guard snapshot.count > 200 else { return }
+        dayKeyWarmTask = Task { @MainActor [weak self] in
+            var i = 0
+            while i < snapshot.count {
+                guard let self, !Task.isCancelled else { return }
+                let end = min(i + 120, snapshot.count)
+                for it in snapshot[i..<end] { _ = self.dayKey(it) }
+                i = end
+                if i < snapshot.count {
+                    try? await Task.sleep(nanoseconds: 4_000_000)
+                }
+            }
+        }
+    }
+
+    /// 自检准备用：一次算齐（主线程，几百毫秒，记在准备阶段，不算界面耗时）。
+    func nvWarmDayKeysNow() {
+        dayKeyWarmTask?.cancel()
+        for it in items { _ = dayKey(it) }
     }
 
     /// 收藏的真正载体：一个 JSON 文件（Documents/nv-favorites.json）。
@@ -688,6 +720,9 @@ final class AppStore: ObservableObject {
         if warmSig != lastWarmSig {
             lastWarmSig = warmSig
             VideoItem.warmFactsInBackground(merged)
+            // 日期键也一起备：欧美TVB 第一次切进去要排 13945 条，
+            // 冷算 800ms 全花在「逐条抠发行日期」上（423 报告里「排序 839ms」）。
+            warmDayKeys()
         }
 
         // 剩下那串整库批活（逐张借封面 / 合集卡对总账 / 六道封面队列）
@@ -1917,7 +1952,10 @@ final class AppStore: ObservableObject {
                 var dk: [String: Int] = [:]
                 for it in list where dk[it.id] == nil {
                     st[it.id] = it.studio
-                    dk[it.id] = Self.dateKey(Self.releaseDate(it))
+                    // 4.374/424：走 `dayKey`（跟预热同一张 memo），
+                    // 以前这里直接 `dateKey(releaseDate(it))` —— 预热备好的那张表用不上，
+                    // 13945 条照样每条现抠一遍日期，就是「排序 839ms」。
+                    dk[it.id] = dayKey(it)
                 }
                 list.sort { a, b in
                     let ka = dk[a.id] ?? 0
@@ -2327,8 +2365,10 @@ final class AppStore: ObservableObject {
         let stamp = it.title + "|" + it.date + "|" + it.fileName
         if let hit = releaseDateCache[it.id], hit.stamp == stamp { return hit.value }
         let value = releaseDateUncached(it)
-        if releaseDateCache.count > 20_000 { releaseDateCache.removeAll(keepingCapacity: true) }
-        releaseDateCache[it.id] = (stamp, value)
+        // 4.374/424：上限原来是 2 万，而主库两万四千多条 —— 第 20001 条一进来
+        // 就把整表清空，下一次排序又从第一条开始重抠日期（跟位图表当年那个坑一模一样）。
+        // 现在放到 6 万，到顶也只停止收新的，绝不清空。
+        if releaseDateCache.count < 60_000 { releaseDateCache[it.id] = (stamp, value) }
         return value
     }
 

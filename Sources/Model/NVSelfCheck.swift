@@ -43,7 +43,11 @@ final class NVSelfCheck: ObservableObject {
 
     func startWatch() { NVStallWatcher.shared.start() }
 
-    func stopWatch() { NVStallWatcher.shared.stop() }
+    func stopWatch() {
+        NVStallWatcher.shared.stop()
+        // 量完了就放开后台预热（它只在「自检在量」的时候让路）
+        NVSelfCheckProbe.shared.setMeasuring(false)
+    }
 
     // MARK: - 跑一遍
 
@@ -107,7 +111,6 @@ final class NVSelfCheck: ObservableObject {
         try? await Task.sleep(nanoseconds: 1_500_000_000)
 
         NVSelfCheckProbe.shared.setPhase("准备：预热")
-        t0 = CFAbsoluteTimeGetCurrent()
         let finalSnap = store.items
         // 4.372/422：这里以前是 `warmFacts(finalSnap)` —— 一份**同步整份**预热，
         // 开在 .userInitiated 上。而开机时 AppStore 已经起了一条分块预热（.background），
@@ -115,23 +118,69 @@ final class NVSelfCheck: ObservableObject {
         // 于是「切区 4.9 秒、单次卡顿 9.3 秒」全被记到了界面头上。
         //
         // 现在只**推**那一条（token 换新，旧的自然作废），然后等它把位图表建完。
-        // 等的是 `maskComplete`（表全不全），不是 `warmFinished`（这一轮结束没结束）。
         VideoItem.warmFactsInBackground(finalSnap)
-        var waited = 0
-        // 阶段一只做 facts + 13 个专区的位图（厂牌那种贵的活已经挪到阶段二），
-        // 两万四千条在 A10X 上几秒就够。12 秒还没建完，就是真出问题了，
-        // 与其干等，不如把「没建完」如实写进报告。
-        while !VideoItem.maskComplete, waited < 48 {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            waited += 1
-        }
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        let warmMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-        prep.append(("预热", Int(warmMS.rounded())))
-        NVTrace.mark("selfcheck-prep", "预热 \(Int(warmMS.rounded()))ms · 等 \(waited * 250)ms · 表\(VideoItem.maskComplete ? "全" : "缺")")
         #endif
 
+        // ⚠️ 预热等待：模拟器和真机**都要走这一段**（4.374/424）。
+        //
+        // 423 报告里最反常的一行：Jasna「分区筛选 2589ms」，而同一段代码 422 量到 83ms。
+        // 差三十倍不是代码变慢，是**开量的时机撞在预热上**：真机 01:35:06 启动、
+        // 01:35:22 主库重建、重建完才开始建位图表，自检 01:35:36 就开量了 ——
+        // 表还没建全，`inZone` 走的是「逐条现算」那条兜底路，两万四千条就是两秒多。
+        // 后面几个区表建全了，立刻回到 90ms 一带，报告里就成了「只有 Jasna 慢」。
+        //
+        // 以前这段只在模拟器分支里，真机根本不等 —— 423 那一整张报告的卡顿
+        // 和 Jasna 那两行，有一大半量的是预热，不是界面。
+        if !store.items.isEmpty {
+            NVSelfCheckProbe.shared.setPhase("准备：等位图表")
+            let tWarm = CFAbsoluteTimeGetCurrent()
+            var waited = 0
+            // 实测真机两万四千条这一轮要 15~20 秒（423 报告里 01:35:22 重建完才开建，
+            // 自检 01:35:36 就开量了）。窗口给到 30 秒，宁可在准备阶段多等，
+            // 也别再拿「表还没建全」的兜底数字当界面耗时。
+            while !VideoItem.maskComplete, waited < 120 {   // 最多 30 秒
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                waited += 1
+            }
+            let tableMS = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
+            prep.append(("等位图表", Int(tableMS.rounded())))
+            NVTrace.mark("selfcheck-prep",
+                         "等位图表 \(Int(tableMS.rounded()))ms · 等 \(waited * 250)ms · "
+                         + "表\(VideoItem.maskComplete ? "全" : "缺") · \(VideoItem.maskStats.rows) 条")
+
+            // 阶段二：厂牌 / 严格厂牌 / 欧美场景解析（去重·解析 要用的那份缓存）。
+            // 不跑完的话，欧美TVB 每切一次都在冷算 —— 423 把上限抬到 4 万也没用，
+            // 因为那会儿缓存里根本还没东西。
+            NVSelfCheckProbe.shared.setPhase("准备：等厂牌解析")
+            let tStudio = CFAbsoluteTimeGetCurrent()
+            // 阶段一收尾还要挑一遍索菲娅（两万四千条字串），到阶段二起来可能要一两秒，
+            // 所以先等它「起来」，再等它「跑完」——只等后者会当场漏过去。
+            var spin = 0
+            while !VideoItem.warmStudiosRunning, !VideoItem.warmAllDone, spin < 40 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                spin += 1
+            }
+            var waitedStudio = 0
+            while VideoItem.warmStudiosRunning, waitedStudio < 80 {   // 最多 20 秒
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                waitedStudio += 1
+            }
+            let studioMS = (CFAbsoluteTimeGetCurrent() - tStudio) * 1000
+            prep.append(("等厂牌解析", Int(studioMS.rounded())))
+            NVTrace.mark("selfcheck-prep",
+                         "等厂牌解析 \(Int(studioMS.rounded()))ms · \(VideoItem.warmAllDone ? "跑完了" : "没跑完（按现状量）")")
+
+            // 日期键（欧美区排序要用）：整库一遍几百毫秒，属于准备，不是界面耗时。
+            NVSelfCheckProbe.shared.setPhase("准备：日期键")
+            let tDay = CFAbsoluteTimeGetCurrent()
+            store.nvWarmDayKeysNow()
+            let dayMS = (CFAbsoluteTimeGetCurrent() - tDay) * 1000
+            prep.append(("日期键", Int(dayMS.rounded())))
+            NVTrace.mark("selfcheck-prep", "日期键 \(Int(dayMS.rounded()))ms")
+        }
+
         NVSelfCheckProbe.shared.setPhase("开量")
+        NVSelfCheckProbe.shared.setMeasuring(true)
         startWatch()
 
         // 每个区进去之后等一下，让界面把这一屏真的画出来（卡顿就是这么抓到的）
@@ -308,6 +357,9 @@ final class NVSelfCheck: ObservableObject {
                 } else {
                     s += " ← 无打点"
                 }
+                if hit.background != "-" && !hit.background.isEmpty {
+                    s += " · 此时后台：\(hit.background)"
+                }
                 return s
             }.joined(separator: "、")
 
@@ -317,6 +369,14 @@ final class NVSelfCheck: ObservableObject {
         out += "触发：\(reason) · \(Self.dateText(began)) · 用了 \(Int(Date().timeIntervalSince(began))) 秒\n"
         if !prep.isEmpty {
             out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
+            // 4.374/424：把「等预热等了多久」说清楚。
+            // 423 的报告之所以自相矛盾（Jasna 2589ms 而别的区 90ms），
+            // 就是因为开量的时候表还没建全，量的是兜底路径。这一版先等完再量，
+            // 等的时间写在这儿，读报告的人才知道这批数字是「预热跑完之后」的。
+            if let w = prep.first(where: { $0.0 == "等位图表" }), w.1 >= 3000 {
+                out += "  （开机预热 \(w.1 / 1000) 秒才把位图表建全；这之前切区走的是逐条现算的兜底路，"
+                out += "下面各区的数字是建全之后量的）\n"
+            }
         }
         // 报告最上面先给结论：位图表建全没有、一区的耗时花在哪段、卡在哪个阶段。
         // 用户只发报告也要能定案，就不能让读报告的人再从二十行数字里自己推。
@@ -386,7 +446,8 @@ final class NVSelfCheck: ObservableObject {
             "prep": prep.map { ["step": $0.0, "ms": $0.1] },
             "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10),
                                     "zone": $0.zone, "stage": $0.stage,
-                                    "stageHeldMs": Int($0.heldMS.rounded())] as [String: Any] },
+                                    "stageHeldMs": Int($0.heldMS.rounded()),
+                                    "background": $0.background] as [String: Any] },
             "zones": zones,
             "verdict": verdict,
             "geometry": geoDict,
@@ -458,6 +519,9 @@ final class NVSelfCheck: ObservableObject {
                 } else {
                     s += " ← 无打点"
                 }
+                if hit.background != "-" && !hit.background.isEmpty {
+                    s += " · 此时后台：\(hit.background)"
+                }
                 return s
             }.joined(separator: "、")
         var out = ""
@@ -465,6 +529,14 @@ final class NVSelfCheck: ObservableObject {
         out += "触发 · \(dateText(began)) · 已跑 \(Int(Date().timeIntervalSince(began))) 秒\n"
         if !prep.isEmpty {
             out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
+            // 4.374/424：把「等预热等了多久」说清楚。
+            // 423 的报告之所以自相矛盾（Jasna 2589ms 而别的区 90ms），
+            // 就是因为开量的时候表还没建全，量的是兜底路径。这一版先等完再量，
+            // 等的时间写在这儿，读报告的人才知道这批数字是「预热跑完之后」的。
+            if let w = prep.first(where: { $0.0 == "等位图表" }), w.1 >= 3000 {
+                out += "  （开机预热 \(w.1 / 1000) 秒才把位图表建全；这之前切区走的是逐条现算的兜底路，"
+                out += "下面各区的数字是建全之后量的）\n"
+            }
         }
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
@@ -479,7 +551,8 @@ final class NVSelfCheck: ObservableObject {
             "prep": prep.map { ["step": $0.0, "ms": $0.1] },
             "stalls": stalls.map { ["ms": Int($0.ms.rounded()), "at": (($0.at * 10).rounded() / 10),
                                     "zone": $0.zone, "stage": $0.stage,
-                                    "stageHeldMs": Int($0.heldMS.rounded())] as [String: Any] },
+                                    "stageHeldMs": Int($0.heldMS.rounded()),
+                                    "background": $0.background] as [String: Any] },
             "zones": zones,
             "text": out
         ]
@@ -524,6 +597,8 @@ struct NVStallHit {
     let zone: String
     let stage: String
     let heldMS: Double
+    /// 卡住那一刻后台在跑什么（4.374/424）。空 / "-" = 后台没活。
+    let background: String
 }
 
 /// 主线程卡顿探针。
@@ -556,7 +631,8 @@ final class NVStallWatcher {
                                               at: now - self.startedAt,
                                               zone: self.currentZone,
                                               stage: spot.name,
-                                              heldMS: spot.heldMS))
+                                              heldMS: spot.heldMS,
+                                              background: NVStage.backgroundNow()))
             }
             self.lastTick = now
         }

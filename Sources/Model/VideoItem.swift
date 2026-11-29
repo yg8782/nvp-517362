@@ -191,6 +191,15 @@ struct VideoItem: Identifiable, Hashable {
     /// 跟 `warmFinished` 分开（4.328/377）：facts 不依赖官网总账，总账没就绪也能先算；
     /// 去重只要能读 facts 就能走完整版，不用跟着总账一起等。
     private(set) static var factsWarmed = false
+    /// 阶段二（厂牌 / 严格厂牌 / 欧美场景解析）也跑完了没有。
+    ///
+    /// 4.374/424：自检量的那一轮如果撞在这段上，欧美TVB 的「去重·解析」就是冷缓存，
+    /// 一条要重跑一遍日期正则 + 词表（13945 条 ≈ 700ms）。423 报告里这项
+    /// 抬了缓存上限还是 736ms —— 不是上限不够，是自检开量时这段根本还没跑。
+    /// 现在自检先等这一位，量到的是「预热跑完之后」的真实数字。
+    private(set) static var warmAllDone = false
+    /// 阶段二是不是正在跑（自检等它时用来判断「还没开始」还是「正在跑」）
+    private(set) static var warmStudiosRunning = false
 
     /// 自检用：位图表建了多少条 / 建的时候总账就绪没有。
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
@@ -299,6 +308,7 @@ struct VideoItem: Identifiable, Hashable {
         Self.warmFinished = false
         Self.maskComplete = false
         Self.factsWarmed = false
+        Self.warmAllDone = false
         // 4.370/420：这里以前是 `guard VixenGroupCatalog.shared.ready else { return }`。
         //
         // 官网总账是开机后异步读的，而自检（以及冷启动头几秒）的预热正好撞在它前面：
@@ -346,17 +356,25 @@ struct VideoItem: Identifiable, Hashable {
     /// （`strictStudio` 要对着官网总账逐场比），两万四千条就是十几秒 ——
     /// 位图表早就建完了，`warmFinished` 却要等它们，报告里就永远「预热没跑完」。
     static func warmStudios(_ list: [VideoItem], token: UInt64, catalogReady: Bool) {
+        Self.warmStudiosRunning = true
         DispatchQueue.global(qos: .background).async {
+            defer {
+                Self.warmStudiosRunning = false
+                NVStage.background("-")
+            }
             let chunk = 240
             var i = 0
             var yielded = 0
             while i < list.count {
                 // 这一段可以掐：掐了只影响欧美区去重那一步，不影响任何区切过去查表。
                 if !Self.warmIsCurrent(token) || HeavyGuard.aborted { return }
-                // 4.372/422：自检在跑就让路。自检量的是主线程切区耗时，
-                // 后台这条再低优先级也在抢同一个双核，量出来的就不是界面的真实数字了。
-                // 最多让 90 秒（自检一般 30 秒内结束），过后照常跑。
-                if NVSelfCheckProbe.shared.isRunning, yielded < 360 {
+                // 4.374/424：只在自检**真的开始量**之后才让路。
+                //
+                // 422 那版是「自检一启动就让」，而自检自己又要先等预热——两边互等，
+                // 最后量到的全是冷缓存：423 报告里欧美TVB「去重·解析 736ms」
+                // 加了缓存上限也没动，就是因为那会儿这条根本没跑。
+                // 现在自检在准备阶段把这一位等完，开量之后它才开始让路。
+                if NVSelfCheckProbe.shared.isMeasuring, yielded < 360 {
                     yielded += 1
                     Thread.sleep(forTimeInterval: 0.25)
                     continue
@@ -370,8 +388,10 @@ struct VideoItem: Identifiable, Hashable {
                     }
                 }
                 i = end
+                NVStage.background("预热·厂牌解析 \(i)/\(list.count)")
                 if i < list.count { Thread.sleep(forTimeInterval: 0.03) }
             }
+            if Self.warmIsCurrent(token) { Self.warmAllDone = true }
         }
     }
 
@@ -402,6 +422,7 @@ struct VideoItem: Identifiable, Hashable {
         Self.warmFinished = false
         Self.maskComplete = false
         Self.factsWarmed = false
+        Self.warmAllDone = false
         // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
         // 以前 .utility + 每块只歇 6ms，等于跟主线程抢一半 CPU，
         // 「能点但每次点都慢半拍」有一份是它。
@@ -450,6 +471,8 @@ struct VideoItem: Identifiable, Hashable {
                 }()
                 if !stillCurrent { return }
                 i = end
+                // 后台跑到哪了：卡顿探针醒来时报告里能写出「此时后台：预热·位图表 12000/24745」
+                NVStage.background("预热·位图表 \(i)/\(list.count)")
                 if i < list.count { Thread.sleep(forTimeInterval: 0.02) }
             }
             guard Self.warmIsCurrent(token) else { return }
