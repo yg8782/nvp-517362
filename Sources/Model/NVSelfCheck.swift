@@ -383,6 +383,12 @@ final class NVSelfCheck: ObservableObject {
         out += "夜匣自检 · \(Self.versionText)\n"
         out += "机型：\(UIDevice.current.model) · 内存 \(NVDevice.ram / 1_073_741_824)GB\(NVDevice.compact ? "（compact 档）" : "")\n"
         out += "触发：\(reason) · \(Self.dateText(began)) · 用了 \(Int(Date().timeIntervalSince(began))) 秒\n"
+        // 4.375/425：这一行是给「这个修复到底生效没有」用的。
+        // 读盘 = 切区全程查表；重算 = 这一次开机还在建表（第一次装、或者片单变了）。
+        // 有这一行，谁都不用再从二十行耗时里反推。
+        out += VideoItem.maskFromDisk
+            ? "位图表：从磁盘读回（切区全程查表）\n"
+            : "位图表：本轮重算（第一次装 / 片单变了）\n"
         if !prep.isEmpty {
             out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
             // 4.374/424：把「等预热等了多久」说清楚。

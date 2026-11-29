@@ -186,6 +186,11 @@ struct VideoItem: Identifiable, Hashable {
     /// 就去算「14 个专区全量」，主线程上一条两百来微秒，几千条就是几秒。
     /// 现在分开：没建全就只算当前这一个区（便宜），建全了才算全量并写回。
     private(set) static var maskComplete = false
+    /// 这一轮的表是**从磁盘读回来的**，还是整库重算的。
+    ///
+    /// 4.375/425：这一位只为了自检能自证 —— 「切区卡不卡」的修复有没有生效，
+    /// 看这一行就够了，不用再去读二十行耗时数字。
+    private(set) static var maskFromDisk = false
     /// 每条的 facts（身份 / 4K / 中字）算完没有。
     ///
     /// 跟 `warmFinished` 分开（4.328/377）：facts 不依赖官网总账，总账没就绪也能先算；
@@ -326,6 +331,7 @@ struct VideoItem: Identifiable, Hashable {
         let token = nextWarmToken()
         Self.warmFinished = false
         Self.maskComplete = false
+        Self.maskFromDisk = false
         Self.factsWarmed = false
         Self.warmAllDone = false
         // 4.370/420：这里以前是 `guard VixenGroupCatalog.shared.ready else { return }`。
@@ -357,6 +363,7 @@ struct VideoItem: Identifiable, Hashable {
                 Self.maskLock.unlock()
                 Self.maskComplete = true
                 Self.warmFinished = true
+                Self.maskFromDisk = true
                 // ⚠️ `factsWarmed` 这一格**不能**跟着置真：它表示「facts 全备好了」，
                 // 读盘只备了位图。切区命中位图时压根不碰 facts，不置真没有任何代价；
                 // 置真了反而会让别处以为 facts 能用，读到没算过的条目。
@@ -540,6 +547,7 @@ struct VideoItem: Identifiable, Hashable {
         let token = nextWarmToken()
         Self.warmFinished = false
         Self.maskComplete = false
+        Self.maskFromDisk = false
         Self.factsWarmed = false
         Self.warmAllDone = false
         // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
@@ -560,6 +568,7 @@ struct VideoItem: Identifiable, Hashable {
                 Self.maskLock.unlock()
                 Self.maskComplete = true
                 Self.warmFinished = true
+                Self.maskFromDisk = true
                 NVStage.background("预热·读盘 \(snap.masks.count)/\(list.count)")
                 _ = SophiaVault.pickCached(from: list)
                 Self.warmStudios(list, token: token, catalogReady: VixenGroupCatalog.shared.ready)
