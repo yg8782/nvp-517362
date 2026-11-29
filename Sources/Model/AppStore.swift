@@ -185,7 +185,27 @@ final class AppStore: ObservableObject {
     }
 
     private var wLikeMemo: [String: (stamp: ItemStamp, value: Bool)] = [:]
-    private var dayKeyMemo: [String: (stamp: ItemStamp, value: Int)] = [:]
+    /// 日期键的指纹。
+    ///
+    /// 4.374/424：原来用的是 `ItemStamp`，而它里面有一栏是 `it.studio` ——
+    /// 算厂牌要跑正则、还要问官网总账，一条几百微秒到几毫秒。
+    /// 日期键根本用不到厂牌（`releaseDate` 只看片名 / 文件名 / 日期 / 系列提示），
+    /// 用 ItemStamp 等于顺手把整库的厂牌在主线程上算一遍 —— 云端模拟器那一轮
+    /// 就是被这个把主线程按住（`等位图表` 等满 30 秒、Jasna 那一下卡 74 秒）。
+    private struct DayStamp: Equatable {
+        let title: String
+        let file: String
+        let date: String
+        let hint: String
+        init(_ it: VideoItem) {
+            title = it.displayTitle
+            file = it.fileName
+            date = it.date
+            hint = it.vgHint + "|" + it.seriesHint
+        }
+    }
+
+    private var dayKeyMemo: [String: (stamp: DayStamp, value: Int)] = [:]
     /// 日期键预热任务（片单落地后分小片算，别等用户切进欧美区才现算）
     private var dayKeyWarmTask: Task<Void, Never>?
     private var hideMemo: [String: (stamp: ItemStamp, hit: Bool)] = [:]
@@ -211,7 +231,7 @@ final class AppStore: ObservableObject {
 
     /// 发行日期拍成 yyyymmdd（月份-日期那种还要问 Calendar，贵）
     private func dayKey(_ it: VideoItem) -> Int {
-        let s = ItemStamp(it)
+        let s = DayStamp(it)
         if let m = dayKeyMemo[it.id], m.stamp == s { return m.value }
         let v = Self.dateKey(Self.releaseDate(it))
         if dayKeyMemo.count > 40000 { dayKeyMemo.removeAll(keepingCapacity: true) }
@@ -233,7 +253,7 @@ final class AppStore: ObservableObject {
             var i = 0
             while i < snapshot.count {
                 guard let self, !Task.isCancelled else { return }
-                let end = min(i + 120, snapshot.count)
+                let end = min(i + 80, snapshot.count)
                 for it in snapshot[i..<end] { _ = self.dayKey(it) }
                 i = end
                 if i < snapshot.count {
