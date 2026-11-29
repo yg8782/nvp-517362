@@ -52,6 +52,7 @@ targets:
       - path: Sources/Model/SophiaSpecial.swift
       - path: Sources/Model/SophiaVault.swift
       - path: Sources/Model/VideoItem.swift
+      - path: Sources/Model/ZoneMaskDisk.swift
       - path: Sources/Net/CloudFrameCover.swift
       - path: Sources/Net/CoverDemandGate.swift
       - path: Sources/Net/CoverDupGuard.swift

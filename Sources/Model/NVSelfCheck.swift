@@ -275,6 +275,13 @@ final class NVSelfCheck: ObservableObject {
                 break
             }
 
+            // 4.375/425：磁力库 / XXXClub 是**独立页面**，条目根本不在主片单里。
+            // 以前上面那两格把 list 强制置空，报告就写成「磁力库 0 条」「XXXClub 在线 0 条」——
+            // 我照着这个 0 去查过两轮 bug，其实库里有一两千条，白费工夫。
+            // 报告只有一个用处：说真话。所以这两格按各自的数据源报条数，并标出来源不同。
+            let standalone = (cat == .magnet || cat == .xxxclub)
+            let shownCount = standalone ? total : list.count
+
             var withURL = 0
             var nilURL = 0
             for it in list.prefix(60) {
@@ -311,7 +318,7 @@ final class NVSelfCheck: ObservableObject {
 
             zones.append(["id": cat.rawValue,
                           "title": cat.title,
-                          "items": list.count,
+                          "items": shownCount,
                           "known": total,
                           "buildMs": Int(buildMS.rounded()),
                           "countMs": Int(countMS.rounded()),
@@ -324,7 +331,11 @@ final class NVSelfCheck: ObservableObject {
                           "topSegShare": segTotal > 0 ? topSeg.ms / segTotal : 0,
                           "pageNote": pageNote,
                           "sample": samples])
-            lines.append("\(cat.title)：\(list.count) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+            if standalone {
+                lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms")
+            } else {
+                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+            }
             // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
             Self.writePartial(version: Self.versionText, began: began,

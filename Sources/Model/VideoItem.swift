@@ -265,6 +265,18 @@ struct VideoItem: Identifiable, Hashable {
     /// 就是这张表被自己清掉之后重算的代价。
     /// 现在上限放到 12 万（一条 8 字节 + 键，全库也就两三兆），
     /// 真到上限也只停止收新条目，绝不清空 —— 清空等于让全库重算一遍。
+    /// 把已算好的一批位图并进表（预热过程中每 2048 条一次）。
+    ///
+    /// 4.375/425：以前是整库算完才一次性 `maskCache = masks`，在那之前表是空的，
+    /// 用户切区每一条都要现算 —— 两万四千条就是两秒多。现在边算边写回，
+    /// 最坏情况也只现算还没轮到的那些。
+    private static func mergeMasks(_ add: [String: UInt64]) {
+        guard !add.isEmpty else { return }
+        maskLock.lock()
+        for (k, v) in add { maskCache[k] = v }
+        maskLock.unlock()
+    }
+
     private static func stashMask(_ id: String, _ m: UInt64) {
         maskLock.lock()
         if maskCache.count < 120_000 || maskCache[id] != nil { maskCache[id] = m }
@@ -326,13 +338,60 @@ struct VideoItem: Identifiable, Hashable {
         // 现在总账没就绪也照建：先算 13 个跟总账无关的区，
         // 「欧美TVB」那一位留空，readyNote 触发重建时再补上。
         let catalogReady = VixenGroupCatalog.shared.ready
+
+        // 4.375/425：先看磁盘上有没有一份「片单没变」的表。
+        //
+        // 有就直接读回来用 —— 切区从开机第一秒就是查表，不再有「预热还没建完」那个窗口。
+        // 424 的办法是让自检等预热建完再量，数字好看了，用户切区照样卡：等不等于解决。
+        // 真正要消掉的是「表不在时主线程逐条现算」这条路，而表落盘是唯一能做到的办法。
+        let ids = list.map { $0.id }
         var masks: [String: UInt64] = [:]
         masks.reserveCapacity(list.count)
+        var reused = 0
+
+        if let snap = ZoneMaskDisk.load(ids: ids) {
+            if snap.exact {
+                Self.maskLock.lock()
+                Self.maskCache = snap.masks
+                Self.maskHasCatalog = snap.catalogReady
+                Self.maskLock.unlock()
+                Self.maskComplete = true
+                Self.warmFinished = true
+                // ⚠️ `factsWarmed` 这一格**不能**跟着置真：它表示「facts 全备好了」，
+                // 读盘只备了位图。切区命中位图时压根不碰 facts，不置真没有任何代价；
+                // 置真了反而会让别处以为 facts 能用，读到没算过的条目。
+                NVStage.tick("预热·读盘 \(snap.masks.count)/\(list.count)")
+                _ = SophiaVault.pickCached(from: list)
+                warmStudios(list, token: token, catalogReady: catalogReady)
+                return
+            }
+            // 片单变了（多几部 / 少几部）：旧表里对得上的原样留着，只算新来的那些。
+            // 以前只要指纹一变就整库重算 —— 用户加了五部片，开机就得再卡两秒多。
+            var kept: [String: UInt64] = [:]
+            kept.reserveCapacity(list.count)
+            for it in list {
+                if let m = snap.masks[it.id] { kept[it.id] = m }
+            }
+            // 复用率不到四分之三就别用了：半张旧表看着「有」，其实缺一半，
+            // 缺的那部分还是要现算，不如干脆整库重来一遍干净。
+            if !list.isEmpty, kept.count * 4 >= list.count * 3 {
+                masks = kept
+                reused = kept.count
+                // 复用的这部分立刻进表：两个分块之间用户切区，不该再去现算它们
+                Self.mergeMasks(kept)
+            }
+            NVStage.tick("预热·增量 复用 \(reused)/\(list.count)")
+        }
+
+        var fresh: [String: UInt64] = [:]
         var warmIdx = 0
         for it in list {
             // 卡在预热里要知道走到第几条了：两万多条，卡在开头和卡在末尾是两种病
             warmIdx += 1
             if warmIdx % 512 == 0 { NVStage.tick("预热·位图表 \(warmIdx)/\(list.count)") }
+            if warmIdx % 2048 == 0, !warmIsCurrent(token) { return }
+            // 旧表已经算过的直接跳过（片单只多了几部的时候，这一步几乎整库都跳过）
+            if reused > 0, masks[it.id] != nil { continue }
             _ = it.facts
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
@@ -340,8 +399,14 @@ struct VideoItem: Identifiable, Hashable {
                 if c.matches(it, favorites: []) { m |= c.bit }
             }
             masks[it.id] = m
+            fresh[it.id] = m
+            if fresh.count >= 2048 {
+                Self.mergeMasks(fresh)
+                fresh.removeAll(keepingCapacity: true)
+            }
             if warmIdx % 2048 == 0, !warmIsCurrent(token) { return }
         }
+        Self.mergeMasks(fresh)
         Self.maskLock.lock()
         Self.maskCache = masks
         Self.maskHasCatalog = catalogReady
@@ -349,6 +414,12 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskComplete = true
         Self.warmFinished = true
         Self.factsWarmed = true
+        // 落盘：下一次开机就不必再算这一遍。放后台，编码两万多条不该占预热这条线程。
+        let snapMasks = masks
+        let snapIds = ids
+        DispatchQueue.global(qos: .utility).async {
+            ZoneMaskDisk.save(masks: snapMasks, ids: snapIds, catalogReady: catalogReady)
+        }
         // 索菲娅那一格是「独立页面」，挑片要全库逐条认她的名字（两万四千条字符串）；
         // 主线程第一次算就是自检里那 3.7 秒。预热阶段顺手把结果备好，
         // 切进去时 pickCached 的 key 一致，直接命中。
@@ -398,7 +469,48 @@ struct VideoItem: Identifiable, Hashable {
                 NVStage.background("预热·厂牌解析 \(i)/\(list.count)")
                 if i < list.count { Thread.sleep(forTimeInterval: 0.03) }
             }
-            if Self.warmIsCurrent(token) { Self.warmAllDone = true }
+            if Self.warmIsCurrent(token) {
+                // 阶段二把 strictStudio 全算过一遍了，借这一刻把「欧美TVB」那一位补齐。
+                // 不补的话：磁盘上那张表永远记着「建表时总账没就绪」，eutvb 区
+                // 每次切过去都要逐条现算 —— 而且这个状态会跟着表一起落盘，再也补不上。
+                if catalogReady { Self.patchEutvb(list, token: token) }
+                Self.warmAllDone = true
+            }
+        }
+    }
+
+    /// 把「欧美TVB」这一位补进位图表，然后重新落盘。
+    ///
+    /// 这一段要跑 `strictStudio`（对着官网总账逐场比），单个区两三秒 ——
+    /// 所以它**不能**在主线程做，也不能塞回阶段一（那样切区就又要等表了）。
+    /// 阶段二结尾是对的时机：这时候 strictStudio 全在缓存里，只剩位运算。
+    private static func patchEutvb(_ list: [VideoItem], token: UInt64) {
+        maskLock.lock()
+        let base = maskCache
+        maskLock.unlock()
+        var add: [String: UInt64] = [:]
+        add.reserveCapacity(512)
+        var n = 0
+        for it in list {
+            n += 1
+            if n % 1024 == 0, !warmIsCurrent(token) { return }
+            guard VaultCategory.eutvb.matches(it, favorites: []) else { continue }
+            add[it.id] = (base[it.id] ?? 0) | VaultCategory.eutvb.bit
+            if add.count >= 512 {
+                mergeMasks(add)
+                add.removeAll(keepingCapacity: true)
+            }
+        }
+        mergeMasks(add)
+
+        maskLock.lock()
+        maskHasCatalog = true
+        let final = maskCache
+        maskLock.unlock()
+
+        let ids = list.map { $0.id }
+        DispatchQueue.global(qos: .utility).async {
+            ZoneMaskDisk.save(masks: final, ids: ids, catalogReady: true)
         }
     }
 
@@ -436,6 +548,24 @@ struct VideoItem: Identifiable, Hashable {
         Self.warmInFlight = true
         DispatchQueue.global(qos: .background).async {
             defer { Self.warmInFlight = false }
+
+            // 4.375/425：磁盘上有一张「片单一个字都没变」的表，就别再算一遍。
+            // 读回来 maskComplete 立刻成立，切区从开机第一秒就是查表 ——
+            // 这是「切区卡两秒」唯一真正的解法。让自检等它算完只是把秒表按住，用户照样卡。
+            let ids = list.map { $0.id }
+            if let snap = ZoneMaskDisk.load(ids: ids), snap.exact, Self.warmIsCurrent(token) {
+                Self.maskLock.lock()
+                Self.maskCache = snap.masks
+                Self.maskHasCatalog = snap.catalogReady
+                Self.maskLock.unlock()
+                Self.maskComplete = true
+                Self.warmFinished = true
+                NVStage.background("预热·读盘 \(snap.masks.count)/\(list.count)")
+                _ = SophiaVault.pickCached(from: list)
+                Self.warmStudios(list, token: token, catalogReady: VixenGroupCatalog.shared.ready)
+                return
+            }
+
             // 总账没就绪就不再整段放弃（4.328/377）：以前这里直接 return，
             // 于是 warmFinished 永远是 false，主屏每张卡都走单区兜底、去重每次都现算身份
             // —— 整台机器一直卡着，还看不出原因。
@@ -497,6 +627,14 @@ struct VideoItem: Identifiable, Hashable {
             // 索菲娅那一格是独立页面：挑片要全库逐条认她的名字，主线程第一次算
             // 就是自检里那 3.7 秒。放在 .background 上顺手备好，切进去直接命中。
             _ = SophiaVault.pickCached(from: list)
+            // 落盘：下一次开机直接读回来，不必再算这两万四千条。
+            Self.maskLock.lock()
+            let finalMasks = Self.maskCache
+            Self.maskLock.unlock()
+            let finalIds = list.map { $0.id }
+            DispatchQueue.global(qos: .utility).async {
+                ZoneMaskDisk.save(masks: finalMasks, ids: finalIds, catalogReady: catalogReady)
+            }
             // 去重那个降级版本（AppStore.dedupeByIdentity 冷启动用便宜钥匙）
             // 靠这条信号换成完整版；此刻 identity 全在缓存里，重算只有几十毫秒。
             DispatchQueue.main.async {

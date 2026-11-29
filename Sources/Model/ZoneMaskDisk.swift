@@ -1,0 +1,109 @@
+import Foundation
+
+/// 位图表（「这条片属于哪些专区」）落盘。
+///
+/// 为什么要这一层：
+/// 这张表以前只活在内存里，App 一重启就全没了。两万四千条要重新过一遍 `facts`，
+/// 再逐条对 14 个专区判一遍 —— 那几秒里用户切任何一个区，都是在主线程上现算。
+/// 423 报告里 Jasna「分区筛选 2589ms」（同一段代码 422 量到 83ms）就是这么来的：
+/// 表还没建全，`inZone` 走的是「逐条现算」那条兜底路。
+///
+/// 424 的办法是「自检先等预热建完再量」—— 数字好看了，但用户装上去照样卡。
+/// 等它算完不等于问题解决，只是把秒表按住了。
+///
+/// 这一层是真正的解：按「片单指纹」把表存成一份文件。
+///   · 片单没变（绝大多数时候）：开机直接读回来，切区从第一秒就是查表；
+///   · 片单变了：只算新增的那些，旧的原样保留，不用整库重来。
+enum ZoneMaskDisk {
+
+    /// 判定规则（`VaultCategory.matches` / `VideoItem.facts`）改了就把这里 +1，旧表自动作废。
+    ///
+    /// 这一条很重要：缓存不是越久越好。规则变了还在用旧表，用户看到的就是「明明改了却没变」，
+    /// 那种问题查起来最费劲 —— 报告里哪儿都对不上。
+    static let schema = 1
+
+    struct Payload: Codable {
+        var schema: Int
+        var count: Int
+        var hash: UInt64
+        var catalogReady: Bool
+        var masks: [String: UInt64]
+    }
+
+    /// 片单指纹：所有 id 过一遍 FNV-1a。
+    ///
+    /// 只比条数不够 —— 片单换了内容但条数一样的时候（删一部、加一部）会误判成没变，
+    /// 于是拿着一张错位的老表去切区，卡片会落到错的专区里。
+    static func hash(_ ids: [String]) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for s in ids {
+            for b in s.utf8 {
+                h ^= UInt64(b)
+                h = h &* 0x0000_0100_0000_01b3
+            }
+            // 每条之间插一个分隔位，免得 ["ab","c"] 和 ["a","bc"] 撞上
+            h ^= 0xff
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        return h
+    }
+
+    private static var fileURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("nv-zone-masks.plist")
+    }
+
+    struct Loaded {
+        /// 磁盘上那份表（可能只覆盖片单的一部分）
+        let masks: [String: UInt64]
+        let catalogReady: Bool
+        /// 片单指纹完全对得上 —— 这份表可以直接整张用
+        let exact: Bool
+    }
+
+    /// 读回来。
+    ///
+    /// 指纹对不上**不删文件**：片单只是多了几部新片的时候，旧表里那两万多条还全是对的，
+    /// 扔掉等于整库重算一遍（那就是两秒多的卡顿）。交给调用方按 id 挑能复用的。
+    /// 只有 schema（判定规则）变了才删 —— 那种情况旧表每一条都可能是错的。
+    static func load(ids: [String]) -> Loaded? {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let p = try? PropertyListDecoder().decode(Payload.self, from: data)
+        else { return nil }
+
+        guard p.schema == schema else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        let exact = (p.count == ids.count && p.hash == hash(ids))
+        return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
+    }
+
+    /// 存一份。调用方**必须在后台线程**调 —— 两万多条的编码不便宜。
+    static func save(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
+        guard let url = fileURL else { return }
+        let p = Payload(schema: schema, count: ids.count, hash: hash(ids),
+                        catalogReady: catalogReady, masks: masks)
+        let enc = PropertyListEncoder()
+        enc.outputFormat = .binary
+        guard let data = try? enc.encode(p) else { return }
+        // 先写临时文件再替换：写到一半被杀掉，留下的半截文件会在下次启动时被当成坏表
+        let tmp = url.deletingLastPathComponent().appendingPathComponent("nv-zone-masks.tmp")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
+    static func drop() {
+        guard let url = fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
