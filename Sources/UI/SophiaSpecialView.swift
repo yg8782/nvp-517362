@@ -1,4 +1,5 @@
 import SwiftUI
+import Dispatch
 
 /// Sophia Locke 专区（115 直链版）。
 ///
@@ -31,6 +32,8 @@ struct SophiaSpecialView: View {
     @State private var loading = true
     /// 这一格最终要显示的那张图（一部片一张，绝不共用）。见 rebuildCovers()。
     @State private var coverMap: [String: URL] = [:]
+    /// 合并封面表重建的那一个任务（见 scheduleCovers）
+    @State private var coverWork: DispatchWorkItem?
 
     private var shown: [VideoItem] {
         let k = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -73,13 +76,26 @@ struct SophiaSpecialView: View {
         .scrollDismissesKeyboard(.immediately)
         .task { rebuild() }
         .onChange(of: store.items.count) { _ in rebuild() }
-        .onChange(of: frames.rev) { _ in rebuildCovers() }
-        .onChange(of: coverStore.rev) { _ in rebuildCovers() }
-        .onChange(of: filter) { _ in rebuildCovers() }
-        .onChange(of: keyword) { _ in rebuildCovers() }
+        .onChange(of: frames.rev) { _ in scheduleCovers() }
+        .onChange(of: coverStore.rev) { _ in scheduleCovers() }
+        .onChange(of: filter) { _ in scheduleCovers() }
+        .onChange(of: keyword) { _ in scheduleCovers() }
         .fullScreenCover(item: $playFile) { file in
             CloudPlayerScreen(file: file)
         }
+    }
+
+    /// 4.369/419：封面表不要「来一个信号就整表重算一遍」。
+    ///
+    /// 截帧队列一开工，frames.rev 一张一涨；CoverStore.rev 每 0.9 秒也会涨一次。
+    /// 以前每个信号都把最多 800 条从头走一遍（每条要问封面地址、判真封面、找自己的帧），
+    /// 主线程上就是自检里 Sophia「列表 70ms 卡 4129ms」、LTXDA 合集「89ms 卡 6299ms」那几下。
+    /// 现在合并成一个 0.4 秒的窗口：这段时间里来多少个信号都只算一次。
+    private func scheduleCovers() {
+        coverWork?.cancel()
+        let w = DispatchWorkItem { rebuildCovers() }
+        coverWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
     }
 
     private func rebuild() {

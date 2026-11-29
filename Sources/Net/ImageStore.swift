@@ -360,15 +360,22 @@ final class ImageStore {
         if let hit = cachedMemory(url, maxPixel: maxPixel, jacketCrop: jacketCrop) { return hit }
 
         // 装在本机的那批封面（file://）直接读，别再往缓存目录里复制一份
+        //
+        // 4.369/419：这一段以前是**同步**的 —— 而卡片是在主线程上 await 进来的，
+        // 等于每张卡都先在主线程上 `Data(contentsOf:)` + 解一张七百多像素的位图。
+        // 合集区（LTXDA）那一屏的封面全是本机截帧（file://），六十一百张挨着来，
+        // 自检里「列表 89ms 却卡了 6299ms」「Sophia 70ms 卡 4129ms」就是这六十次解码。
+        // 现在整段丢到后台任务里，主线程只等结果；内存缓存命中时仍然零成本。
         if url.isFileURL {
-            guard let data = try? Data(contentsOf: url),
-                  let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else {
-                return nil
-            }
-            memory.setObject(img,
-                             forKey: Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop) as NSString,
-                             cost: Self.cost(of: img))
-            return img
+            let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
+            return await Task.detached(priority: .utility) { () -> UIImage? in
+                guard let data = try? Data(contentsOf: url),
+                      let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else {
+                    return nil
+                }
+                Self.shared.memory.setObject(img, forKey: key as NSString, cost: Self.cost(of: img))
+                return img
+            }.value
         }
 
         let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop)

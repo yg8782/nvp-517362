@@ -58,27 +58,16 @@ final class BootGate {
         let cleaned = d.bool(forKey: cleanKey)
         var sm = (attempts >= 1 && !cleaned)
 
-        // 4.339/389：**每个新版本第一次打开，强制先给安全首屏。**
+        // 4.369/419：**新构建号第一次打开，不再强制停在安全首屏。**
         //
-        // 383→388 连着几版都是「装上就打不开」，你每装一次其实是在赌。
-        // 这一版把这个赌局去掉：新版本第一次打开一定是一个极简页面
-        // （只画字，一个单例都不建），上面直接写着上一轮停在哪、日志去哪拿；
-        // 要进正常界面自己点那颗按钮。
-        // 就算正常界面还是崩，下次打开还是回到这个页面 —— 永远进得来、永远拿得到现场。
-        let cur = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
-        let forced = d.string(forKey: forcedKey) ?? ""
-        // 云端模拟器自检每次都是全新容器，如果这里也强制，自检会永远停在安全首屏 ——
-        // 那就一个区都切不到、和「没测」没区别。所以只让真机走这条路，
-        // 模拟器照旧直接测正常界面（真机那条路由我这边装机验证）。
-        #if targetEnvironment(simulator)
-        let forceSafeBoot = false
-        #else
-        let forceSafeBoot = true
-        #endif
-        if forceSafeBoot, !cur.isEmpty, cur != forced {
-            d.set(cur, forKey: forcedKey)
-            sm = true
-        }
+        // 4.339/389 起，每装一个新版第一眼都是「夜匣 · 安全启动」，要用户自己点
+        // 「直接进正常界面」才看得到主屏 —— 本意是「万一新版一开就崩，至少进得来、
+        // 拿得到日志」，实际用起来就是每次升级都先撞一堵墙，还容易被当成闪退。
+        // 自检留痕里那行「boot-first-frame · 安全模式」也是它写下的，**不是崩溃**。
+        //
+        // 现在恢复成熔断本来的语义：**只有上一轮没正常收尾（真崩过）才进安全屏**。
+        // 真崩了的话下一次启动照样进得来 —— 安全那条路没拆。
+        // （上面 `sm` 那条判据就是全部：attempts >= 1 且上一轮没正常收尾。）
 
         safeMode = sm
         // 4.339/389：安全模式这一轮把重活队列扣住（不是不排，是不放）

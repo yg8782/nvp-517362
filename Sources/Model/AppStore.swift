@@ -1359,11 +1359,24 @@ final class AppStore: ObservableObject {
     ///   一屏三十张就是 0.7MB 对 2.2MB 的差别；详情页要原图，别糊。
     func coverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
         let rev = CoverStore.shared.rev
-        if rev != coverURLRev || coverURLBase != base {
+        if coverURLBase != base {
             coverURLCache.removeAll(keepingCapacity: true)
             coverURLNil.removeAll(keepingCapacity: true)
             coverURLRev = rev
             coverURLBase = base
+        } else if rev != coverURLRev {
+            // 4.369/419：补图进度一变，以前是**两张表一起清空**。
+            // 截帧队列一开工，二十二张图轮着往下落，rev 每 0.9 秒涨一次 ——
+            // 也就是每 0.9 秒把这一屏六十一百个封面地址全丢掉重算，
+            // 每次重建都要再走一遍「按 pickcode 找 / 按番号借 / 片墙借」那几层。
+            // 自检里 LTXDA 合集「列表 89ms 却卡了 6299ms」、Sophia「70ms 卡 4129ms」
+            // 都跟这一条有关：列表早就查好了，时间全花在重算封面上。
+            //
+            // 现在只清「确定没封面」那张表（新图落地后它们要重新问一遍，
+            // 这也是当初清空的本意）；已经算出来的地址留着 ——
+            // 官图后来换了，卡片自己那层的 pickVendor 会单独换，不需要整屏重算。
+            coverURLNil.removeAll(keepingCapacity: true)
+            coverURLRev = rev
         }
         // 片墙预热又补上一批封面了：把「确定没封面」那批重新问一遍。
         // 不这么做的话，首屏先把 nil 缓存下来，等预热算出图来卡片也不会变
@@ -1658,20 +1671,38 @@ final class AppStore: ObservableObject {
     /// 但截帧是一张一张回来的：一张就是「清空全表 + 通知整屏重算」，
     /// 一屏一百多张卡跟着抖一百多次，滑起来自然一顿一顿。
     /// 这里合并成「攒一小会儿、一次性刷」，一批新图一起上来，界面只重画一次。
-    private var coverRefreshWork: DispatchWorkItem?
 
     func refreshCoverCache() {
-        coverRefreshWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in
+        // 4.369/419：这里原来每收到一个信号就 cancel 上一个、重新排 1.2 秒。
+        // 可截帧队列是一张一张出图的，只要出图间隔短于 1.2 秒，
+        // 这个定时器就被一直重置 —— 等于永远轮不到执行；而每次重置又都要动一次主线程。
+        // 现在改成「已经在排队就不再排」：一批新图最多 1.5 秒刷一次。
+        guard !coverRefreshPending else { return }
+        coverRefreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
-            self.coverURLCache.removeAll(keepingCapacity: true)
+            self.coverRefreshPending = false
+            // 手指还在快滚：这时候别插进去（最多推三轮，别一直拖）。
+            if CoverDemandGate.shared.bursting, self.coverRefreshPostponed < 3 {
+                self.coverRefreshPostponed += 1
+                self.refreshCoverCache()
+                return
+            }
+            self.coverRefreshPostponed = 0
+            // 只清「确定没封面」那张表：截帧补的是没图的条目，
+            // 已经有地址的那批没变，清掉等于让整屏重新走一遍「按 pickcode 找 / 按番号借」。
             self.coverURLNil.removeAll(keepingCapacity: true)
             self.coverURLRev = -1
-            self.objectWillChange.send()
+            // 不再 objectWillChange.send()：这一下重绘的是整屏一百多张卡，
+            // 而缺图的那几张本来就在听 CoverStore.rev（WaitingCover / CardCover 自己会换图）。
+            // 整屏重画换不来新图，只会把滚动拖顿。
         }
-        coverRefreshWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
     }
+
+    /// 补图刷新被快滚推迟了几轮（见 refreshCoverCache）
+    private var coverRefreshPostponed = 0
+    /// 这一批补图是不是已经排了刷新（见 refreshCoverCache）
+    private var coverRefreshPending = false
 
     /// 搜索词去抖。停手 0.22 秒之后才把关键词交给筛选；
     /// 清空则当场生效（点那个小叉、或者切专区时不该还等半秒）。

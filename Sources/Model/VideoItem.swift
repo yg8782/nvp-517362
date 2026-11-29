@@ -199,11 +199,23 @@ struct VideoItem: Identifiable, Hashable {
         for cat in VaultCategory.allCases where cat != .favorite {
             if cat.matches(self, favorites: favorites) { m |= cat.bit }
         }
-        Self.maskLock.lock()
-        if Self.maskCache.count > 20_000 { Self.maskCache.removeAll(keepingCapacity: true) }
-        Self.maskCache[id] = m
-        Self.maskLock.unlock()
+        Self.stashMask(id, m)
         return m & c.bit != 0
+    }
+
+    /// 把一条的专区位图收进缓存。
+    ///
+    /// 4.369/419：这里的上限原来是 20000，而主库现在两万四千多条 ——
+    /// 第 20001 条一进来就把**整张表清空**，接下来的每一条 `inZone` 都退回
+    /// 「逐条把 14 个专区各算一遍」（里面还有厂牌、官网总账、闭包）。
+    /// 自检里 Jasna「列表 4869ms / 分区筛选 4653ms」、115 库「列表 1005ms」
+    /// 就是这张表被自己清掉之后重算的代价。
+    /// 现在上限放到 12 万（一条 8 字节 + 键，全库也就两三兆），
+    /// 真到上限也只停止收新条目，绝不清空 —— 清空等于让全库重算一遍。
+    private static func stashMask(_ id: String, _ m: UInt64) {
+        maskLock.lock()
+        if maskCache.count < 120_000 || maskCache[id] != nil { maskCache[id] = m }
+        maskLock.unlock()
     }
 
     /// 这一条属于哪些专区（位图）。缓存里有就直接给；没有就算一次全量并写回。
@@ -217,10 +229,7 @@ struct VideoItem: Identifiable, Hashable {
         for c in VaultCategory.allCases where c != .favorite {
             if c.matches(self, favorites: favorites) { v |= c.bit }
         }
-        Self.maskLock.lock()
-        if Self.maskCache.count > 20_000 { Self.maskCache.removeAll(keepingCapacity: true) }
-        Self.maskCache[id] = v
-        Self.maskLock.unlock()
+        Self.stashMask(id, v)
         return v
     }
 
@@ -236,6 +245,10 @@ struct VideoItem: Identifiable, Hashable {
         masks.reserveCapacity(list.count)
         for it in list {
             _ = it.facts
+            // 4.369/419：欧美区去重那一步的「厂牌 / 日期 / 词表」也是一条条跑正则，
+            // 一万三千条一次性算就是自检里那句「去重·解析 917ms」，而它是压在主线程上的。
+            // 这里顺手预热掉（后端在 .background，切区时只剩聚类）。
+            _ = WesternScene.info(it.displayTitle)
             // 这两个也是「认一次就记住」的：厂牌要对着官网总账逐场比，
             // 不预热的话第一次点进欧美区就得现算几千条。
             _ = it.studio
@@ -298,6 +311,8 @@ struct VideoItem: Identifiable, Hashable {
                 if catalogReady { part.reserveCapacity(end - i) }
                 for it in list[i..<end] {
                     _ = it.facts
+                    // 同上：欧美区去重要在切区那一刻认一万三千条厂牌/日期，先在这儿算掉
+                    _ = WesternScene.info(it.displayTitle)
                     guard catalogReady else { continue }
                     _ = it.studio
                     _ = it.strictStudio
@@ -315,8 +330,12 @@ struct VideoItem: Identifiable, Hashable {
                 let stillCurrent: Bool = {
                     Self.maskLock.lock(); defer { Self.maskLock.unlock() }
                     guard Self.warmToken == token else { return false }
-                    if Self.maskCache.count > 20_000 { Self.maskCache.removeAll(keepingCapacity: true) }
-                    for (k, v) in part { Self.maskCache[k] = v }
+                    // 4.369/419：这里以前过 20000 就 removeAll —— 主库两万四千多条，
+                    // 于是预热跑到一半把整表清掉，最后只剩尾巴几千条在表里，
+                    // 其余每条 inZone 都要现算 14 个专区。现在不清，只截上限。
+                    if Self.maskCache.count < 120_000 {
+                        for (k, v) in part { Self.maskCache[k] = v }
+                    }
                     return true
                 }()
                 if !stillCurrent { return }
