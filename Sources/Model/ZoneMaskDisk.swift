@@ -92,14 +92,13 @@ enum ZoneMaskDisk {
         let enc = PropertyListEncoder()
         enc.outputFormat = .binary
         guard let data = try? enc.encode(p) else { return }
-        // 先写临时文件再替换：写到一半被杀掉，留下的半截文件会在下次启动时被当成坏表
-        let tmp = url.deletingLastPathComponent().appendingPathComponent("nv-zone-masks.tmp")
-        do {
-            try data.write(to: tmp, options: .atomic)
-            _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        } catch {
-            try? FileManager.default.removeItem(at: tmp)
-        }
+        // `write(options: .atomic)` 自己就是「先写临时文件再换上去」，
+        // 写到一半被杀掉不会留下半截文件。
+        //
+        // 以前这里用 replaceItemAt，而它要求目标文件**已经存在** ——
+        // 第一次保存时文件还不存在，那一下就抛错、被 catch 吞掉，
+        // 结果是这份缓存永远存不上：每次开机都在重算，看上去就像「改了没生效」。
+        try? data.write(to: url, options: .atomic)
     }
 
     static func drop() {
