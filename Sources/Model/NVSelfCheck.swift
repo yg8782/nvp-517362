@@ -138,7 +138,9 @@ final class NVSelfCheck: ObservableObject {
             // 实测真机两万四千条这一轮要 15~20 秒（423 报告里 01:35:22 重建完才开建，
             // 自检 01:35:36 就开量了）。窗口给到 30 秒，宁可在准备阶段多等，
             // 也别再拿「表还没建全」的兜底数字当界面耗时。
-            while !VideoItem.maskComplete, waited < 120 {   // 最多 30 秒
+            // 只在「真有一条预热在跑」的时候等：模拟器里主片单会被后台重建冲成空的，
+            // 那时预热压根没起，maskComplete 永远是 false，干等满 30 秒纯属浪费。
+            while VideoItem.warmInFlight, !VideoItem.maskComplete, waited < 120 {   // 最多 30 秒
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 waited += 1
             }
@@ -155,15 +157,18 @@ final class NVSelfCheck: ObservableObject {
             let tStudio = CFAbsoluteTimeGetCurrent()
             // 阶段一收尾还要挑一遍索菲娅（两万四千条字串），到阶段二起来可能要一两秒，
             // 所以先等它「起来」，再等它「跑完」——只等后者会当场漏过去。
-            var spin = 0
-            while !VideoItem.warmStudiosRunning, !VideoItem.warmAllDone, spin < 40 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                spin += 1
-            }
-            var waitedStudio = 0
-            while VideoItem.warmStudiosRunning, waitedStudio < 80 {   // 最多 20 秒
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                waitedStudio += 1
+            // 阶段一没建全（表都没有）就别在这儿等：阶段二也不会来。
+            if VideoItem.maskComplete {
+                var spin = 0
+                while !VideoItem.warmStudiosRunning, !VideoItem.warmAllDone, spin < 40 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    spin += 1
+                }
+                var waitedStudio = 0
+                while VideoItem.warmStudiosRunning, waitedStudio < 80 {   // 最多 20 秒
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    waitedStudio += 1
+                }
             }
             let studioMS = (CFAbsoluteTimeGetCurrent() - tStudio) * 1000
             prep.append(("等厂牌解析", Int(studioMS.rounded())))

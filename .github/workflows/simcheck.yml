@@ -245,6 +245,11 @@ jobs:
           # 云端只报「应用没跑自检」，看不出是慢还是死。
           DATA2=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
           mkdir -p "$DATA2/Documents" 2>/dev/null || true
+          # 上一次启动（不带自检参数那次）跑完会留下一份**完整**报告。
+          # 不删掉的话，下面这个「等完整报告」的循环第一次就会命中旧的那份，
+          # 紧接着新一轮又把它覆盖成「进行中」——最后收到的是一份空报告，
+          # 断言就误报成「所有专区都是 0 条」（424 云端那次就是这么错的）。
+          rm -f "$DATA2/Documents/nv-selfcheck.json" "$DATA2/Documents/nv-selfcheck-progress.json"
           for i in $(seq 1 45); do
             # 注意：自检一开跑就会先落一份「进行中」的（"partial": true），
             # 那不是跑完。要看它变成完整报告（不含 partial）才收，

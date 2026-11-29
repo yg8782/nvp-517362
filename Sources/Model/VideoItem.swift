@@ -200,6 +200,13 @@ struct VideoItem: Identifiable, Hashable {
     private(set) static var warmAllDone = false
     /// 阶段二是不是正在跑（自检等它时用来判断「还没开始」还是「正在跑」）
     private(set) static var warmStudiosRunning = false
+    /// 阶段一是不是正在跑。
+    ///
+    /// 4.374/424：自检等位图表时要用它做闸门。模拟器里主片单会被后台重建冲成空的，
+    /// 那时候预热压根没起（`guard !list.isEmpty`），`maskComplete` 永远 false ——
+    /// 自检就在准备阶段白等满 30 秒（云端日志：`等位图表 32511ms · 表缺 · 0 条`）。
+    /// 现在只在「真有一条预热在跑」的时候等。
+    private(set) static var warmInFlight = false
 
     /// 自检用：位图表建了多少条 / 建的时候总账就绪没有。
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
@@ -426,7 +433,9 @@ struct VideoItem: Identifiable, Hashable {
         // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
         // 以前 .utility + 每块只歇 6ms，等于跟主线程抢一半 CPU，
         // 「能点但每次点都慢半拍」有一份是它。
+        Self.warmInFlight = true
         DispatchQueue.global(qos: .background).async {
+            defer { Self.warmInFlight = false }
             // 总账没就绪就不再整段放弃（4.328/377）：以前这里直接 return，
             // 于是 warmFinished 永远是 false，主屏每张卡都走单区兜底、去重每次都现算身份
             // —— 整台机器一直卡着，还看不出原因。
