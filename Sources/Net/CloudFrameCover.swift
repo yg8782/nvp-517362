@@ -193,14 +193,30 @@ enum CloudFrameCover {
         guard let url = maybeURL else {
             return GrabReport(url: nil, step: "取流", detail: why)
         }
-        let asset = AVURLAsset(url: url)
+        // 流式清单（m3u8）和直链 mp4 是两条完全不同的取帧路：
+        // 清单只能用播放器解（抽帧接口对 HLS 一帧都交不出来），直链用抽帧接口最省。
+        let streamed = isStreamPlaylist(url)
         var loadNote = ""
-        let dur: Double
-        do {
-            dur = try await asset.load(.duration).seconds
-        } catch {
-            dur = 0
-            loadNote = "时长读不出来（\(Self.errText(error))）"
+        var dur: Double = 0
+        var session: HLSFrameSession? = nil
+        var directAsset: AVAsset? = nil
+
+        if streamed {
+            // 清单里每个分片多长都写着，先算总时长，省一次网络解析
+            dur = await playlistDuration(url) ?? 0
+            session = await HLSFrameSession.open(url: url, budget: 12)
+            if session == nil {
+                loadNote = "播放器起不来（这条流 AVPlayer 没就绪）"
+            }
+        } else {
+            let asset = AVURLAsset(url: url)
+            directAsset = asset
+            do {
+                dur = try await asset.load(.duration).seconds
+            } catch {
+                dur = 0
+                loadNote = "时长读不出来（\(Self.errText(error))）"
+            }
         }
 
         // ⚠️ 上一版是「第一枪过关就用」。问题在于第一枪永远在同一个位置，
@@ -212,19 +228,33 @@ enum CloudFrameCover {
         // 「精确帧」在流式资源上有时整条都交不出图。第一枪拿不到就不再试精确，
         // 后面统一放宽 —— 不然一张卡要连做十几次精确 seek，比不截还慢。
         var exactBroken = false
+        // 一张卡最多在这儿耗 28 秒：一屏上千张卡，不能让一张卡把整屏拖死
+        let hardDeadline = Date().addingTimeInterval(28)
         for t in candidateTimes(duration: dur) {
-            let at = CMTime(seconds: max(0.5, t), preferredTimescale: 600)
+            if Date() > hardDeadline { break }
             var img: CGImage? = nil
-            if !exactBroken {
-                img = await shotOnce(asset: asset, at: at, tolerance: .zero)
-            }
-            if img == nil {
-                if !exactBroken {
-                    exactBroken = true
-                    if firstFail.isEmpty { firstFail = "\(Int(t))s 精确帧拿不到" }
+            if let live = session {
+                img = await live.frame(at: t, tolerance: 0, budget: 5)
+                if img == nil {
+                    if !exactBroken {
+                        exactBroken = true
+                        if firstFail.isEmpty { firstFail = "\(Int(t))s 精确帧拿不到" }
+                    }
+                    img = await live.frame(at: t, tolerance: 3, budget: 5)
                 }
-                img = await shotOnce(asset: asset, at: at,
-                                     tolerance: CMTime(seconds: 3, preferredTimescale: 600))
+            } else if let asset = directAsset {
+                let at = CMTime(seconds: max(0.5, t), preferredTimescale: 600)
+                if !exactBroken {
+                    img = await shotOnce(asset: asset, at: at, tolerance: .zero)
+                }
+                if img == nil {
+                    if !exactBroken {
+                        exactBroken = true
+                        if firstFail.isEmpty { firstFail = "\(Int(t))s 精确帧拿不到" }
+                    }
+                    img = await shotOnce(asset: asset, at: at,
+                                         tolerance: CMTime(seconds: 3, preferredTimescale: 600))
+                }
             }
             guard let cg = img else {
                 if firstFail.isEmpty { firstFail = "\(Int(t))s 拿不到帧" }
@@ -234,6 +264,22 @@ enum CloudFrameCover {
             if best == nil || s > best!.score { best = (cg, s) }
             if s >= strongScore { break }
         }
+        // 本机兜底那一路要用同一把「一次只开一个播放器」的门，必须先把这个会话收掉，
+        // 不然就变成自己等自己。所有出口都在下面，收在这里最稳。
+        session?.close()
+        session = nil
+        if best == nil, streamed {
+            // 兜底一：少数清单其实是「整段文件挂了个清单壳」，抽帧接口还能救一次。
+            // 只试一次、位置在 20%，别在这儿再耗一轮。
+            let asset = AVURLAsset(url: url)
+            let at = CMTime(seconds: max(0.5, dur * 0.2), preferredTimescale: 600)
+            if let cg = await shotOnce(asset: asset, at: at,
+                                       tolerance: CMTime(seconds: 5, preferredTimescale: 600)) {
+                let s = frameScore(cg)
+                if s > 0 { best = (cg, s) }
+            }
+        }
+
         if best == nil {
             // ② 流式地址一帧都交不出来：改成「把开头几段拉到本地，再从本地文件截」。
             //    系统解码器在流地址上做精确 seek 本来就容易失手；本地文件没有这个问题。
@@ -287,17 +333,44 @@ enum CloudFrameCover {
     /// 自检专用：拿一条现成的流，把「解码」这一段单独走一遍并报出结果。
     /// 只试前三个时间点、每个最多两次（精确 + ±3 秒），十几秒内出结论。
     static func probeFrames(url: URL) async -> String {
-        let asset = AVURLAsset(url: url)
         var out: [String] = []
         var dur: Double = 0
-        do {
-            dur = try await asset.load(.duration).seconds
-            out.append(String(format: "时长 %.0f 秒", dur))
-        } catch {
-            out.append("时长读不出来（\(errText(error))）")
+        let streamed = isStreamPlaylist(url)
+        if streamed {
+            dur = await playlistDuration(url) ?? 0
+            if dur <= 0 {
+                dur = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
+            }
+            out.append("走播放器解码")
+        } else {
+            dur = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
         }
+        out.append(dur > 0 ? String(format: "时长 %.0f 秒", dur) : "时长读不出来")
         let times = Array(candidateTimes(duration: dur).prefix(3))
         var got = 0
+
+        if streamed {
+            guard let live = await HLSFrameSession.open(url: url, budget: 12) else {
+                out.append("播放器起不来（AVPlayer 没就绪）")
+                return out.joined(separator: " · ")
+            }
+            defer { live.close() }
+            for t in times {
+                if let cg = await live.frame(at: t, tolerance: 0, budget: 6) {
+                    got += 1
+                    out.append("\(Int(t))s ✓ \(Int(frameScore(cg))) 分")
+                } else if let cg = await live.frame(at: t, tolerance: 3, budget: 6) {
+                    got += 1
+                    out.append("\(Int(t))s ✓ 放宽后 \(Int(frameScore(cg))) 分")
+                } else {
+                    out.append("\(Int(t))s ✕ 拿不到帧")
+                }
+                if got > 0 { break }
+            }
+            return out.joined(separator: " · ")
+        }
+
+        let asset = AVURLAsset(url: url)
         for t in times {
             let at = CMTime(seconds: max(0.5, t), preferredTimescale: 600)
             if let cg = await shotOnce(asset: asset, at: at, tolerance: .zero) {
@@ -315,72 +388,145 @@ enum CloudFrameCover {
         return out.joined(separator: " · ")
     }
 
-    /// 最后一道兜底：把清单开头的几个分片拉到本地拼成一个临时文件，再从本地截一帧。
+    /// 最后一道兜底：把**目标位置那一段**分片拉到本地，再用播放器从本地文件截一帧。
     ///
-    /// 为什么需要它：系统解码器（AVFoundation）在**流式**地址上做精确定位经常
-    /// 整条都交不出图 —— 25 张卡全军覆没就是这种「一步都走不动」的样子。
-    /// 本地文件不存在这个问题，seek 是确定性的。
-    /// 只在流式那一路彻底失败时才跑，正常卡片不会多下任何一个字节。
+    /// 上一版是把清单开头四段直接首尾相接，它有三个硬伤：
+    ///   · 拼的常常是片头 logo 那几秒；
+    ///   · 清单要是 AES-128 加密的，拼起来就是一堆密文；
+    ///   · fMP4 的 init 段里 moov 常常写着「时长 0」，于是拿不到时长就直接放弃。
+    /// 用户那行「拼出来的片段读不出时长（160213 字节）」就是这三条撞一起的样子。
+    ///
+    /// 这一版：按 EXTINF 算出目标时间落在哪一段，只下 init + 那一段（+ 下一段），
+    /// 然后用播放器解本地文件（不靠 moov 里那个时长），加密的直接认输 ——
+    /// 加密那条只有在线播放器那一路能解。
     private static func localSegmentFrame(_ url: URL) async -> (img: CGImage?, note: String) {
         guard !url.isFileURL else { return (nil, "已经是本地地址") }
         guard url.host == "127.0.0.1" || url.host == "localhost" else {
             return (nil, "不是本机中转地址（\(url.host ?? "?")），拉分片带不上 115 身份")
         }
-        guard let text = await fetchText(url) else { return (nil, "本机清单取不到") }
-
-        var initSeg: URL?
-        var segs: [URL] = []
-        for raw in text.split(separator: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            if line.hasPrefix("#EXT-X-MAP") {
-                if let k = line.range(of: "URI=\"") {
-                    let after = line[k.upperBound...]
-                    if let close = after.firstIndex(of: "\""),
-                       let u = URL(string: String(after[..<close]), relativeTo: url)?.absoluteURL {
-                        initSeg = u
-                    }
-                }
-                continue
-            }
-            if line.hasPrefix("#") { continue }
-            guard let u = URL(string: line, relativeTo: url)?.absoluteURL else { continue }
-            segs.append(u)
+        guard let list = await loadMediaList(url) else { return (nil, "本机清单取不到") }
+        guard !list.segments.isEmpty else { return (nil, "清单里没有分片") }
+        if list.encrypted {
+            return (nil, "清单是 AES 加密的，分片拼成本地文件解不开")
         }
-        guard !segs.isEmpty else { return (nil, "清单里没有分片") }
-        // 4 段足够走到「正片开始之后」；再多纯属白下流量
-        let take = Array(segs.prefix(4))
+
+        let total = list.total > 0 ? list.total : list.segments.reduce(0) { $0 + $1.duration }
+        let target = total > 20 ? total * 0.2 : 0
+        var idx = 0
+        for (i, s) in list.segments.enumerated() where s.start <= target { idx = i }
 
         var body = Data()
-        var isFMP4 = false
-        if let initSeg = initSeg {
+        if let initSeg = list.initSeg {
             guard let d = await fetchData(initSeg, cap: 4 << 20) else { return (nil, "init 段取不到") }
             body.append(d)
-            isFMP4 = true
         }
-        for seg in take {
-            guard let d = await fetchData(seg, cap: 12 << 20) else { return (nil, "分片取不到") }
+        var picked = [idx]
+        if idx + 1 < list.segments.count { picked.append(idx + 1) }
+        for i in picked {
+            guard let d = await fetchData(list.segments[i].url, cap: 24 << 20) else { continue }
             if body.count + d.count > 40 << 20 { break }
             body.append(d)
         }
-        guard body.count > 60_000 else { return (nil, "分片太小（\(body.count) 字节）") }
+        guard body.count > 20_000 else { return (nil, "分片太小（\(body.count) 字节）") }
 
+        let ext = list.initSeg == nil ? "ts" : "mp4"
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nvframe-\(UUID().uuidString).\(isFMP4 ? "mp4" : "ts")")
+            .appendingPathComponent("nvframe-\(UUID().uuidString).\(ext)")
         guard (try? body.write(to: tmp, options: .atomic)) != nil else { return (nil, "临时文件写不进") }
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let asset = AVURLAsset(url: tmp)
-        let dur = (try? await asset.load(.duration))?.seconds ?? 0
-        guard dur.isFinite, dur > 3 else { return (nil, "拼出来的片段读不出时长（\(body.count) 字节）") }
-        // 开头那几段里常是片头 logo，往后挪一点再取
-        for t in [dur * 0.55, dur * 0.75, dur * 0.35] {
-            let at = CMTime(seconds: max(1.0, t), preferredTimescale: 600)
-            if let cg = await shotOnce(asset: asset, at: at, tolerance: CMTime(seconds: 2, preferredTimescale: 600)) {
-                if frameScore(cg) >= minScore { return (cg, "") }
+        guard let s = await HLSFrameSession.open(url: tmp, budget: 8) else {
+            return (nil, "本地片段播放器起不来（\(body.count) 字节）")
+        }
+        defer { s.close() }
+
+        let segStart = list.segments[idx].start
+        let segDur = max(list.segments[idx].duration, 1)
+        let local = min(max(target - segStart, 0.3), segDur * 0.8)
+        for off in [local, segDur * 0.5, 0.3] {
+            if let cg = await s.frame(at: off, tolerance: 1.5, budget: 6),
+               frameScore(cg) >= minScore {
+                return (cg, "")
             }
         }
-        return (nil, "片段 \(Int(dur)) 秒，里面没截到合格画面")
+        return (nil, "本地片段 \(Int(segDur)) 秒，里面没截到合格画面")
+    }
+
+    /// 一条清单拆开以后的样子。
+    private struct MediaList {
+        var segments: [(url: URL, start: Double, duration: Double)] = []
+        var initSeg: URL? = nil
+        var total: Double = 0
+        var encrypted = false
+        var isMaster = false
+        var variants: [(url: URL, bandwidth: Int)] = []
+    }
+
+    /// 这条地址是不是流式清单。本机中转发出来的一定是清单；115 的转码档地址里也带 .m3u8。
+    private static func isStreamPlaylist(_ url: URL) -> Bool {
+        if url.isFileURL { return false }
+        if url.absoluteString.lowercased().contains(".m3u8") { return true }
+        return url.host == "127.0.0.1" || url.host == "localhost"
+    }
+
+    private static func parsePlaylist(_ text: String, base: URL) -> MediaList {
+        var m = MediaList()
+        m.isMaster = HLSLadder.isMaster(text)
+        if m.isMaster {
+            m.variants = HLSLadder.variants(in: text, base: base)
+                .map { (url: $0.url, bandwidth: $0.bandwidth) }
+            return m
+        }
+        var cursor: Double = 0
+        var pending: Double = 0
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-MAP") {
+                if let uri = HLSLadder.attribute("URI", in: line),
+                   let u = HLSLadder.resolve(uri, base: base) {
+                    m.initSeg = u
+                }
+                continue
+            }
+            if line.hasPrefix("#EXT-X-KEY") {
+                let method = (HLSLadder.attribute("METHOD", in: line) ?? "").uppercased()
+                if !method.isEmpty, method != "NONE" { m.encrypted = true }
+                continue
+            }
+            if line.hasPrefix("#EXTINF") {
+                let body = line.replacingOccurrences(of: "#EXTINF:", with: "")
+                let head = body.split(separator: ",").first.map(String.init) ?? body
+                pending = Double(head.trimmingCharacters(in: .whitespaces)) ?? 0
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+            guard let u = HLSLadder.resolve(line, base: base) else { continue }
+            m.segments.append((u, cursor, max(pending, 0)))
+            cursor += max(pending, 0)
+            pending = 0
+        }
+        m.total = cursor
+        return m
+    }
+
+    /// 主清单往下走一层拿到媒体清单（只跟一层，别在畸形的清单上绕圈）。
+    private static func loadMediaList(_ url: URL, depth: Int = 0) async -> MediaList? {
+        guard let text = await fetchText(url) else { return nil }
+        let m = parsePlaylist(text, base: url)
+        if m.isMaster {
+            guard depth < 2 else { return nil }
+            // 只要一帧：挑码率最低那档，拉得快、解得出就行
+            let pick = m.variants.min { $0.bandwidth < $1.bandwidth } ?? m.variants.first
+            guard let v = pick?.url else { return nil }
+            return await loadMediaList(v, depth: depth + 1)
+        }
+        return m
+    }
+
+    private static func playlistDuration(_ url: URL) async -> Double? {
+        guard let m = await loadMediaList(url), m.total > 0 else { return nil }
+        return m.total
     }
 
     private static func fetchText(_ url: URL) async -> String? {
@@ -651,7 +797,7 @@ final class CloudFrameQueue: ObservableObject {
     /// 截帧规则版本。抬一格，以前那些「试满三次、以后都别试了」的记录就作废一次。
     /// 4.364/414：截帧从 115 裸地址换成中转低码流（以前分片一律 403，从没成功过），
     /// 老库里的失败计数全是那次 403 留下的，必须清掉，不然这一格要等到第二天才重试。
-    private static let triesVersion = "2026-11-30-local-fallback"
+    private static let triesVersion = "2026-11-30-hls-player"
     private static let triesVersionKey = "nv.cloudframe.tries.v"
     private var maxTriesPerDay: Int { 4 }
 
@@ -692,7 +838,10 @@ final class CloudFrameQueue: ObservableObject {
         UserDefaults.standard.set(tries, forKey: CloudFrameQueue.triesKey)
     }
 
-    private var limit: Int { NVDevice.compact ? 3 : 5 }
+    /// 4.368：截帧改成「开播放器解」以后，每一格比以前重得多。
+    /// 3GB 老机型同时开三个播放器会跟播放页抢解码器，压到 2；大内存机型 4 封顶。
+    /// 真正卡的是一把「一次只开一个播放器」的门，这里只是别让一堆任务干等着。
+    private var limit: Int { NVDevice.compact ? 2 : 4 }
 
     /// 自检要看这几个数
     private(set) var okCount = 0
