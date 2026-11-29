@@ -185,7 +185,6 @@ final class AppStore: ObservableObject {
     }
 
     private var wLikeMemo: [String: (stamp: ItemStamp, value: Bool)] = [:]
-    private var wInfoMemo: [String: (stamp: ItemStamp, value: WesternScene.Info)] = [:]
     private var dayKeyMemo: [String: (stamp: ItemStamp, value: Int)] = [:]
     private var hideMemo: [String: (stamp: ItemStamp, hit: Bool)] = [:]
 
@@ -201,12 +200,11 @@ final class AppStore: ObservableObject {
 
     /// 片名里抠出来的厂牌 / 日期 / 词表（正则，贵）
     private func westernInfoCached(_ it: VideoItem) -> WesternScene.Info {
-        let s = ItemStamp(it)
-        if let m = wInfoMemo[it.id], m.stamp == s { return m.value }
-        let v = WesternScene.info(it.displayTitle)
-        if wInfoMemo.count > 40000 { wInfoMemo.removeAll(keepingCapacity: true) }
-        wInfoMemo[it.id] = (s, v)
-        return v
+        // 4.370/420：这里以前是「按 ItemStamp 记 memo」，而 ItemStamp 里要算 it.studio。
+        // studio 的缓存 stamp 带着「官网总账就绪」这一位 —— 总账一就绪，整批 stamp 全变，
+        // 一万三千条 Info 就地重算，自检里那句「去重·解析 909ms」就是它。
+        // Info 本身只看片名，直接用 WesternScene 自己的 NSCache 就够，不必再拼一套。
+        WesternScene.info(it.displayTitle)
     }
 
     /// 发行日期拍成 yyyymmdd（月份-日期那种还要问 Calendar，贵）
@@ -2177,7 +2175,17 @@ final class AppStore: ObservableObject {
             infos[i] = info
             // 桶 = 厂牌（认不出就用 studio，再不行用第一个实词）+ 发行日期，
             // 组里再靠词表判（没日期就只能靠片名逐词对上，绝不乱并）
-            groups[WesternScene.bucket(info, studio: it.studio), default: []].append(i)
+            //
+            // 4.370/420：有日期或有厂牌的片，分桶根本用不到 studio；但以前 studio
+            // 是当函数参数先求值的 —— 一万三千条每条都要过一遍厂牌判定，
+            // 就是自检里「去重·欧美 939ms」。这里先判，能不用就不用。
+            let key: String
+            if info.date != nil || !info.brand.isEmpty {
+                key = WesternScene.bucket(info)
+            } else {
+                key = WesternScene.bucket(info, studio: it.studio)
+            }
+            groups[key, default: []].append(i)
         }
         NVPerf.add("去重·解析", (CFAbsoluteTimeGetCurrent() - tSetup) * 1000)
         guard groups.contains(where: { $0.value.count > 1 }) else { return list }

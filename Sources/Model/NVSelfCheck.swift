@@ -106,7 +106,10 @@ final class NVSelfCheck: ObservableObject {
         let finalSnap = store.items
         DispatchQueue.global(qos: .userInitiated).async { VideoItem.warmFacts(finalSnap) }
         var waited = 0
-        while !VideoItem.warmFinished, waited < 48 {
+        // 4.370/420：上限从 12 秒提到 24 秒。预热现在不管官网总账就绪与否都会建表，
+        // 两万四千多条 × 13 个专区，老机器上要几秒；等不到的话下面量到的就是空表兜底，
+        // 数字会一直难看（而且不是真卡）。
+        while !VideoItem.warmFinished, waited < 96 {
             try? await Task.sleep(nanoseconds: 250_000_000)
             waited += 1
         }

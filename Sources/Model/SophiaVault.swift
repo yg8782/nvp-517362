@@ -145,13 +145,28 @@ enum SophiaVault {
     /// 三千多条每次重挑一遍是白烧 —— 片单没变就直接拿上次那份。
     private static var cacheKey = ""
     private static var cacheList: [VideoItem] = []
+    /// 预热现在会在后台线程也调一次（整库认名字要几秒，不能再压在主线程），
+    /// 跟界面那条调用会撞在一起，读写这把锁。
+    private static let cacheLock = NSLock()
 
     static func pickCached(from all: [VideoItem]) -> [VideoItem] {
-        let key = "\(all.count)|\(all.first?.id ?? "")|\(all.last?.id ?? "")"
-        if key == cacheKey { return cacheList }
+        // 4.370/420：以前 key 只拼「数量 + 第一条 + 最后一条」。
+        // 片库重建后头尾往往是同一条，这个 key 就误命中、或者该命中时又不命中，
+        // 于是自检里 Sophia 那一格在主线程现算 3.7 秒。加上中间那条，key 稳得多。
+        let mid = all.count > 2 ? all[all.count / 2].id : ""
+        let key = "\(all.count)|\(all.first?.id ?? "")|\(all.last?.id ?? "")|\(mid)"
+        cacheLock.lock()
+        if key == cacheKey {
+            let hit = cacheList
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
         let list = pick(from: all)
+        cacheLock.lock()
         cacheKey = key
         cacheList = list
+        cacheLock.unlock()
         return list
     }
 

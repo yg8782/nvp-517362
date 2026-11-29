@@ -1056,13 +1056,37 @@ final class XxxClub: ObservableObject {
     }
 
     /// 今天（美国时间）官网一共发了几场 —— 状态条上写一句，别让人以为没更新。
+    private var todayCountCache: (day: String, at: Date, value: Int)?
+    private var todayCountBusy = false
     var officialTodayCount: Int {
         let today = VixenGroupCatalog.usTodayString()
-        var n = 0
-        for series in VixenGroupCatalog.seriesNames {
-            n += VixenGroupCatalog.shared.scenes(series: series, from: today, through: today).count
+        if let c = todayCountCache, c.day == today,
+           Date().timeIntervalSince(c.at) < 300 {
+            return c.value
         }
-        return n
+        // 4.370/420：这一段要按八个系列各扫一遍官网总表。以前每次读都在主线程重扫，
+        // 自检里 XXXClub 那 1.4 秒卡顿就有它一份（状态条那一行每帧都在问）。
+        // 现在：没缓存先给 0，后台算完回主线程刷新 —— 这一行晚半秒出来没人会在意，
+        // 但主线程不能为它停一下。
+        if !todayCountBusy {
+            todayCountBusy = true
+            let day = today
+            let series = VixenGroupCatalog.seriesNames
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var n = 0
+                for s in series {
+                    n += VixenGroupCatalog.shared
+                        .scenes(series: s, from: day, through: day).count
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.todayCountCache = (day, Date(), n)
+                    self.todayCountBusy = false
+                    self.objectWillChange.send()
+                }
+            }
+        }
+        return todayCountCache?.value ?? 0
     }
 
     /// 官网接下来那一场（美国时间还没到的）。

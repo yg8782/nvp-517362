@@ -167,6 +167,12 @@ struct VideoItem: Identifiable, Hashable {
     /// 以前是每条片子 × 每个专区的 `matches`（里面还有闭包和字符串比较）。
     private static let maskLock = NSLock()
     private static var maskCache: [String: UInt64] = [:]
+    /// 这张位图表建的时候，官网总账是不是就绪的。
+    ///
+    /// 4.370/420：这一位必须单独记。表在总账就绪前建的那一轮里，「欧美TVB」那一位是空的；
+    /// 光看 `VixenGroupCatalog.shared.ready` 事后变 true 没用 —— 表还是缺一位，
+    /// 切进欧美区就会空。凡是「表不是就绪后建的」，这一格一律现算。
+    private static var maskHasCatalog = false
     /// 预热跑完了没有。自检要等它，不然量到的是冷缓存。
     private(set) static var warmFinished = false
     /// 每条的 facts（身份 / 4K / 中字）算完没有。
@@ -181,7 +187,14 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskLock.lock()
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
-        if let mask { return mask & c.bit != 0 }
+        if let mask {
+            // 4.370/420：预热是在官网总账就绪前跑的那一轮里，「欧美TVB」这一位是空的。
+            // 这一格单独现算，别的格照旧查表（只有这一格依赖总账）。
+            if c == .eutvb, !Self.maskHasCatalog {
+                return c.matches(self, favorites: favorites)
+            }
+            return mask & c.bit != 0
+        }
 
         // 预热还没跑完（刚启动、片单刚落地那一瞬）：**只算当前这一个区**就返回。
         //
@@ -222,12 +235,27 @@ struct VideoItem: Identifiable, Hashable {
     /// 分类面板要的是**所有**专区的数量，一次算全量比「每个区各遍历一遍库」便宜得多。
     func zoneMask(_ favorites: Set<String>) -> UInt64 {
         Self.maskLock.lock()
-        let m = Self.maskCache[id]
+        let cached = Self.maskCache[id]
         Self.maskLock.unlock()
-        if let m { return m }
+        if let m = cached {
+            // 表是总账就绪前建的那一轮：只缺「欧美TVB」这一位，补这一位就行，
+            // 别为了它把 13 个区全重算（那是计数面板 2.2 秒的来源）。
+            if Self.maskHasCatalog || !VixenGroupCatalog.shared.ready { return m }
+            var v = m
+            if VaultCategory.eutvb.matches(self, favorites: favorites) {
+                v |= VaultCategory.eutvb.bit
+            }
+            return v
+        }
+        let ready = VixenGroupCatalog.shared.ready
         var v: UInt64 = 0
         for c in VaultCategory.allCases where c != .favorite {
+            if c == .eutvb && !ready { continue }
             if c.matches(self, favorites: favorites) { v |= c.bit }
+        }
+        // 总账还没就绪：这一格单独补一位，计数面板才不会显示 0。
+        if !ready, VaultCategory.eutvb.matches(self, favorites: favorites) {
+            v |= VaultCategory.eutvb.bit
         }
         Self.stashMask(id, v)
         return v
@@ -237,32 +265,46 @@ struct VideoItem: Identifiable, Hashable {
     /// 由 `AppStore.mergeAll`（本来就在后台线程）调，界面完全感觉不到。
     static func warmFacts(_ list: [VideoItem]) {
         Self.warmFinished = false
-        // 总账没就绪就先不算归属：「欧美TVB」那一格要靠官网核过才算数，
-        // 这时候算出来的位图会把整区标成「不属于」。等 readyNote 之后
-        // AppStore 会重建一次、再预热一次。
-        guard VixenGroupCatalog.shared.ready else { return }
+        // 4.370/420：这里以前是 `guard VixenGroupCatalog.shared.ready else { return }`。
+        //
+        // 官网总账是开机后异步读的，而自检（以及冷启动头几秒）的预热正好撞在它前面：
+        // 那一下就整段返回，maskCache 一张都没写进去。之后每个区切过去都要逐条现算
+        // 14 个专区 —— 自检里 Jasna「列表 4914ms / 计数 2276ms」就是这么来的。
+        // 419 只把表的上限从 2 万抬到 12 万，等于给一张空表扩容，所以数字一点没动。
+        //
+        // 现在总账没就绪也照建：先算 13 个跟总账无关的区，
+        // 「欧美TVB」那一位留空，readyNote 触发重建时再补上。
+        let catalogReady = VixenGroupCatalog.shared.ready
         var masks: [String: UInt64] = [:]
         masks.reserveCapacity(list.count)
         for it in list {
             _ = it.facts
-            // 4.369/419：欧美区去重那一步的「厂牌 / 日期 / 词表」也是一条条跑正则，
-            // 一万三千条一次性算就是自检里那句「去重·解析 917ms」，而它是压在主线程上的。
-            // 这里顺手预热掉（后端在 .background，切区时只剩聚类）。
+            // 欧美区去重那一步的「厂牌 / 日期 / 词表」也是正则，这里预热进全局缓存，
+            // 切区时 AppStore 那边就只查表（自检里「去重·解析 909ms」就是它没命中）。
             _ = WesternScene.info(it.displayTitle)
-            // 这两个也是「认一次就记住」的：厂牌要对着官网总账逐场比，
-            // 不预热的话第一次点进欧美区就得现算几千条。
-            _ = it.studio
-            _ = it.strictStudio
+            if catalogReady {
+                // 厂牌要对着官网总账逐场比，认一次记一次。
+                // 总账没就绪时先不算：那会儿算出来的是「片名开头」占位，
+                // 存进缓存也没用（stamp 里带 ready，就绪后照样重算）。
+                _ = it.studio
+                _ = it.strictStudio
+            }
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
+                if c == .eutvb && !catalogReady { continue }
                 if c.matches(it, favorites: []) { m |= c.bit }
             }
             masks[it.id] = m
         }
         Self.maskLock.lock()
         Self.maskCache = masks
+        Self.maskHasCatalog = catalogReady
         Self.maskLock.unlock()
         Self.warmFinished = true
+        // 索菲娅那一格是「独立页面」，挑片要全库逐条认她的名字（两万四千条字符串）；
+        // 主线程第一次算就是自检里那 3.7 秒。预热阶段顺手把结果备好，
+        // 切进去时 pickCached 的 key 一致，直接命中。
+        _ = SophiaVault.pickCached(from: list)
     }
 
     /// 预热代数：后一轮一起来，前一轮就作废（片单连着变的时候别让旧的盖新的）。
@@ -313,19 +355,19 @@ struct VideoItem: Identifiable, Hashable {
                     _ = it.facts
                     // 同上：欧美区去重要在切区那一刻认一万三千条厂牌/日期，先在这儿算掉
                     _ = WesternScene.info(it.displayTitle)
-                    guard catalogReady else { continue }
-                    _ = it.studio
-                    _ = it.strictStudio
+                    if catalogReady {
+                        _ = it.studio
+                        _ = it.strictStudio
+                    }
                     var m: UInt64 = 0
                     for c in VaultCategory.allCases where c != .favorite {
+                        // 4.370/420：总账没就绪时不再整块跳过，只空出「欧美TVB」这一位。
+                        // 以前这里 `guard catalogReady else { continue }`，结果是
+                        // 预热跑完了表里依然是空的，切区全靠现算。
+                        if c == .eutvb && !catalogReady { continue }
                         if c.matches(it, favorites: []) { m |= c.bit }
                     }
                     part[it.id] = m
-                }
-                if !catalogReady {
-                    i = end
-                    if i < list.count { Thread.sleep(forTimeInterval: 0.02) }
-                    continue
                 }
                 let stillCurrent: Bool = {
                     Self.maskLock.lock(); defer { Self.maskLock.unlock() }
@@ -344,7 +386,16 @@ struct VideoItem: Identifiable, Hashable {
             }
             guard Self.warmIsCurrent(token) else { return }
             Self.factsWarmed = true
-            if catalogReady { Self.warmFinished = true }
+            Self.maskLock.lock()
+            if catalogReady { Self.maskHasCatalog = true }
+            Self.maskLock.unlock()
+            // 4.370/420：总账没就绪也把「预热完成」放出去 —— 13 个区的位图已经齐了，
+            // 只差「欧美TVB」那一位，那个由 readyNote 后的重建补。
+            // 不置这一位的话，界面永远走单区兜底，看到的内容对、但每次切区都在现算。
+            Self.warmFinished = true
+            // 索菲娅那一格是独立页面：挑片要全库逐条认她的名字，主线程第一次算
+            // 就是自检里那 3.7 秒。放在 .background 上顺手备好，切进去直接命中。
+            _ = SophiaVault.pickCached(from: list)
             // 去重那个降级版本（AppStore.dedupeByIdentity 冷启动用便宜钥匙）
             // 靠这条信号换成完整版；此刻 identity 全在缓存里，重算只有几十毫秒。
             DispatchQueue.main.async {
