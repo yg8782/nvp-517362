@@ -14,7 +14,7 @@ struct NVSelfCheckCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("依次切过每个专区，量三件事：切过去要多久、主线程有几次卡过 300ms 以上、每个区有多少条能拿到封面地址。跑一次半分钟，跑的时候停在设置页别动。")
+            Text("依次切过每个专区，量：切过去要多久、时间花在哪一步、主线程卡在哪个阶段、每个区的条数与去重前后、封面拿不拿得到地址、图塞进卡框会被裁掉多少。跑完最上面自动列【主因判断】，没把握的项会写「测不了」，不会拿 0 冒充没问题。跑一次半分钟，跑的时候停在设置页别动。\n\n没有数字可算的那些（颜色、间距、字号、弹窗遮挡、旋转后的版面、字幕位置）还是要截图，那几项报告里不装。")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.dim.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)

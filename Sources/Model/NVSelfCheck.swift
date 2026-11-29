@@ -343,6 +343,20 @@ final class NVSelfCheck: ObservableObject {
             out += "\n【留痕（关键步）】\n" + tail + "\n"
         }
 
+        // 别让报告看着像「什么都查了」：有些事本来就没有数字可算，早点说清楚，
+        // 用户就不用猜「这条没报是不是没问题」。
+        let noSample = geoDict.allSatisfy { (($0["withImage"] as? Int) ?? 0) == 0 }
+        if noSample {
+            out += "\n【封面几何这一轮没样本】\n"
+            out += "  磁盘里一张封面都没有 —— 先在各个专区各滑一屏，再回来跑一次；\n"
+            out += "  不然只能量到「有没有封面地址」，量不到「裁掉多少 / 会不会糊」。\n"
+        }
+        out += "\n【这份报告能查 / 查不到】\n"
+        out += "  能查：切区耗时与分段占比、卡顿卡在哪一步、各区条数与去重前后、\n"
+        out += "        封面裁掉多少 / 会不会糊 / 拿不到地址的几张、取图成败与失败原因\n"
+        out += "  查不到：颜色饱和度、间距排版、字号、弹窗有没有挡住按钮、四向旋转后的版面、\n"
+        out += "        字幕位置 —— 这几项没有数字可算，要截图\n"
+
         let report: [String: Any] = [
             "version": Self.versionText,
             "device": UIDevice.current.model,
