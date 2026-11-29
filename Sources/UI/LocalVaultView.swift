@@ -188,8 +188,11 @@ struct LocalVaultView: View {
 
     private var statRow: some View {
         HStack(spacing: 12) {
+            // 对表挪到后台之后，第一次进来会有一小会儿还没出数：
+            // 这时候说「核对中…」，别先摆一个「0 部」吓人。
             statCard(title: "本地存了",
-                     value: "\(vault.rows.count) 部",
+                     value: (vault.scanning && vault.rows.isEmpty)
+                        ? "核对中…" : "\(vault.rows.count) 部",
                      sub: LocalVault.sizeText(vault.localBytes),
                      accent: true)
             statCard(title: "设备还能用",

@@ -105,7 +105,11 @@ enum WesternScene {
 
     private static let cache: NSCache<NSString, Box> = {
         let c = NSCache<NSString, Box>()
-        c.countLimit = 20000
+        // 4.373/423：20000 → 40000。
+        // 欧美TVB 13945 条 + 115 库两万多条一起过这个缓存，上限压在 2 万时
+        // 它**自己把自己挤出去**：进一个区算一遍、下一个区又从头算一遍。
+        // 422 报告里「去重·解析 744ms」在欧美TVB 和 115 库各出现一次，就是这个。
+        c.countLimit = 40000
         return c
     }()
 

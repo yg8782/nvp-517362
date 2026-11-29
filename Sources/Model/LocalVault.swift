@@ -61,6 +61,11 @@ final class LocalVault: ObservableObject {
 
     private let fm = FileManager.default
     private let work = DispatchQueue(label: "nv.localvault", qos: .utility)
+    /// 上一次算完的输入指纹 / 正在算的输入指纹（同一批不重复算）
+    private var lastSig = ""
+    private var runningSig = ""
+    /// 代数：中途换了片单，旧那一份就别写回来了
+    private var refreshGen = 0
 
     private init() {}
 
@@ -140,14 +145,66 @@ final class LocalVault: ObservableObject {
 
     // MARK: - 核对
 
+    /// 一次核对的输入指纹：条数 + 首尾 id。
+    /// 片单没变就别再算一遍 —— 自检每切一次区、本地库每重绘一次都会调进来。
+    private static func signature(local: [VideoItem], remote: [VideoItem]) -> String {
+        let l = local.count, r = remote.count
+        return "\(l)|\(r)|\(local.first?.id ?? "-")|\(local.last?.id ?? "-")|\(remote.first?.id ?? "-")|\(remote.last?.id ?? "-")"
+    }
+
+    /// 核对的结果（纯值，后台算完再回主线程写状态）。
+    /// 名字别叫 Result：那会遮住 Swift.Result，后面谁用一下都要绕。
+    struct Cmp {
+        var rows: [LocalVaultRow] = []
+        var localBytes = 0
+        var missing: [VideoItem] = []
+        var missingTotal = 0
+        var remoteTotal = 0
+        var pairedFirm = 0
+        var pairedSoft = 0
+        var note = ""
+        var elapsed: Double = 0
+    }
+
     /// 主入口。`remote` 传主库（不含本地片）那一批。
     ///
-    /// 算一次要把几千条片名的键算出来，所以名字 → (精确键, 软键) 在这儿带一份便签：
-    /// 同一个名字只算一次（115 里同一部片常常有三四个来源各一条），
-    /// A10X 上这一点差别是「一点就出来」和「转两秒」的区别。
+    /// 算一次要把两万多条片名的键算出来，所以名字 → (精确键, 软键) 在这儿带一份便签：
+    /// 同一个名字只算一次（115 里同一部片常常有三四个来源各一条）。
+    ///
+    /// 4.373/423：**整段挪到后台**。
+    /// 以前这两万多条在主线程上算（每条还要过一遍正则 + 词表），`LocalVaultView.onAppear`
+    /// 一露面就转几秒 —— 422 报告里「本地视频 0 条却卡了 7719ms、卡在『列表·其它』」
+    /// 就是它：列表早算完了，时间全花在这一页的对表上。
+    /// 现在主线程只负责收参数、算完那一刻写回状态。
     func refresh(local: [VideoItem], remote: [VideoItem]) {
-        let started = Date()
+        let sig = Self.signature(local: local, remote: remote)
+        guard sig != lastSig, sig != runningSig else { return }
+        runningSig = sig
         scanning = true
+        refreshGen &+= 1
+        let gen = refreshGen
+        let t0 = CFAbsoluteTimeGetCurrent()
+        // 卡顿探针要能说出「按住的到底是谁」：这一段以前没打点，
+        // 报告里就把它算在「列表·其它」头上，误导了整整一版。
+        NVStage.enter("本地库·对表")
+        work.async { [weak self] in
+            guard let self else { return }
+            let r = Self.compare(local: local, remote: remote)
+            DispatchQueue.main.async {
+                NVPerf.add("本地库·对表", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                // 中途又换了一批片单：这一份已经过期，别拿旧的盖新的
+                guard gen == self.refreshGen else { return }
+                self.apply(r)
+                self.lastSig = sig
+                self.runningSig = ""
+            }
+        }
+    }
+
+    /// 纯计算，不碰任何 @Published。**只能在后台调。**
+    private static func compare(local: [VideoItem], remote: [VideoItem]) -> Cmp {
+        let started = CFAbsoluteTimeGetCurrent()
+        var out = Cmp()
 
         var memo: [String: (firm: String, soft: String)] = [:]
         memo.reserveCapacity(remote.count + local.count)
@@ -155,10 +212,10 @@ final class LocalVault: ObservableObject {
         func keys(name: String, code: String) -> (firm: String, soft: String) {
             let k = name + "\u{1}" + code
             if let hit = memo[k] { return hit }
-            let firm = Self.firmKey(code: code, name: name)
+            let firm = firmKey(code: code, name: name)
             // 认得出番号的就不做软对了：番号已经足够确定，
             // 再加一层「片名人名」只会把同系列的别的片误判成已存。
-            let soft = firm.hasPrefix("c:") ? "" : Self.softKey(name)
+            let soft = firm.hasPrefix("c:") ? "" : softKey(name)
             let v = (firm: firm, soft: soft)
             memo[k] = v
             return v
@@ -172,7 +229,7 @@ final class LocalVault: ObservableObject {
         var totalLocal = 0
 
         for it in local {
-            let name = Self.nameOf(it)
+            let name = nameOf(it)
             let k = keys(name: name, code: it.code)
             if !k.firm.isEmpty { localFirm.insert(k.firm) }
             if !k.soft.isEmpty { localSoft.insert(k.soft) }
@@ -196,7 +253,7 @@ final class LocalVault: ObservableObject {
 
         for it in remote where it.source != "local" {
             remoteCount += 1
-            let name = Self.nameOf(it)
+            let name = nameOf(it)
             let k = keys(name: name, code: it.code)
             if !k.firm.isEmpty { remoteFirm.insert(k.firm) }
             if !k.soft.isEmpty { remoteSoft.insert(k.soft) }
@@ -225,19 +282,31 @@ final class LocalVault: ObservableObject {
         }
         rowsOut.sort { $0.bytes > $1.bytes }
 
-        let elapsed = Date().timeIntervalSince(started)
         // 覆盖率只算「确定」那部分：软对是猜的，猜的不能当已存报给人看
         let percent = remoteCount > 0 ? Int((Double(firmHit) / Double(remoteCount)) * 100) : 0
 
-        self.rows = rowsOut
-        self.localBytes = totalLocal
-        self.missing = miss
-        self.missingTotal = missTotal
-        self.remoteTotal = remoteCount
-        self.pairedFirm = firmHit
-        self.pairedSoft = softHit
-        let cost = String(format: "%.2f", elapsed)
-        self.note = "片墙 \(remoteCount) 部 · 确定对上 \(firmHit) 部（\(percent)%）· 片名软对 \(softHit) 部（单列，不算进覆盖）· 用时 \(cost) 秒"
+        out.rows = rowsOut
+        out.localBytes = totalLocal
+        out.missing = miss
+        out.missingTotal = missTotal
+        out.remoteTotal = remoteCount
+        out.pairedFirm = firmHit
+        out.pairedSoft = softHit
+        out.elapsed = CFAbsoluteTimeGetCurrent() - started
+        out.note = "片墙 \(remoteCount) 部 · 确定对上 \(firmHit) 部（\(percent)%）· 片名软对 \(softHit) 部（单列，不算进覆盖）· 用时 \(String(format: "%.2f", out.elapsed)) 秒"
+        return out
+    }
+
+    /// 把算好的结果写回对外状态。**只在主线程调。**
+    private func apply(_ r: Cmp) {
+        rows = r.rows
+        localBytes = r.localBytes
+        missing = r.missing
+        missingTotal = r.missingTotal
+        remoteTotal = r.remoteTotal
+        pairedFirm = r.pairedFirm
+        pairedSoft = r.pairedSoft
+        note = r.note
 
         // 4) 磁盘：容量和「其它文件」都走后台，别卡住这一帧
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -246,7 +315,7 @@ final class LocalVault: ObservableObject {
             freeBytes = v.volumeAvailableCapacityForImportantUsage ?? 0
             totalBytes = Int64(v.volumeTotalCapacity ?? 0)
         }
-        let videoBytes = totalLocal
+        let videoBytes = r.localBytes
         work.async { [weak self] in
             let others = Self.directoryBytes(docs) - videoBytes
             DispatchQueue.main.async {

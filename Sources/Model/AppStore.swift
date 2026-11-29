@@ -2270,15 +2270,18 @@ final class AppStore: ObservableObject {
     private func sortedNewerFirst(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·排序")
-        var keys: [String: Int] = [:]
-        keys.reserveCapacity(list.count)
-        for it in list where keys[it.id] == nil { keys[it.id] = dayKey(it) }
-        return list.sorted { a, b in
-            let ka = keys[a.id] ?? 0
-            let kb = keys[b.id] ?? 0
-            if ka != kb { return ka > kb }
-            return a.title < b.title
+        // 4.373/423：改成「日期拍进平行数组 + 排下标」。
+        // 以前每比较一次都要去字典里捞两下（一万四千条 ≈ 28 万次字典查找），
+        // 422 报告里欧美TVB「排序 832ms」就是这么来的。现在比较全程只碰 Int，
+        // 最后按排好的下标重排一次，代价只是搬一次结构体。
+        var ks = [Int](repeating: 0, count: list.count)
+        for i in 0..<list.count { ks[i] = dayKey(list[i]) }
+        var idx = Array(0..<list.count)
+        idx.sort { a, b in
+            if ks[a] != ks[b] { return ks[a] > ks[b] }
+            return list[a].title < list[b].title
         }
+        return idx.map { list[$0] }
     }
 
     /// MissAV 无码破解区：按发行日期 新 → 旧。

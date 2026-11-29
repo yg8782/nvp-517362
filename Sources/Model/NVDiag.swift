@@ -77,6 +77,13 @@ enum NVLayoutProbe {
         var small480 = 0          // 图宽 < 480px：大卡上会糊
         var small360 = 0
         var imgARSum = 0.0
+        /// 这里的图是从哪来的：本地文件（封面库 / 视频截帧）/ 只在网图缓存里
+        var fromFile = 0
+        var fromCache = 0
+        /// 视频截帧（16:9 画面）。它塞进竖框按定义就要裁两侧，单列出来，
+        /// 不跟「封面选得不对」混在一起报警。
+        var frames = 0
+        var frameCrops: [Double] = []
     }
 
     /// 这一格卡片的框比例 —— 跟 `RootView` 里 `euZone` / `japanWideZone` 那两段
@@ -120,13 +127,25 @@ enum NVLayoutProbe {
         for it in list.prefix(limit) {
             z.sampled += 1
             guard let url = coverURL(it) else { continue }
-            guard let px = ImageStore.shared.cachedPixelSize(url), px.width > 8, px.height > 8 else {
+            // 4.373/423：**本地文件也要读。**
+            // 以前这里只问 `ImageStore.cachedPixelSize`（网图缓存那张表），
+            // 可封面库里那批（`CoverStore` 存好的竖版）和视频截帧存下来的是**本地文件**，
+            // 在这张表里永远查不到 —— 于是 Jasna / MissAV / Sophia 全都报
+            // 「磁盘里一张封面都没有」，LTXDA 报「缓存里没有 47」。
+            // 屏幕上明明有图的卡，报告说没图，整栏数字就没法用。
+            let px: CGSize?
+            if url.isFileURL {
+                px = Self.pixelSizeOfFile(url, capped: 4096)
+            } else {
+                px = ImageStore.shared.cachedPixelSize(url)
+            }
+            guard let px, px.width > 8, px.height > 8 else {
                 z.noCache += 1
                 continue
             }
             z.withImage += 1
+            if url.isFileURL { z.fromFile += 1 } else { z.fromCache += 1 }
             let rawAR = px.width / px.height
-            z.imgARSum += Double(rawAR)
 
             // 4.372/422：日系那几格拿到的是官网「封面+封底」拼图（1.34~1.62），
             // 渲染层（CoverImage.autoJacket）会按框高裁出**右半正面**再铺 ——
@@ -134,9 +153,22 @@ enum NVLayoutProbe {
             // 421 报告里 LTXDA 合集写着「平均裁掉 42% · 最多 60%」，
             // 那条是误报（那一区屏幕上跟别的日系卡一模一样）。
             // 这里先按渲染层的真实结果折算，再算裁切。
-            let imgAR: CGFloat = (z.boxAR < 0.9 && rawAR > 1.30 && rawAR < 1.68)
+            // 判定跟渲染层**逐字一致**（CoverStore.looksLikeJacketPair：1.34~1.62 且宽≥240），
+            // 上一版自己写了个 1.30~1.68 的宽区间，跟渲染层不是一套，仍然会对不上。
+            let isJacket = rawAR > 1.34 && rawAR < 1.62 && px.width >= 240
+            let imgAR: CGFloat = (z.boxAR < 0.9 && isJacket)
                 ? CoverStore.officialPosterAspect
                 : rawAR
+
+            // 视频截帧：16:9 的画面塞进竖框，按定义就要裁两侧。它是「没有封面」时的兜底，
+            // 不是封面选错了 —— 单独记一笔，别把它算进「裁超 20%」的告警里。
+            if px.width > px.height, rawAR > 1.66, rawAR < 1.90, !isJacket {
+                z.frames += 1
+                z.frameCrops.append(cropRatio(imgAR: rawAR, boxAR: z.boxAR))
+                continue
+            }
+            // 「图平均」只算封面本身，把截帧排除（16:9 拉进来会把平均数带偏）
+            z.imgARSum += Double(imgAR)
 
             // 框按这张图的比例摆的那几格（日系 147:200 / 欧美 640:724）：
             // 比例差不多的就是「整张铺进去、一个像素都不裁」，别记成一笔裁切。
@@ -168,7 +200,11 @@ enum NVLayoutProbe {
                 + "（从没进过这一区，或者图全没落地）"
         }
         var s = "\(title)：框 \(fmt(z.boxAR)) · 取样 \(z.sampled) 张（有图 \(z.withImage)"
-        s += z.noCache > 0 ? " · 缓存里没有 \(z.noCache)）" : "）"
+        s += z.noCache > 0 ? " · 没落地 \(z.noCache)）" : "）"
+        if z.frames > 0 {
+            let avgF = z.frameCrops.isEmpty ? 0 : z.frameCrops.reduce(0, +) / Double(z.frameCrops.count)
+            s += "\n    其中视频截帧 \(z.frames) 张（16:9 画面进竖框，按定义要裁两侧，平均 \(pct(avgF))，属预期）"
+        }
         let avg = z.crops.isEmpty ? 0 : z.crops.reduce(0, +) / Double(z.crops.count)
         s += "\n    平均裁掉 \(pct(avg))"
         if z.worstCrop > 0.05 {
@@ -180,10 +216,24 @@ enum NVLayoutProbe {
             s += "\n    图宽 < 480px \(z.small480) 张（大卡会糊）"
             if z.small360 > 0 { s += " · < 360px \(z.small360) 张（明显糊）" }
         }
-        if z.withImage > 0 {
-            s += "\n    框 \(fmt(z.boxAR)) vs 图平均 \(fmt(CGFloat(z.imgARSum / Double(z.withImage))))"
+        let covers = max(1, z.withImage - z.frames)
+        if covers > 0 {
+            s += "\n    框 \(fmt(z.boxAR)) vs 图平均 \(fmt(CGFloat(z.imgARSum / Double(covers))))"
         }
         return s
+    }
+
+    /// 本地文件里的像素尺寸（只读文件头，不解整张图）。
+    ///
+    /// `capped` 只是个保险：万一有人塞进来一张巨图，也别让 ImageIO 去读全身。
+    static func pixelSizeOfFile(_ url: URL, capped: Int = 4096) -> CGSize? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(src) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0, w <= capped, h <= capped else { return nil }
+        return CGSize(width: w, height: h)
     }
 
     static func fmt(_ v: CGFloat) -> String { String(format: "%.3f", Double(v)) }
@@ -201,7 +251,10 @@ enum NVLayoutProbe {
             "over20": z.over20,
             "wholeFit": z.wholeFit,
             "small480": z.small480,
-            "small360": z.small360
+            "small360": z.small360,
+            "fromFile": z.fromFile,
+            "fromCache": z.fromCache,
+            "frames": z.frames
         ]
         if !z.worstLabel.isEmpty { d["worstLabel"] = z.worstLabel }
         return d

@@ -296,7 +296,15 @@ final class NVSelfCheck: ObservableObject {
                 if !hit.zone.isEmpty { s += "（\(hit.zone)）" }
                 if hit.stage != "-" && !hit.stage.isEmpty {
                     s += " ← \(hit.stage)"
-                    if hit.heldMS > 300 { s += "·已 \(Int(hit.heldMS.rounded()))ms" }
+                    if hit.heldMS > 300 {
+                        s += "·已 \(Int(hit.heldMS.rounded()))ms"
+                    } else if hit.ms > 2000 {
+                        // 卡了两秒以上，可打点说「进这一步才几百毫秒」——
+                        // 那按住的就不是列表，是列表之外的活（页面 onAppear、写盘、后台抢占）。
+                        // 422 报告里「本地视频 0 条卡 7719ms ← 列表·其它」就是这种，
+                        // 当时没这句话，整条被读成了列表慢。
+                        s += "（这一段本身没耗时，是别的活按住的主线程）"
+                    }
                 } else {
                     s += " ← 无打点"
                 }
@@ -442,7 +450,11 @@ final class NVSelfCheck: ObservableObject {
                 if !hit.zone.isEmpty { s += "（\(hit.zone)）" }
                 if hit.stage != "-" && !hit.stage.isEmpty {
                     s += " ← \(hit.stage)"
-                    if hit.heldMS > 300 { s += "·已 \(Int(hit.heldMS.rounded()))ms" }
+                    if hit.heldMS > 300 {
+                        s += "·已 \(Int(hit.heldMS.rounded()))ms"
+                    } else if hit.ms > 2000 {
+                        s += "（这一段本身没耗时，是别的活按住的主线程）"
+                    }
                 } else {
                     s += " ← 无打点"
                 }
