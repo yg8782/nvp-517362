@@ -296,11 +296,19 @@ enum NVVerdict {
                       catalogReady: Bool,
                       stalls: [NVStallHit],
                       zoneTops: [(title: String, seg: String, ms: Double, total: Double)],
-                      coverNil: Int) -> [String] {
+                      coverNil: Int,
+                      coldPrep: Bool = false) -> [String] {
 
         var out: [String] = []
         var n = 0
         func add(_ s: String) { n += 1; out.append("  \(n). " + s) }
+
+        // 0. 开量时预热还没跑完 —— 这一条必须排第一。
+        // 冷缓存下量出来的「去重·解析 913ms」不是界面的真实耗时，
+        // 425 就是拿这种数字当结论的，等于对着影子修机器。
+        if coldPrep {
+            add("开量时预热还没跑完 —— 下面的切区耗时含冷缓存，只能看个大概，不能拿来判界面快慢")
+        }
 
         // 1. 位图表：这一条是切区慢的总开关。表没建全，每个区都在逐条现算，
         //    界面上的表现是「切过去先卡两三秒，之后才顺」。

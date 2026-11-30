@@ -64,10 +64,14 @@ final class NVSelfCheck: ObservableObject {
         var zones: [[String: Any]] = []
         var lines: [String] = []
         var sampleLines: [String] = []
+        /// 拿不到封面地址的前三条（带片名）：只报「9 张」没法查是哪九张
+        var coverMissSamples: [String] = []
         var geoLines: [String] = []
         var geoDict: [[String: Any]] = []
         var zoneTops: [(title: String, seg: String, ms: Double, total: Double)] = []
         var coverNilTotal = 0
+        /// 开量时预热还没跑完 —— 这一轮的切区耗时含冷缓存，只能当参考
+        var coldPrep = false
 
         // 黑匣子先起来：之后主线程不管被什么占住，它都照旧每 5 秒把「当前阶段」写进
         // Documents/nv-selfcheck-progress.json。上一轮连挂两次，就是报告只在最后写，
@@ -132,48 +136,43 @@ final class NVSelfCheck: ObservableObject {
         // 以前这段只在模拟器分支里，真机根本不等 —— 423 那一整张报告的卡顿
         // 和 Jasna 那两行，有一大半量的是预热，不是界面。
         if !store.items.isEmpty {
-            NVSelfCheckProbe.shared.setPhase("准备：等位图表")
+            // ⚠️ 预热等待（4.376/426 重写）
+            //
+            // 425 报告里最误导的一段：准备阶段 0ms 就放行了 —— 因为查的时候
+            // 预热**还没起来**（`warmInFlight=false`）。于是后面一边建表一边量，
+            // 整轮量到的全是冷缓存：欧美TVB「去重·解析 913ms / 去重 1975ms」，
+            // 而同一段代码在预热跑完之后只有几十毫秒。
+            // 那不是界面慢，是秒表按在了错的时刻 —— 上一轮我就是照着这些数字去改代码的。
+            //
+            // 现在只有一个判据：**位图表建全 + 阶段二（厂牌/欧美解析）收尾**。
+            // 两个条件都满足才算准备好，最多等 45 秒；等不到就在报告里明写「冷缓存」，
+            // 数字照写，但标注不作数 —— 报告只有一个用处：说真话。
+            NVSelfCheckProbe.shared.setPhase("准备：等预热跑完")
             let tWarm = CFAbsoluteTimeGetCurrent()
             var waited = 0
-            // 实测真机两万四千条这一轮要 15~20 秒（423 报告里 01:35:22 重建完才开建，
-            // 自检 01:35:36 就开量了）。窗口给到 30 秒，宁可在准备阶段多等，
-            // 也别再拿「表还没建全」的兜底数字当界面耗时。
-            // 只在「真有一条预热在跑」的时候等：模拟器里主片单会被后台重建冲成空的，
-            // 那时预热压根没起，maskComplete 永远是 false，干等满 30 秒纯属浪费。
-            while VideoItem.warmInFlight, !VideoItem.maskComplete, waited < 120 {   // 最多 30 秒
+            var sawWarm = false
+            var idle = 0
+            while waited < 180 {            // 最多 45 秒
+                if VideoItem.warmInFlight || VideoItem.warmStudiosRunning { sawWarm = true; idle = 0 }
+                if VideoItem.maskComplete && VideoItem.warmAllDone { break }
+                // 阶段一建全了、阶段二也不在跑、而且没人在建 —— 说明这一轮就这么结束了
+                // （被掐断 / 没排上），再等下去只是空耗 45 秒。留 3 秒容忍，别把
+                // 「下一拍才起来的预热」当成跑完了。
+                if VideoItem.maskComplete, !VideoItem.warmStudiosRunning, !VideoItem.warmInFlight {
+                    idle += 1
+                    if idle >= 12 { break }
+                }
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 waited += 1
             }
             let tableMS = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
-            prep.append(("等位图表", Int(tableMS.rounded())))
+            coldPrep = !(VideoItem.maskComplete && VideoItem.warmAllDone)
+            prep.append(("等预热", Int(tableMS.rounded())))
             NVTrace.mark("selfcheck-prep",
-                         "等位图表 \(Int(tableMS.rounded()))ms · 等 \(waited * 250)ms · "
-                         + "表\(VideoItem.maskComplete ? "全" : "缺") · \(VideoItem.maskStats.rows) 条")
-
-            // 阶段二：厂牌 / 严格厂牌 / 欧美场景解析（去重·解析 要用的那份缓存）。
-            // 不跑完的话，欧美TVB 每切一次都在冷算 —— 423 把上限抬到 4 万也没用，
-            // 因为那会儿缓存里根本还没东西。
-            NVSelfCheckProbe.shared.setPhase("准备：等厂牌解析")
-            let tStudio = CFAbsoluteTimeGetCurrent()
-            // 阶段一收尾还要挑一遍索菲娅（两万四千条字串），到阶段二起来可能要一两秒，
-            // 所以先等它「起来」，再等它「跑完」——只等后者会当场漏过去。
-            // 阶段一没建全（表都没有）就别在这儿等：阶段二也不会来。
-            if VideoItem.maskComplete {
-                var spin = 0
-                while !VideoItem.warmStudiosRunning, !VideoItem.warmAllDone, spin < 40 {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    spin += 1
-                }
-                var waitedStudio = 0
-                while VideoItem.warmStudiosRunning, waitedStudio < 80 {   // 最多 20 秒
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    waitedStudio += 1
-                }
-            }
-            let studioMS = (CFAbsoluteTimeGetCurrent() - tStudio) * 1000
-            prep.append(("等厂牌解析", Int(studioMS.rounded())))
-            NVTrace.mark("selfcheck-prep",
-                         "等厂牌解析 \(Int(studioMS.rounded()))ms · \(VideoItem.warmAllDone ? "跑完了" : "没跑完（按现状量）")")
+                         "等预热 \(Int(tableMS.rounded()))ms · 等 \(waited * 250)ms · "
+                         + "表\(VideoItem.maskComplete ? "全" : "缺") · \(VideoItem.maskStats.rows) 条 · "
+                         + "阶段二\(VideoItem.warmAllDone ? "跑完" : "没收尾")"
+                         + (sawWarm ? "" : " · 预热没起来"))
 
             // 日期键（欧美区排序要用）：整库一遍几百毫秒，属于准备，不是界面耗时。
             NVSelfCheckProbe.shared.setPhase("准备：日期键")
@@ -282,17 +281,40 @@ final class NVSelfCheck: ObservableObject {
             let standalone = (cat == .magnet || cat == .xxxclub)
             let shownCount = standalone ? total : list.count
 
+            // 封面地址采样 + 几何采样（4.376/426 重写）
+            //
+            // 425 报告里「9434ms（LTXDA 合集）卡在「列表·其它」」—— 列表那段早就跑完了
+            // （它自己写着「列表 85ms」），时间全花在这里：60 张卡的封面地址要一层层
+            // 往上算（按 pickcode 找 → 按番号借 → 片墙借 → 兜底），全在主线程上。
+            // 而且以前**算了两遍**（一次数「有没有地址」，一次给几何用）。
+            //
+            // 现在：只算一遍，结果两头共用；每 6 张让一次行，主线程喘口气；
+            // 阶段名打成「自检·封面采样」—— 它再慢，报告也只会说是我在采样，
+            // 不会再冒充「界面卡了 9 秒」。
+            NVSelfCheckProbe.shared.setPhase("采样 \(cat.title) 封面")
+            NVStage.enter("自检·封面采样")
+            var coverMap: [String: URL] = [:]
             var withURL = 0
             var nilURL = 0
+            var idx = 0
             for it in list.prefix(60) {
-                if store.coverURL(for: it) != nil { withURL += 1 } else { nilURL += 1 }
+                if let u = store.coverURL(for: it) {
+                    coverMap[it.id] = u
+                    withURL += 1
+                } else {
+                    nilURL += 1
+                    if coverMissSamples.count < 3 {
+                        coverMissSamples.append("\(cat.title)：\(it.code.isEmpty ? "（无番号）" : it.code) | \(it.title.prefix(46))")
+                    }
+                }
+                idx += 1
+                if idx % 6 == 0 { await Task.yield() }
             }
             coverNilTotal += nilURL
 
-            // 封面几何：卡框是代码里定死的比例，图的真实像素在磁盘缓存文件头里。
-            // 两者一比就能说出「裁掉多少 / 会不会糊」，不用把界面画出来，也不用截图。
             let geo = NVLayoutProbe.sample(category: cat, section: store.section, list: list,
-                                           coverURL: { store.coverURL(for: $0) })
+                                           coverURL: { coverMap[$0.id] ?? store.coverURL(for: $0) })
+            NVStage.enter("切区 \(cat.title)")
             geoLines.append(NVLayoutProbe.line(title: cat.title, geo))
             var geoRow = NVLayoutProbe.dict(geo)
             geoRow["zone"] = cat.title
@@ -395,9 +417,14 @@ final class NVSelfCheck: ObservableObject {
             // 423 的报告之所以自相矛盾（Jasna 2589ms 而别的区 90ms），
             // 就是因为开量的时候表还没建全，量的是兜底路径。这一版先等完再量，
             // 等的时间写在这儿，读报告的人才知道这批数字是「预热跑完之后」的。
-            if let w = prep.first(where: { $0.0 == "等位图表" }), w.1 >= 3000 {
-                out += "  （开机预热 \(w.1 / 1000) 秒才把位图表建全；这之前切区走的是逐条现算的兜底路，"
-                out += "下面各区的数字是建全之后量的）\n"
+            if let w = prep.first(where: { $0.0 == "等预热" }), w.1 >= 3000 {
+                out += "  （开机预热 \(w.1 / 1000) 秒才把位图表和厂牌缓存备齐；这之前切区走的是逐条现算的兜底路，"
+                out += "下面各区的数字是备齐之后量的）\n"
+            }
+            // 4.376/426：等不到就直说。425 的准备阶段 0ms 就放行，整轮量的是冷缓存，
+            // 报告读起来却像「欧美TVB 去重要 2 秒」—— 照着这个数字改代码等于对影子修机器。
+            if coldPrep {
+                out += "  ⚠️ 等满 45 秒预热也没跑完 —— 这一轮的切区耗时含冷缓存，只能当参考，别拿来判界面快慢。\n"
             }
         }
         // 报告最上面先给结论：位图表建全没有、一区的耗时花在哪段、卡在哪个阶段。
@@ -410,7 +437,8 @@ final class NVSelfCheck: ObservableObject {
                                       catalogReady: VixenGroupCatalog.shared.ready,
                                       stalls: stalls,
                                       zoneTops: zoneTops,
-                                      coverNil: coverNilTotal)
+                                      coverNil: coverNilTotal,
+                                      coldPrep: coldPrep)
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
@@ -434,6 +462,10 @@ final class NVSelfCheck: ObservableObject {
         }
         if !sampleLines.isEmpty {
             out += "\n【卡片上显示的字】\n" + sampleLines.joined(separator: "\n") + "\n"
+        }
+        if !coverMissSamples.isEmpty {
+            out += "\n【拿不到封面地址的卡（前 3 条）】\n"
+            out += coverMissSamples.map { "  " + $0 }.joined(separator: "\n") + "\n"
         }
         out += "\n【片库】总 \(store.items.count) 条 · 收藏 \(store.favorites.count) · 看过 \(store.history.count)\n"
         // 留痕尾巴：卡顿到底花在哪一步，光看「几次 >300ms」看不出来。
@@ -555,10 +587,11 @@ final class NVSelfCheck: ObservableObject {
             // 423 的报告之所以自相矛盾（Jasna 2589ms 而别的区 90ms），
             // 就是因为开量的时候表还没建全，量的是兜底路径。这一版先等完再量，
             // 等的时间写在这儿，读报告的人才知道这批数字是「预热跑完之后」的。
-            if let w = prep.first(where: { $0.0 == "等位图表" }), w.1 >= 3000 {
-                out += "  （开机预热 \(w.1 / 1000) 秒才把位图表建全；这之前切区走的是逐条现算的兜底路，"
-                out += "下面各区的数字是建全之后量的）\n"
+            if let w = prep.first(where: { $0.0 == "等预热" }), w.1 >= 3000 {
+                out += "  （开机预热 \(w.1 / 1000) 秒才把位图表和厂牌缓存备齐；这之前切区走的是逐条现算的兜底路，"
+                out += "下面各区的数字是备齐之后量的）\n"
             }
+            // 冷缓存那句在跑完的主报告里判定（这里只写准备了多久）。
         }
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
@@ -598,7 +631,10 @@ final class NVSelfCheck: ObservableObject {
     private static func traceTail(limit: Int = 24) -> String? {
         guard let url = NVTrace.fileURL,
               let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let keys = ["ms", "import", "rebuild", "warm", "stall", "launch", "feed", "seed"]
+        let keys = ["ms", "import", "rebuild", "warm", "stall", "launch", "feed", "seed",
+                    // 4.376/426：启动那几段（init / 首帧 / 真界面 / 片墙首建）也要进来 ——
+                    // 425 的 13.45 秒就是因为这几行被过滤掉了，报告里只剩一个总数。
+                    "boot-"]
         let picked = text.split(separator: "\n")
             .map(String.init)
             .filter { line in keys.contains { line.lowercased().contains($0) } }

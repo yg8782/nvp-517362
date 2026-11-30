@@ -285,6 +285,7 @@ final class XxxClub: ObservableObject {
         // 片墙首建（四千多条：解码 → 同片合并 → 逐条建卡 → 建借图索引）
         // 全在这一次 init 里、全在主线程。留两笔痕，卡住时一眼看出是「没进来」
         // 还是「进来了出不去」。
+        let initT0 = CFAbsoluteTimeGetCurrent()
         NVTrace.mark("boot-xxxclub-init-start")
         // 用户口径：这一区只更新 8 大系列、只要 4K、别的厂商一律过滤。
         // 老版本这两个开关是关着的，装上新版先把口径对齐一次。
@@ -342,7 +343,8 @@ final class XxxClub: ObservableObject {
                 NVTrace.step("")
             }
         }
-        NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条 · 建卡等首帧")
+        let initMS = Int((CFAbsoluteTimeGetCurrent() - initT0) * 1000)
+        NVTrace.mark("boot-xxxclub-init-done", "\(records.count) 条 · 用了 \(initMS)ms · 建卡等首帧")
 
         // 官网总账加载完（或更新完）：把片墙里的记录按官网重核一遍。
         // 服务器索引带的那些不用重算，只补官方封面/日期；老缓存里没带的在这里补核。

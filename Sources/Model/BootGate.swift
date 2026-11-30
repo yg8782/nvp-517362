@@ -26,6 +26,13 @@ final class BootGate {
     private var uiUpAt: Date?
     /// 重活放行过了（放行只放一次）
     private var flushed = false
+    /// 首帧（壳 / 第一屏）画出来那一刻 —— 用来看「首帧之后到真界面」这段空窗
+    ///
+    /// 4.376/426：425 报告里 `boot-ui-up · 起来 13450ms`，而前几版都是 213~242ms。
+    /// 首帧到真界面之间夹着主屏那棵树（片墙 / 磁力库几个单例在属性里建），
+    /// 到底是谁把它们拖住了，光有一个总秒数看不出来。现在把空窗单独记一笔。
+    private var releasedAt: Date?
+    /// 排队等首帧之后再跑的重活
     private var deferred: [() -> Void] = []
     /// 4.339/389：安全模式期间把队列**扣住**，不放行。
     ///
@@ -118,6 +125,7 @@ final class BootGate {
         lock.lock()
         if released { lock.unlock(); return }
         released = true
+        releasedAt = Date()
         lock.unlock()
 
         let d = UserDefaults.standard
@@ -140,8 +148,16 @@ final class BootGate {
         uiUp = true
         uiUpAt = Date()
         let spent = Int(Date().timeIntervalSince(startedAt) * 1000)
+        let gap = releasedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
         lock.unlock()
-        NVTrace.mark("boot-ui-up", "真界面挂上 · 起来 \(spent)ms")
+        NVTrace.mark("boot-ui-up", "真界面挂上 · 起来 \(spent)ms · 首帧后 \(gap)ms")
+        // 4.376/426：首帧到真界面这段空窗超过 2 秒就得点名。
+        // 425 是 13450ms 全落在这段里 —— 主屏那棵树上几个单例（片墙 / 磁力库）
+        // 在属性初始化里就建，全在主线程；总秒数看不出是谁，这里把「当时在上一步」写下来。
+        if gap > 2000 {
+            let st = NVStage.current()
+            NVTrace.note("launch-slow-view \(gap)ms · 停在「\(st.name)」已 \(Int(st.heldMS.rounded()))ms")
+        }
         // 4.338/388：挂上之后先让这一帧真提交出去（0.9 秒），再放重活。
         // 386 是「挂上就放」，等于跟卡片墙首帧挤同一帧；真机上主线程一被按住，
         // 连外壳都换不过来，看上去就是永久停在启动画面。

@@ -637,10 +637,19 @@ struct VideoItem: Identifiable, Hashable {
             // 就是自检里那 3.7 秒。放在 .background 上顺手备好，切进去直接命中。
             _ = SophiaVault.pickCached(from: list)
             // 落盘：下一次开机直接读回来，不必再算这两万四千条。
-            Self.maskLock.lock()
-            let finalMasks = Self.maskCache
-            Self.maskLock.unlock()
+            //
+            // 4.376/426：落盘前按**当前片单**裁一遍。
+            // 425 报告里「位图表 24787 / 主片单 24781」—— 多出来的 6 条是上一轮
+            // 留在内存里的老条目（片单删过/换过 id）。多几条不影响切区，
+            // 但报告的数字从此永远对不上，读报告的人会以为表建歪了。
+            // 表只该回答「当前这部片属于哪些区」，不在片单里的条目没有存在意义。
             let finalIds = list.map { $0.id }
+            Self.maskLock.lock()
+            var finalMasks = [String: UInt64](minimumCapacity: finalIds.count)
+            for id in finalIds { if let m = Self.maskCache[id] { finalMasks[id] = m } }
+            if finalMasks.isEmpty { finalMasks = Self.maskCache }   // 保险：宁可留着，也别写成空表
+            Self.maskCache = finalMasks
+            Self.maskLock.unlock()
             DispatchQueue.global(qos: .utility).async {
                 ZoneMaskDisk.save(masks: finalMasks, ids: finalIds, catalogReady: catalogReady)
             }
