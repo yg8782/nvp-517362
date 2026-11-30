@@ -185,6 +185,30 @@ final class ImageStore {
     /// 图床健康：连续连不上的域名先压到队尾，别让每张卡都在它身上白等一轮超时
     private var hostStrikes: [String: Int] = [:]
     private var hostDead: [String: Date] = [:]
+    /// 本地封面解码闸（4.379/429）。
+    /// 老机上这是另一种「卡死」：一屏六七十张卡同时进视野，每个格子都去
+    /// `Data(contentsOf:)` + 解一张图 —— 两个核被这几十个后台任务吃满，
+    /// 主线程连排帧都抢不到 CPU。428 报告里那条「5282ms 卡在自检·封面采样」
+    /// 就是这么来的：采样那一段自己只算了 120ms（单张最贵 2ms），
+    /// 剩下五秒全是这一屏在解码，采样器只是排队排在后面。
+    /// 现在本地解码也排队，最多 2~3 张同时解；首屏会慢一点点，
+    /// 但主线程拿得回 CPU，手指按下去就有反应。
+    private let decodeGate: ImageGate
+
+    /// 正在解码本地封面的张数（4.379/429）。
+    /// 探针记卡顿时会顺手带上它：「主线程被按住五秒、那一刻正在解几张图」，
+    /// 这条假设要么被证实、要么当场被打掉，不用再靠一轮轮报告猜。
+    private static let busyLock = NSLock()
+    private static var busyCount = 0
+    static var decodeBusy: Int {
+        busyLock.lock(); defer { busyLock.unlock() }
+        return busyCount
+    }
+    private static func busy(_ delta: Int) {
+        busyLock.lock()
+        busyCount = max(0, busyCount + delta)
+        busyLock.unlock()
+    }
 
     private init() {
         // 4GB 那代按 96MB 收；几屏封面照样够，但不会顶到系统内存警告，
@@ -194,6 +218,8 @@ final class ImageStore {
         memory.countLimit = NVDevice.compact ? 240 : 320
         // 取图并发：老机器开 4 条就够快，多了只是在抢带宽和 CPU
         gate = ImageGate(limit: NVDevice.compact ? 4 : 6)
+        // 本地解码：老机器 2 条（A10X 两个核，再多就是跟主线程抢），新机器 3 条
+        decodeGate = ImageGate(limit: NVDevice.compact ? 2 : 3)
         let cfg = URLSessionConfiguration.default
         // 18 秒对一张 30KB 的小图太长了：网络一抖，几十张卡各自挂半个小时，
         // 一屏就全空着等超时。10 秒取不回来基本就是取不回来了，早点失败早点让卡片走重试。
@@ -385,7 +411,13 @@ final class ImageStore {
         // 现在整段丢到后台任务里，主线程只等结果；内存缓存命中时仍然零成本。
         if url.isFileURL {
             let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
-            return await Task.detached(priority: .utility) { () -> UIImage? in
+            // 4.379/429：这一段以前是**不限并发**的。一屏七十张卡同时进视野，
+            // 就是七十个 Data(contentsOf:) + 七十次解码一起上，两个核瞬间吃满，
+            // 主线程连排帧都抢不到 —— 报告里那五秒的卡顿不是自检造成的，
+            // 是这一屏在解图。现在排队，最多 2~3 张同时解。
+            await decodeGate.acquire()
+            Self.busy(1)
+            let img: UIImage? = await Task.detached(priority: .utility) { () -> UIImage? in
                 guard let data = try? Data(contentsOf: url),
                       let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else {
                     return nil
@@ -393,6 +425,9 @@ final class ImageStore {
                 Self.shared.memory.setObject(img, forKey: key as NSString, cost: Self.cost(of: img))
                 return img
             }.value
+            Self.busy(-1)
+            await decodeGate.release()
+            return img
         }
 
         let key = Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop)

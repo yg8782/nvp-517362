@@ -346,13 +346,8 @@ final class NVSelfCheck: ObservableObject {
             var nilURL = 0
             var coverWorstMS = 0.0
             var coverWorstName = ""
-            var idx = 0
+            var sliceStart = CFAbsoluteTimeGetCurrent()
             for it in list.prefix(60) {
-                // 4.378/428：427 是「每 4 张让 1ms」。1ms 的 sleep 在 60 张里加起来才 15ms，
-                // 而这一段总共 5584ms —— 等于没让，主线程被连着按住五秒半，
-                // 报告里就记成「最长一次卡顿 5355ms」。现在**每张都让**，
-                // 单次占用压到一张的量级（几十到一百毫秒，远低于 300ms 的卡顿线），
-                // 总量不变但界面随时接得住手指。
                 let tOne = CFAbsoluteTimeGetCurrent()
                 if let u = store.coverURL(for: it) {
                     coverMap[it.id] = u
@@ -369,16 +364,35 @@ final class NVSelfCheck: ObservableObject {
                     coverWorstMS = oneMS
                     coverWorstName = it.code.isEmpty ? String(it.title.prefix(24)) : it.code
                 }
-                idx += 1
-                try? await Task.sleep(nanoseconds: idx % 8 == 0 ? 5_000_000 : 1_000_000)
+                // 4.379/429：让出粒度连改两轮，数字已经说明这条路是死的 ——
+                //   427「每 4 张让 1ms」Sophia 5584ms；428「每张都让」5732ms，
+                //   可单张最贵只有 2ms，六十张加起来才 120ms。
+                // 这个耗时几乎全不是「算地址」：主 actor 上一次 sleep 再回来要等
+                // 一整帧（~16ms），六十次白花一秒；剩下的都是这一屏卡片自己在
+                // 读盘解码，采样器只是在旁边排队 —— 报告里那 5282ms 的卡顿
+                // 根本不是这一段造成的，只是站在错的阶段名下。
+                // 现在按**时间预算**让：累计占用超过 40ms 才交一次控制权。
+                // 一屏六十张一般让两三次，单次占用远低于 300ms 的卡顿线，
+                // 「封面地址 xxms」也终于量的是算地址本身。
+                if (CFAbsoluteTimeGetCurrent() - sliceStart) * 1000 > 40 {
+                    await Task.yield()
+                    sliceStart = CFAbsoluteTimeGetCurrent()
+                }
             }
             let coverMS = Int(((CFAbsoluteTimeGetCurrent() - tCover) * 1000).rounded())
             coverNilTotal += nilURL
 
             // 已经问过一遍的（含「确定没有」的那些）不再重算：426 里这一层对 nil 的卡
             // 又走了一遍完整借图路径，等于 60 张算了 1.5 遍。
+            // 地址算完，阶段名立刻交回去。428 报告里那一条 5282ms 的卡顿被记成
+            // 「自检·封面采样」，可采样这一段只算了 120ms —— 卡的是这一屏卡片
+            // 自己在解码，采样器只是站在旁边等。名字不换，下一份报告还会把这笔账算错。
+            NVStage.enter("切区 \(cat.title)")
+            NVStage.enter("自检·封面几何")
+            let tGeo = CFAbsoluteTimeGetCurrent()
             let geo = NVLayoutProbe.sample(category: cat, section: store.section, list: list,
                                            coverURL: { coverMap[$0.id] ?? (nilIDs.contains($0.id) ? nil : store.coverURL(for: $0)) })
+            let geoMS = Int(((CFAbsoluteTimeGetCurrent() - tGeo) * 1000).rounded())
             NVStage.enter("切区 \(cat.title)")
             geoLines.append(NVLayoutProbe.line(title: cat.title, geo))
             var geoRow = NVLayoutProbe.dict(geo)
@@ -411,6 +425,7 @@ final class NVSelfCheck: ObservableObject {
                           "countMs": Int(countMS.rounded()),
                           "coverURL": withURL,
                           "coverNil": nilURL,
+                          "geoMs": geoMS,
                           "noCode": noCode,
                           "perf": NVPerf.line,
                           "topSeg": topSeg.key,
@@ -424,7 +439,7 @@ final class NVSelfCheck: ObservableObject {
                 let worst = coverMS > 800
                     ? " · 单张最贵 \(Int(coverWorstMS.rounded()))ms（\(coverWorstName)）"
                     : ""
-                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms · 几何 \(geoMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
             }
             // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
@@ -774,12 +789,21 @@ final class NVStallWatcher {
             let late = (now - self.lastTick - 0.1) * 1000
             if late > 300 {
                 let spot = NVStage.current()
+                let bg = NVStage.backgroundNow()
+                let dec = ImageStore.decodeBusy
+                // 4.379/429：卡住那一刻正在解几张封面。
+                // 428 那一笔 5282ms 全记在「自检·封面采样」名下，可采样本身只算了 120ms，
+                // 真正的花销如果是这一屏在读盘解码，这个数会直接把话说明白。
+                let note: String
+                if dec <= 0 { note = bg }
+                else if bg == "-" || bg.isEmpty { note = "封面解码中 \(dec)" }
+                else { note = bg + " · 封面解码中 \(dec)" }
                 self.stalls.append(NVStallHit(ms: late,
                                               at: now - self.startedAt,
                                               zone: self.currentZone,
                                               stage: spot.name,
                                               heldMS: spot.heldMS,
-                                              background: NVStage.backgroundNow()))
+                                              background: note))
             }
             self.lastTick = now
         }

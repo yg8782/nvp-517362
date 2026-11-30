@@ -101,6 +101,11 @@ enum NVLayoutProbe {
         /// 这里的图是从哪来的：本地文件（封面库 / 视频截帧）/ 只在网图缓存里
         var fromFile = 0
         var fromCache = 0
+        /// 本地封面文件体积（4.379/429）：一屏卡几秒到底是「图太大在解码」
+        /// 还是「代码在算」，看这两个数就能分开。没有它，下一轮还是只能猜。
+        var bytesSum = 0
+        var maxBytes = 0
+        var bigFiles = 0
         /// 视频截帧（16:9 画面）。它塞进竖框按定义就要裁两侧，单列出来，
         /// 不跟「封面选得不对」混在一起报警。
         var frames = 0
@@ -157,6 +162,13 @@ enum NVLayoutProbe {
             let px: CGSize?
             if url.isFileURL {
                 px = Self.pixelSizeOfFile(url, capped: 4096)
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                   let num = attrs[.size] as? NSNumber {
+                    let n = num.intValue
+                    z.bytesSum += n
+                    if n > z.maxBytes { z.maxBytes = n }
+                    if n > 400 * 1024 { z.bigFiles += 1 }
+                }
             } else {
                 px = ImageStore.shared.cachedPixelSize(url)
             }
@@ -241,6 +253,11 @@ enum NVLayoutProbe {
         if covers > 0 {
             s += "\n    框 \(fmt(z.boxAR)) vs 图平均 \(fmt(CGFloat(z.imgARSum / Double(covers))))"
         }
+        // 只有真到「一张图几百上千 KB」这一档才写，别让正常的一两行小字变成噪音
+        if z.maxBytes > 200 * 1024 {
+            s += "\n    封面文件：最大 \(mb(z.maxBytes)) · 超 400KB 的 \(z.bigFiles) 张"
+                + "（这几张就是这一屏解码最贵的地方）"
+        }
         return s
     }
 
@@ -259,6 +276,11 @@ enum NVLayoutProbe {
 
     static func fmt(_ v: CGFloat) -> String { String(format: "%.3f", Double(v)) }
     static func pct(_ v: Double) -> String { String(format: "%.0f%%", v * 100) }
+    static func mb(_ bytes: Int) -> String {
+        bytes >= 1024 * 1024
+            ? String(format: "%.1fMB", Double(bytes) / 1048576)
+            : String(format: "%.0fKB", Double(bytes) / 1024)
+    }
 
     /// 给 JSON 用
     static func dict(_ z: Zone) -> [String: Any] {
@@ -275,7 +297,10 @@ enum NVLayoutProbe {
             "small360": z.small360,
             "fromFile": z.fromFile,
             "fromCache": z.fromCache,
-            "frames": z.frames
+            "frames": z.frames,
+            "bytesSum": z.bytesSum,
+            "maxBytes": z.maxBytes,
+            "bigFiles": z.bigFiles
         ]
         if !z.worstLabel.isEmpty { d["worstLabel"] = z.worstLabel }
         return d

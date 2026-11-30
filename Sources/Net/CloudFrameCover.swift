@@ -3,6 +3,7 @@ import UIKit
 import AVFoundation
 import CoreGraphics
 import CoreImage
+import ImageIO
 
 /// 115 条目的「视频画面封面」。
 ///
@@ -179,6 +180,8 @@ enum CloudFrameCover {
         // 已经截过的：先验一遍画面。以前的版本只判「文件在不在」，
         // 一张黑帧存下来就永远是黑卡 —— 用户截图里那几张黑封面就是这么留下的。
         if FileManager.default.fileExists(atPath: dest.path) {
+            // 428 之前存下的帧可能是 4K 原尺寸：先缩一版（一次一张，不扫目录），再验画面
+            shrinkIfHuge(dest)
             if let d = try? Data(contentsOf: dest),
                let img = UIImage(data: d),
                let cg = img.cgImage,
@@ -623,7 +626,11 @@ enum CloudFrameCover {
     }
 
     private static func save(_ cg: CGImage, to dest: URL, pickcode: String, weak: Bool = false) -> URL? {
-        let img = UIImage(cgImage: cg)
+        // 4.379/429：以前存的是解码器给的原尺寸 —— 4K 那批就是 3840×2160，
+        // 一张两三兆。卡片只按 560~760px 解，盘上留着 4K 等于每次进专区
+        // 都要把几千万像素重新啃一遍（428 报告里 Sophia 那一屏卡五秒就是这么来的）。
+        // 现在按最长边 760 存，卡片和详情页都够，一个像素的观感差别都没有。
+        let img = UIImage(cgImage: capped(cg, maxPixel: frameMaxPixel))
         guard let data = img.jpegData(compressionQuality: 0.86) else { return nil }
         do {
             try data.write(to: dest, options: .atomic)
@@ -633,6 +640,45 @@ enum CloudFrameCover {
         } catch {
             return nil
         }
+    }
+
+    /// 截帧文件的最长边。卡片要 560、详情页 760，留 760 刚好。
+    private static let frameMaxPixel = 760
+
+    /// 缩到最长边不超过 `maxPixel`；本来就不超的原样返回（不做无意义的重编码）。
+    private static func capped(_ cg: CGImage, maxPixel: Int) -> CGImage {
+        let side = max(cg.width, cg.height)
+        guard side > maxPixel, side > 0 else { return cg }
+        let s = Double(maxPixel) / Double(side)
+        let w = max(1, Int((Double(cg.width) * s).rounded()))
+        let h = max(1, Int((Double(cg.height) * s).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h,
+                                  bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return cg }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? cg
+    }
+
+    /// 旧帧（早期版本存的 4K）在「已有」这条路上顺手缩一版覆盖掉。
+    /// 不批量扫目录：一次一张，谁被看到谁缩，不会为了修历史把界面拖住。
+    private static func shrinkIfHuge(_ url: URL) {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Int,
+              let h = p[kCGImagePropertyPixelHeight] as? Int,
+              max(w, h) > frameMaxPixel * 3 / 2,
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceThumbnailMaxPixelSize: frameMaxPixel
+              ] as CFDictionary),
+              let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.86)
+        else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     /// 弱帧（勉强能看的那张）记一笔：隔一天判过期，让卡片再截一次。
