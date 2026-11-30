@@ -95,6 +95,10 @@ final class VixenGroupCatalog {
         let nt: String            // 片名规范化（只留字母数字）
         let tokens: Set<String>   // 片名里长度 > 3 的词
         let models: [String]      // 演员名规范化
+        /// 4.378/428：发片日期的日序号（只用来算「差多少天」）。
+        /// ② 步（退回整个系列找）以前对每个候选都无条件打分，两万四千条的库、
+        /// 一部 2023 年的老片会被拿去跟 2026 年那场比，既慢又容易串。
+        let ord: Int
     }
 
     private var entries: [Entry] = []
@@ -222,7 +226,8 @@ final class VixenGroupCatalog {
                                         .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
                                         .map(String.init)
                                         .filter { $0.count > 3 }),
-                          models: s.models.map(Self.norm).filter { $0.count >= 4 })
+                          models: s.models.map(Self.norm).filter { $0.count >= 4 },
+                          ord: Self.dayOrdinal(s.date))
             // 4.334/383：这里必须是「系列内下标」，不是全局 list 下标。
             // 372 那版写成了 `list.count`（全局），而 compute 里拿 tokenIndex 的下标去索引
             // `bySeries[series]`（系列内数组）——Blacked 823 场、Tushy 681 场，
@@ -414,9 +419,25 @@ final class VixenGroupCatalog {
             }
         }
         guard !cand.isEmpty else { return nil }
+
+        // ④ 日期差一年以上的候选直接不要（4.378/428）。
+        //
+        // ② 步本来就是「片名里的日期跟官网对不上」的兜底，可它以前把整个系列都当候选：
+        // 2023 年的老片会被拿去跟 2026 年那场比分数，撞上演员名就挂过去 ——
+        // 既慢（一个区六十张卡就是五秒多，427 报告里 Sophia 封面采样 5584ms），
+        // 也错（把三年前的片配到今年的官图上，用户要的是「宁可缺，不可错」）。
+        //
+        // 现在：片名里有日期、官网那场也有日期，差超过 400 天就不参与打分。
+        // 片名里没日期（被字幕组改没了）的照旧全系列找 —— 那种只能靠片名证据。
+        let dayOrd = Self.dayOrdinal(day)
+        if dayOrd > 0 {
+            cand = cand.filter { $0.ord == 0 || abs($0.ord - dayOrd) <= 400 }
+            if cand.isEmpty { return nil }
+        }
+
         // 撞上的词特别多（比如满屏都是 amalia / davis 这种常见人名）时给个上限，
         // 别让一次查询又退化成全系列扫描；这种片第一步按日期基本都能命中。
-        if cand.count > 900 { cand = Array(cand.prefix(900)) }
+        if cand.count > 600 { cand = Array(cand.prefix(600)) }
         var scored: [(Int, Int, Entry)] = []
         scored.reserveCapacity(cand.count)
         for e in cand {
@@ -482,6 +503,18 @@ final class VixenGroupCatalog {
     }()
 
     static func day(_ s: String) -> Date? { dayFormatter.date(from: s) }
+
+    /// `yyyy-MM-dd` → 日序号（y*372 + m*31 + d）。
+    /// 只用来算「两个日期差多少天」，不做日历运算，也不需要闰年精确 ——
+    /// 一个月最多差 3 天，对「差一年以上」这种判据毫无影响。
+    static func dayOrdinal(_ s: String) -> Int {
+        guard s.count >= 10 else { return 0 }
+        guard let y = Int(s.prefix(4)),
+              let m = Int(s.dropFirst(5).prefix(2)),
+              let d = Int(s.dropFirst(8).prefix(2)),
+              y > 1900, m >= 1, m <= 12, d >= 1, d <= 31 else { return 0 }
+        return y * 372 + m * 31 + d
+    }
 
     static func stamp(_ d: Date) -> String { dayFormatter.string(from: d) }
 }

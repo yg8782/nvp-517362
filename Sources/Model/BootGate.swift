@@ -183,7 +183,21 @@ final class BootGate {
         // 第一件再等 0.4 秒：真界面刚挂上，先让它至少提交出一帧、把「正在打开…」换掉，
         // 再往上压 14416 条合并那种整库批活。以前是零延迟，等于挂载和批活挤在同一帧。
         for (i, f) in list.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.2) { f() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.2) {
+                // 4.378/428：每件都打上阶段名 + 记耗时。
+                // 427 报告里启动那一段「main-hang 1s→7s，停在 boot-gate-flush」——
+                // 六件排队的活里到底是哪一件把主线程按住七秒，报告里一个字都没有，
+                // 只能靠人猜。现在卡住时阶段名就是「启动重活·第 N 件」，
+                // 哪件同步超过 250ms 也会在留痕里留一行，下一份报告直接点名。
+                let name = "启动重活·第\(i + 1)件"
+                NVStage.enter(name)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                f()
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                if ms > 250 {
+                    NVTrace.note("boot-item-slow \(name) 同步占了 \(Int(ms.rounded()))ms 主线程")
+                }
+            }
         }
     }
 

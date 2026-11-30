@@ -179,19 +179,38 @@ final class NVSelfCheck: ObservableObject {
             }
             if waited >= 180 { waitNote = "等满 45 秒还没备齐" }
             let tableMS = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
-            coldPrep = !(VideoItem.maskComplete && VideoItem.warmStudiosSettled)
-            coldNote = coldPrep ? waitNote : ""
+            // 4.378/428：426 那次我是「永远顶着警告」，427 改成了「有结论就不警告」——
+            // 两版都不对。427 里阶段二是被 HeavyGuard 拉闸停掉的，`settled` 是 true，
+            // 于是报告一句冷缓存的提醒都不给，可厂牌/欧美解析一次都没跑，
+            // Sophia 的封面采样还是 5584ms。冷就是冷，得照实说，只是原因要写准。
+            let maskNow = VideoItem.maskStats
+            coldPrep = !(maskNow.complete && maskNow.studiosDone)
+            if coldPrep {
+                if maskNow.studiosSettled {
+                    coldNote = maskNow.studiosNote.isEmpty
+                        ? "阶段二没跑完（没记下原因）"
+                        : "阶段二停了：\(maskNow.studiosNote)"
+                } else {
+                    coldNote = waitNote.isEmpty ? "阶段二没起来" : waitNote
+                }
+            } else {
+                coldNote = ""
+            }
             prep.append(("等预热", Int(tableMS.rounded())))
             // 4.377/427：这一行以前的「阶段二没收尾」看不出是「还在跑」「没起来」还是
             // 「跑到一半被顶掉」—— 三种处理方式完全不同。现在按 settle 状态写清楚。
             let studiosText: String = VideoItem.warmStudiosSettled
                 ? (VideoItem.warmStudiosNote.isEmpty ? "跑完" : "停·\(VideoItem.warmStudiosNote)")
                 : "没起来"
+            // 4.378/428：「预热没起来」以前只看同一次循环里有没有撞见它在跑。
+            // 427 报告里阶段二明明写着「停了：系统拉闸」，尾巴还跟一句「预热没起来」——
+            // 它起过、跑了一段、被掐了，这不叫没起来。只有真的连起都没起过才这么写。
+            let neverWarm = !sawWarm && !VideoItem.warmStudiosSettled
             NVTrace.mark("selfcheck-prep",
                          "等预热 \(Int(tableMS.rounded()))ms · 等 \(waited * 250)ms · "
                          + "表\(VideoItem.maskComplete ? "全" : "缺") · \(VideoItem.maskStats.rows) 条 · "
                          + "阶段二\(studiosText)"
-                         + (sawWarm ? "" : " · 预热没起来"))
+                         + (neverWarm ? " · 预热没起来" : ""))
 
             // 日期键（欧美区排序要用）：整库一遍几百毫秒，属于准备，不是界面耗时。
             NVSelfCheckProbe.shared.setPhase("准备：日期键")
@@ -325,8 +344,16 @@ final class NVSelfCheck: ObservableObject {
             var nilIDs = Set<String>()
             var withURL = 0
             var nilURL = 0
+            var coverWorstMS = 0.0
+            var coverWorstName = ""
             var idx = 0
             for it in list.prefix(60) {
+                // 4.378/428：427 是「每 4 张让 1ms」。1ms 的 sleep 在 60 张里加起来才 15ms，
+                // 而这一段总共 5584ms —— 等于没让，主线程被连着按住五秒半，
+                // 报告里就记成「最长一次卡顿 5355ms」。现在**每张都让**，
+                // 单次占用压到一张的量级（几十到一百毫秒，远低于 300ms 的卡顿线），
+                // 总量不变但界面随时接得住手指。
+                let tOne = CFAbsoluteTimeGetCurrent()
                 if let u = store.coverURL(for: it) {
                     coverMap[it.id] = u
                     withURL += 1
@@ -337,8 +364,13 @@ final class NVSelfCheck: ObservableObject {
                         coverMissSamples.append("\(cat.title)：\(it.code.isEmpty ? "（无番号）" : it.code) | \(it.title.prefix(46))")
                     }
                 }
+                let oneMS = (CFAbsoluteTimeGetCurrent() - tOne) * 1000
+                if oneMS > coverWorstMS {
+                    coverWorstMS = oneMS
+                    coverWorstName = it.code.isEmpty ? String(it.title.prefix(24)) : it.code
+                }
                 idx += 1
-                if idx % 4 == 0 { try? await Task.sleep(nanoseconds: 1_000_000) }
+                try? await Task.sleep(nanoseconds: idx % 8 == 0 ? 5_000_000 : 1_000_000)
             }
             let coverMS = Int(((CFAbsoluteTimeGetCurrent() - tCover) * 1000).rounded())
             coverNilTotal += nilURL
@@ -389,7 +421,10 @@ final class NVSelfCheck: ObservableObject {
             if standalone {
                 lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms")
             } else {
-                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+                let worst = coverMS > 800
+                    ? " · 单张最贵 \(Int(coverWorstMS.rounded()))ms（\(coverWorstName)）"
+                    : ""
+                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
             }
             // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
@@ -459,8 +494,8 @@ final class NVSelfCheck: ObservableObject {
             // 4.377/427：但上一版这句写死了「等满 45 秒」—— 426 报告里实际只等了 2.75 秒
             // （逃逸出去的），报告却说等了 45 秒，又是一句假话。现在按真实原因写。
             if coldPrep {
-                out += "  ⚠️ 预热没备齐（\(coldNote.isEmpty ? "原因没记下来" : coldNote)）"
-                out += " ——「去重 / 去重·解析」这两项可能偏冷；列表、切区那几项照旧可参考。\n"
+                out += "  ⚠️ 阶段二（厂牌/欧美解析）没跑完（\(coldNote.isEmpty ? "原因没记下来" : coldNote)）"
+                out += " ——「去重 / 去重·解析」这两行是冷缓存，别拿它们判界面快慢；列表、切区照旧可参考。\n"
             }
         }
         // 报告最上面先给结论：位图表建全没有、一区的耗时花在哪段、卡在哪个阶段。
@@ -495,8 +530,11 @@ final class NVSelfCheck: ObservableObject {
         out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · "
         out += "表\(mask.complete ? "建全了" : "没建全")\(mask.finished ? "" : " · 这一轮预热还没结束")\n"
         out += "  阶段二（厂牌/欧美解析）"
-        if mask.studiosSettled {
-            out += mask.studiosNote.isEmpty ? "已跑完" : "停了：\(mask.studiosNote)"
+        if mask.studiosDone {
+            out += "已跑完（这层缓存是热的）"
+        } else if mask.studiosSettled {
+            out += "停了：\(mask.studiosNote.isEmpty ? "没记下原因" : mask.studiosNote)"
+            out += " —— 这一层缓存是冷的，「去重 / 去重·解析」会偏慢"
         } else {
             out += "没起来（这一轮的预热没走到那一步）"
         }

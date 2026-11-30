@@ -226,11 +226,15 @@ struct VideoItem: Identifiable, Hashable {
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
     /// 报告里没这一行，就只能看着各区毫秒数干猜。
     static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool, complete: Bool,
-                           studiosSettled: Bool, studiosNote: String) {
+                           studiosSettled: Bool, studiosNote: String, studiosDone: Bool) {
         maskLock.lock()
         let n = maskCache.count
         maskLock.unlock()
-        return (n, warmFinished, maskHasCatalog, maskComplete, warmStudiosSettled, warmStudiosNote)
+        // 4.378/428：`settled` 只说明「阶段二有结论」，不代表它跑完了 ——
+        // 被 HeavyGuard 拉闸、被新一轮顶掉，都算「有结论」，但那时厂牌/欧美解析的缓存是空的。
+        // 报告要区分这两件事：一个是「这一轮就这么结束了」，一个是「缓存热的」。
+        return (n, warmFinished, maskHasCatalog, maskComplete,
+                warmStudiosSettled, warmStudiosNote, warmAllDone)
     }
 
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
@@ -471,7 +475,16 @@ struct VideoItem: Identifiable, Hashable {
             while i < list.count {
                 // 这一段可以掐：掐了只影响欧美区去重那一步，不影响任何区切过去查表。
                 if !Self.warmIsCurrent(token) { stop = "被新一轮预热顶掉"; return }
-                if HeavyGuard.aborted { stop = "系统拉闸（HeavyGuard）"; return }
+                // 4.378/428：这里以前只看 `HeavyGuard.aborted`——可它是**主线程**卡顿拉下的闸，
+                // 而阶段二在 .background 上跑，根本不占主线程。427 报告里就是这个连坐：
+                // 启动时别的活把界面按了 2 秒 → 拉闸 → 阶段二（厂牌/欧美解析）一步没跑 →
+                // 之后每一张卡的封面匹配都现算（Sophia 采样 5584ms、Melissa 2422ms）。
+                // 现在只有「落盘的严重降级」（lightMode，卡过 5 秒以上）才停它，
+                // 偶发拉闸不连坐后台。
+                if HeavyGuard.aborted, HeavyGuard.lightMode {
+                    stop = "系统拉闸（HeavyGuard · 轻量模式）"
+                    return
+                }
                 // 4.374/424：只在自检**真的开始量**之后才让路。
                 //
                 // 422 那版是「自检一启动就让」，而自检自己又要先等预热——两边互等，

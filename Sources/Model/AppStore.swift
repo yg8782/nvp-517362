@@ -343,7 +343,7 @@ final class AppStore: ObservableObject {
             Task { @MainActor in
                 // 先让壳换成真界面，再读盘/挂订阅（4.336/386）
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                self?.bootstrap()
+                await self?.bootstrap()
             }
         }
     }
@@ -351,15 +351,37 @@ final class AppStore: ObservableObject {
     private var didBootstrap = false
 
     /// 首帧之后才做的初始化：读盘、解析内置索引、挂订阅。
-    func bootstrap() {
+    ///
+    /// 4.378/428：改成 async，并在几段之间**真的让出主线程**。
+    /// 427 报告里启动那一段是「main-hang 1s→7s，停在 boot-gate-flush」——
+    /// 这六件排队的活里，bootstrap 是唯一一段「一口气同步到底」的：
+    /// 读偏好、解析 280KB 免登录索引、把索引写回 UserDefaults、碰本地库单例、挂五条订阅，
+    /// 中间一次都没交还主线程。哪一段慢，整块就按在界面上。
+    /// 现在拆开、段间让帧：加起来还是那么多活，但手指随时接得住。
+    func bootstrap() async {
         guard !didBootstrap else { return }
         didBootstrap = true
         NVTrace.mark("boot-store-bootstrap-start")
+        // 4.378/428：这一段以前不分段，一慢就只知道「整个 bootstrap 慢」。
+        // 427 报告里启动那 7 秒到底花在读偏好、解析免登录索引、还是本地库快照上，
+        // 谁都说不出来。现在每段单独计时，超过 150ms 就在留痕里留一行。
+        var segAt = CFAbsoluteTimeGetCurrent()
+        func lap(_ name: String) {
+            let ms = (CFAbsoluteTimeGetCurrent() - segAt) * 1000
+            if ms > 150 { NVTrace.mark("boot-bootstrap-seg", "\(name) \(Int(ms.rounded()))ms") }
+            segAt = CFAbsoluteTimeGetCurrent()
+        }
         loadPrefs()
+        lap("读偏好")
+        try? await Task.sleep(nanoseconds: 8_000_000)
         missavNewIDs = Set(UserDefaults.standard.stringArray(forKey: Self.missavNewIDKey) ?? [])
         // 免登录索引：Lada / LTX 番号一命中就直接给直链，点开就能播
         FreeSource.shared.loadBundled()
+        lap("免登录索引")
+        try? await Task.sleep(nanoseconds: 8_000_000)
         localItems = LocalLibrary.shared.items
+        lap("本地库快照")
+        try? await Task.sleep(nanoseconds: 8_000_000)
         localSub = LocalLibrary.shared.$items
             .receive(on: DispatchQueue.main)
             .sink { [weak self] list in
@@ -411,8 +433,10 @@ final class AppStore: ObservableObject {
                 self.objectWillChange.send()
             }
 
+        lap("挂订阅")
         // 这一轮已经错过了数据源开口的前几拍：先把手上有的合并一次
         scheduleRebuild(0.05)
+        lap("排首次合并")
         NVTrace.mark("boot-store-bootstrap-done", "\(localItems.count) 部本地")
     }
 
@@ -903,24 +927,46 @@ final class AppStore: ObservableObject {
     /// 可以是两张卡；两条卡都对上官网同一场时，官图就会被贴两次，一屏看着就是「重复」。
     /// 这里按证据强弱选一张留下，其余那张不走官网这条路。
     private func resolvePackCoverOwners(_ list: [VideoItem]) {
-        var blocked = Set<String>()
-        var owner: [String: (id: String, score: Int)] = [:]
-        for it in list where it.tags.contains(VideoItem.eutvbPackTag) {
-            guard let s = it.vixenScene, !s.cover.isEmpty,
-                  Self.sceneCoverTrusted(it, s) else { continue }
-            let score = Self.sceneEvidence(it, s)
-            if let cur = owner[s.id] {
-                if score > cur.score {
-                    blocked.insert(cur.id)
-                    owner[s.id] = (it.id, score)
+        // 4.378/428：这一步以前是**主线程同步遍历**所有合集条目，每条都要
+        // `vixenScene` → 官网 ② 步匹配（一次几十毫秒）。427 报告里启动那一笔
+        // 「main-hang 1s→7s、停在 boot-gate-flush」，heavy-abort 在 2 秒就拉闸了，
+        // 它却一路跑到 7 秒才松手 —— 因为它压根不看闸，也不让帧。
+        //
+        // 现在：算在后台（只读 item + 总账，纯计算），被掐就用手上已经算出的部分，
+        // 算完再回主线程一次落地。主线程一根手指都不碰。
+        let cands = list.filter { $0.tags.contains(VideoItem.eutvbPackTag) }
+        packOwnerGen &+= 1
+        let gen = packOwnerGen
+        guard !cands.isEmpty else { packCoverBlocked = []; return }
+        DispatchQueue.global(qos: .utility).async {
+            var blocked = Set<String>()
+            var owner: [String: (id: String, score: Int)] = [:]
+            owner.reserveCapacity(64)
+            var n = 0
+            for it in cands {
+                n += 1
+                // 每 40 条看一眼闸：被掐就停，已算出的照用（少去重几场，不影响能播）
+                if n % 40 == 0, HeavyGuard.aborted { break }
+                guard let s = it.vixenScene, !s.cover.isEmpty,
+                      Self.sceneCoverTrusted(it, s) else { continue }
+                let score = Self.sceneEvidence(it, s)
+                if let cur = owner[s.id] {
+                    if score > cur.score {
+                        blocked.insert(cur.id)
+                        owner[s.id] = (it.id, score)
+                    } else {
+                        blocked.insert(it.id)
+                    }
                 } else {
-                    blocked.insert(it.id)
+                    owner[s.id] = (it.id, score)
                 }
-            } else {
-                owner[s.id] = (it.id, score)
+            }
+            let result = blocked
+            DispatchQueue.main.async { [weak self] in
+                guard let self, gen == self.packOwnerGen else { return }
+                self.packCoverBlocked = result
             }
         }
-        packCoverBlocked = blocked
     }
 
     /// 这条片跟官网那一场贴得多紧：撞到的演员名 + 片名撞上的词 + 画质档。
@@ -1407,6 +1453,8 @@ final class AppStore: ObservableObject {
     /// 只让最像的那一张用官图，其余的去用自己的站上图或占位卡
     /// —— 用户那边的原话是「这个区里好多封面都是错误和重复的」。
     private var packCoverBlocked: Set<String> = []
+    /// 合集官图归属的世代号：后台算完回来时只认最新那一次（片单换过就丢掉旧结果）
+    private var packOwnerGen = 0
 
     /// - Parameter thumb: 列表卡片要的是小图（站上每张封面旁边都放了一份 360px 的 `_s`），
     ///   一屏三十张就是 0.7MB 对 2.2MB 的差别；详情页要原图，别糊。
