@@ -164,9 +164,63 @@ final class MagnetLibrary: ObservableObject {
     /// 上一次成功从站上拿到新数据的时刻。
     /// 以前只在进程第一次进这一页时拉一次，App 挂着不动、隔天再点进来，
     /// 看到的还是昨天那份（「最新一天一直停在昨天」就是这么来的，跟站上更没更无关）。
-    private var lastLoadedAt: Date?
+    ///
+    /// 4.380/430：改成落盘。以前只存内存，重启 App 就等于「从没拉过」——
+    /// 于是每次冷启动都要拉一遍；而挂后台几天不重启的，又永远不知道隔了几天。
+    /// 现在有了「上一次成功是什么时候」这个真实时间，每日自动更新才有判据。
+    private let lastLoadKey = "nv.magnet.lastLoadAt"
+    private var lastLoadedAt: Date? {
+        get {
+            let t = UserDefaults.standard.double(forKey: lastLoadKey)
+            return t > 0 ? Date(timeIntervalSince1970: t) : nil
+        }
+        set { UserDefaults.standard.set(newValue?.timeIntervalSince1970 ?? 0, forKey: lastLoadKey) }
+    }
+
+    private static let autoDailyKey = "nv.magnet.autoDaily"
+
+    /// 每天自动更新（默认开）。
+    ///
+    /// 关掉之后只有进「磁力库」这一页才会对一次网络（老行为）；
+    /// 打开的话，开机和回前台都会看一眼——跨天就自己换新片单，
+    /// 不用先点进磁力库。
+    @Published var autoDaily: Bool {
+        didSet { UserDefaults.standard.set(autoDaily, forKey: Self.autoDailyKey) }
+    }
+
+    /// 上次成功更新的日子，界面直接显示（「每天自动更新 · 今天 07:12 已更新」）
+    var lastUpdateText: String {
+        guard let t = lastLoadedAt else { return "还没更新过" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = Calendar.current.isDateInToday(t) ? "今天 HH:mm" : "M月d日 HH:mm"
+        return "上次更新 \(f.string(from: t))"
+    }
+
     private var reloadingNow = false
     private var cacheKey = "nv-magnet-library-v1"
+
+    init() {
+        let d = UserDefaults.standard
+        autoDaily = d.object(forKey: Self.autoDailyKey) == nil ? true : d.bool(forKey: Self.autoDailyKey)
+    }
+
+    /// 每天自动更新：App 起来之后和每次回前台各调一次（不用进磁力库）。
+    ///
+    /// 判据是「跨了一天」**或**「距上次成功满 20 小时」：一天最多拉一趟，
+    /// 拉到就落盘记时间。没网、被挡都不算成功，不会把时间刷新掉——
+    /// 下次回前台还会再试，不会出现「昨天没拉到就等明天」。
+    func dailyRefreshIfNeeded() async {
+        guard autoDaily else { return }
+        if let t = lastLoadedAt {
+            let sameDay = Calendar.current.isDate(t, inSameDayAs: Date())
+            if sameDay, Date().timeIntervalSince(t) < 20 * 3600 { return }
+        }
+        if reloadingNow { return }
+        NVTrace.step("磁力库·每日自动更新")
+        await reload(silent: true)
+        NVTrace.step("")
+    }
 
     private var cacheFilePath: URL? {
         guard let dir = FileManager.default.urls(for: .cachesDirectory,

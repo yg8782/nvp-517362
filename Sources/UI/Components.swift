@@ -111,6 +111,26 @@ struct CoverImage: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                             .opacity(appeared ? 1 : 0)
+                    } else if isWide(image), geo.size.height > geo.size.width {
+                        // 4.380/430：**横图进了竖框**，改成「按高度铺满、左右对称裁」。
+                        //
+                        // 以前这条也是 `.fill`：横图要填满一个 147:200 的竖框，
+                        // 只能按宽度放大，于是高度溢出三倍，上下各切掉一大半 ——
+                        // 屏幕上就剩中间一条脸，用户看成「封面显示错误 / 没显示」。
+                        // 日本区那批 800×565 单页横版封面、还有 960×540 的剧照
+                        // 全是这么被切坏的。
+                        //
+                        // 按高度对齐以后，整张画面的高度、主体人物完整保留，
+                        // 只从左右两边对称收进去一点（横图左右本来就是留白和字），
+                        // 卡片照样是铺满的、没有黑边，也不缩成小图。
+                        let h = geo.size.height
+                        let w = max(h * (image.size.width / max(image.size.height, 1)), geo.size.width)
+                        Image(uiImage: image)
+                            .resizable()
+                            .frame(width: w, height: h)
+                            .frame(width: geo.size.width, height: h)
+                            .clipped()
+                            .opacity(appeared ? 1 : 0)
                     } else {
                         // 卡片；横框、竖框都走这一条：一律铺满。
                         //

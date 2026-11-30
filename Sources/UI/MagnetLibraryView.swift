@@ -192,12 +192,35 @@ private struct MLHeadBar: View {
                         .font(.system(size: embedded ? 17 : 21, weight: .black))
                         .foregroundColor(Theme.text)
                 }
-                Text("无码高清 · 每天抓一次 · 共 \(lib.items.count) 条 / \(lib.dayCount) 天")
+                Text("无码高清 · \(lib.autoDaily ? "每天自动更新" : "手动更新") · \(lib.lastUpdateText)")
                     .font(.system(size: 10.5))
                     .foregroundColor(Theme.dim)
+                Text("共 \(lib.items.count) 条 / \(lib.dayCount) 天")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Theme.dim.opacity(0.75))
             }
 
             Spacer(minLength: 6)
+
+            // 每天自动更新的开关。默认开着：开机和回前台自己看一眼，
+            // 跨天就换新片单，不用先点进这一页。
+            Menu {
+                Toggle("每天自动更新", isOn: Binding(get: { lib.autoDaily },
+                                                 set: { lib.autoDaily = $0 }))
+                Text(lib.lastUpdateText)
+                Button {
+                    Task { await lib.reload() }
+                } label: {
+                    Label("现在更新一次", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                Image(systemName: lib.autoDaily ? "clock.badge.checkmark" : "clock.badge.xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(lib.autoDaily ? Theme.gold : Theme.dim)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.white.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
 
             if lib.latestCount > 0 {
                 VStack(spacing: 1) {

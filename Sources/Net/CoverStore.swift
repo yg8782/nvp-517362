@@ -157,7 +157,9 @@ final class CoverStore: ObservableObject {
     }
 
     /// 抓取规则版本：改一次，失败记录就作废一次
-    static let ruleVersion = "2026-11-22-codeindex"
+    /// 4.380/430：番号识别加了日期闸门、无番号那批的 key 改成整串参与。
+    /// 以前判失败的那批（其实就是被假番号带偏、根本查不到的）要立刻重试一遍。
+    static let ruleVersion = "2026-12-01-date-gate"
     /// 没有番号那批的 key 盐：站上换了封面就改一次
     static let euSalt = "|eu2"
 
@@ -203,9 +205,14 @@ final class CoverStore: ObservableObject {
             // 老版本一律按 2:3 存的图：遇上横框（欧美 1.78）或日本区的 147:200 框，
             // 比例差得多，摆上去一定小一截。这里当场作废重抓，滚到哪修到哪，
             // 不用等「下次整库重刷」，也不会一次性把几千张全删掉。
+            //
+            // 4.380/430：判据从「差超过 10%」改成「横竖方向相反」。
+            // 2:3（0.667）和日本区 147:200（0.735）本来就是一个方向，差 9.2%
+            // 正好贴着老阈值：有些卡片会在「删图 → 重抓 → 还是这张」上来回折腾，
+            // 滚一次闪一下，看着就是「封面时有时无」。方向相反（横图配竖框）才是真错。
             let target = CoverStore.targetAspect(for: item)
             if !reshapeDone.contains(key), let r = shapeRatio(of: name),
-               abs(r - target) / target > 0.10 {
+               (r > 1.15) != (target > 1.15) {
                 reshapeDone.insert(key)
                 forget(name, key: key)
                 claim(item, force: true)
@@ -242,7 +249,15 @@ final class CoverStore: ObservableObject {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
         guard !key.isEmpty else { return false }
         if let name = hits[key], ready.contains(name) { return true }
-        // 115 库那批：条目自带 coverPath（站上的图）也算有
+        // 115 库那批：条目自带 coverPath（站上的图）也算有。
+        //
+        // 4.380/430：这句注释一直在这儿，代码却直接 `return false` ——
+        // 于是「要不要再截一帧」的判断把整个 115 库都当成「没图」，
+        // 截出来的那一帧（带压制组水印、往往是 16:9 画面）反而把站上的官方封面顶掉。
+        // 判据跟 siteCoverURLs 取图那条保持一致：站内相对路径的 jpg 一定会被用上。
+        if item.coverPath.hasPrefix("/"), item.coverPath.lowercased().hasSuffix(".jpg") {
+            return true
+        }
         return false
     }
 
@@ -746,7 +761,17 @@ final class CoverStore: ObservableObject {
     static func looksLikeJacketPair(_ img: UIImage) -> Bool {
         let w = img.size.width, h = max(img.size.height, 1)
         let r = w / h
-        return r > 1.34 && r < 1.62 && w >= 240
+        // 4.380/430：判据从「1.34~1.62」收窄到「1.44~1.53」。
+        //
+        // 老的宽范围把**单页横版封面**也圈进来了：日本区站上那批 800×565（1.416）、
+        // 330×233（1.416）是一整张横版海报（人物在正中、版式连续），
+        // 不是「左封底 + 右封面」两张并排。按 1.34 卡进去就一刀裁掉左边 27%，
+        // 主体人物的肩膀、左半边的片名全被切掉 ——「封面显示错误」就是这个。
+        //
+        // 真拼图的比例是固定的：两份 147:200 并排 = 1.47，实测站上那批
+        // 800×538/480×323/330×222/840×566 全落在 1.480~1.493。
+        // 单页横版是 1.416，16:9 截帧是 1.778 —— 1.44/1.53 这两道闸把它们都挡在外面。
+        return r > 1.44 && r < 1.53 && w >= 240
     }
 
     /// 这条片在界面上会用多大的卡片框（宽/高）。
@@ -1390,7 +1415,21 @@ final class CoverStore: ObservableObject {
         // 没有番号的那批（欧美大厂、国产）站上已经换成官方海报了，
         // 加个盐让 key 变一次，手机上那批旧抽帧图才会被换掉；
         // 有番号的（c: 开头）不受影响，不用重下。
-        return "t:" + String(t.prefix(60)) + euSalt
+        //
+        // 4.380/430：以前只取前 60 个字符。欧美长片名前 60 个字符常常一模一样
+        // （`tushy 26 11 15 cheerleader kait petite blonde loves …`），
+        // 几部不同的片就落到同一个 key、共用一张封面。
+        // 现在整串参与：160 字以内原样用，更长的「前 120 + 整串哈希」，
+        // 既保住可读性，也不会再把不同的片并成一部。
+        let body: String
+        if t.count <= 160 {
+            body = t
+        } else {
+            let digest = SHA256.hash(data: Data(t.utf8))
+            let hex = digest.map { String(format: "%02x", $0) }.joined().prefix(12)
+            body = String(t.prefix(120)) + "#" + hex
+        }
+        return "t:" + body + euSalt
     }
 }
 
@@ -2105,6 +2144,12 @@ private enum CoverNet {
         let bad: Set<String> = ["HD", "FHD", "UHD", "MP", "MKV", "MP4", "AV", "WEB", "COM",
                                 "NET", "CC", "X", "H", "HEVC", "HDR", "TS", "BT", "CD",
                                 "PART", "VOL", "EP", "SP", "NO", "P", "K",
+                                // 站点水印 / 转存名：`www 98T La@…` 以前被切成 WWW-98，
+                                // 那 66 部互不相干的片全挂同一张封面（这一条 4.380 才查出来）。
+                                "WWW", "LA", "98T", "CN", "KP", "TV", "CO", "ME", "IO",
+                                // 画质/版本字样：`Kelsi Monroe XXX 2160p` → XXX-2160，
+                                // 三部不同片共用一张图。
+                                "XXX", "MP4", "HDTV", "SD", "FHD",
                                 // 欧美厂牌 + 后面的日期会被误当成番号：
                                 // `Vixen · 2026.11.13` 认成 VIXEN-2026，
                                 // 那一整年 Vixen 的片就全串成同一张图。
@@ -2112,7 +2157,13 @@ private enum CoverNet {
                                 "TUSHYRAW", "MILFY", "SLAYED", "NYMPHO", "BRAZZERS",
                                 "BRAZZERSEXXTRA", "ONLYFANS", "PENTHOUSE", "BABES",
                                 "REALITYKINGS", "ASS", "PARADE", "ASSPARADE", "RAW",
-                                "PLUS", "VIDEO", "SCENE", "UPDATE"]
+                                "PLUS", "VIDEO", "SCENE", "UPDATE",
+                                // 4.380/430：这几家 5 个字母以内的厂牌以前漏在名单外，
+                                // `wifey 25 03 01 …` 认成 WIFEY-25 —— 整个 25 年的 Wifey
+                                // 共用一张封面。其它厂牌一并按 vendorHosts 补齐（见下）。
+                                "WIFEY", "WICKED", "BABES", "EBONY", "DORCEL",
+                                "TWISTYS", "MOFOS", "KINK", "PRIVATE", "HUSTLER",
+                                "VIVID", "METART", "XART", "SEXART"]
         for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
             guard m.numberOfRanges >= 3 else { continue }
             let head = ns.substring(with: m.range(at: 1)).uppercased()
@@ -2120,6 +2171,19 @@ private enum CoverNet {
             if bad.contains(head) { continue }
             // 四位数又是年份的，那是日期不是番号
             if tail.count == 4, let y = Int(tail), y >= 1900, y <= 2100 { continue }
+            // 4.380/430：**日期闸门**（这一步是「封面显示错误」的主根因）。
+            //
+            // `puba 16 09 13 nicole aniston …`、`wifey 25 03 01 savvy suxx …`
+            // 这种欧美标题里，片商后面跟的是「两位年 + 两位月 + 两位日」。
+            // 老代码只排掉 4 位年份，两们年份照样过闸，于是：
+            //   PUBA-16 / WIFEY-25 / TOG-12 / JBYJ-17 / PLIB-16 / DWC-13 / CS-13 …
+            // 一个 key 罩住了同一家片商一整年的片，几十部互不相干的片子
+            // 全挂在同一张封面上（就是用户说的「封面显示错误」）；
+            // 同时这个假番号在 cvcode / DMM 上根本查不到，于是那一批又是「不显示」。
+            //
+            // 判据：候选后面紧跟的还是「月 日」两段数字 → 这是完整日期，不是番号。
+            // `SSIS-503 4K` / `DLDSS-539 Restored` / `ABF-140 001` 都踩不到这条。
+            if tail.count <= 2, isFollowedByDate(ns, after: m.range) { continue }
             // 前面紧贴字母数字的不要（比如 1080P 里的 1080）
             let before = m.range.location > 0
                 ? ns.substring(with: NSRange(location: m.range.location - 1, length: 1))
@@ -2128,6 +2192,15 @@ private enum CoverNet {
             return head + "-" + tail
         }
         return nil
+    }
+
+    /// 番号候选后面是不是还跟着「月 日」——`16 09 13`、`25-03-01`、`2026.11.13` 都算。
+    /// 只用来判断「这是不是一个日期」，不看数字本身。
+    private static func isFollowedByDate(_ ns: NSString, after range: NSRange) -> Bool {
+        let end = range.location + range.length
+        guard end < ns.length else { return false }
+        let rest = ns.substring(from: end)
+        return rest.range(of: #"^[-_. ]\d{1,2}[-_. ]\d{1,2}"#, options: .regularExpression) != nil
     }
 
     /// 水印、站点名、封装名被误当成番号前缀的，一律不认

@@ -68,6 +68,16 @@ struct NightVaultApp: App {
             }
         }
 
+        // 磁力库：每天自动更新（4.380/430）。
+        // 以前只有点进「磁力库」那一页才会对网络，App 挂着不动、隔天再点进去，
+        // 看到的还是昨天那份。现在开机后自己在后台看一眼：跨天就换新片单。
+        // 等 15 秒再动，别跟登录、片单、周更抢那点网络。
+        BootGate.shared.afterFirstFrame {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                await MagnetLibrary.shared.dailyRefreshIfNeeded()
+            }
+        }
         // 自检黑匣子从这里就起来：它不依赖任何界面，也不碰主线程。
         // 上一轮云端拿不到任何文件，分不清「没跑自检」和「写不进去」——
         // 现在应用一起来就先写一笔，日志里也会有一行（NVPROBE ...）。
@@ -266,6 +276,8 @@ struct NightVaultApp: App {
                     }
                     // 周更那批磁力任务：回前台顺手看一眼下完没，下完的直接进「欧美TVB」
                     Task { await StudioWeekly.shared.harvest() }
+                    // 磁力库每天自动更新：App 挂在后台好几天再打开，这一下就把片单换到当天
+                    Task { await MagnetLibrary.shared.dailyRefreshIfNeeded() }
                 case .background:
                     // 这一笔落下去，下次启动就不会把「正常切后台」误报成闪退
                     NVTrace.cleanExit()

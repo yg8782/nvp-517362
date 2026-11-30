@@ -339,8 +339,13 @@ final class ImageStore {
         // 只认 FANZA 那种「封面+封底」拼图（宽高比 1.48 上下）。
         // 以前是「只要是横图就裁右半」，16:9 的剧照、抽帧也被切掉左边一块，
         // 日本区那几张「歪的」就是在这儿被裁坏的。
+        //
+        // 4.380/430：范围从 1.34~1.62 收窄到 1.44~1.53（与 CoverStore.looksLikeJacketPair 一致）。
+        // 站上日本区那批 800×565 / 330×233（1.416）是**一整张横版海报**，不是拼图；
+        // 按老范围会被裁掉左边 27%，主体人物的肩膀和左半边的片名直接没了 ——
+        // 用户说的「封面显示错误」有一半是这一刀。
         let pairRatio = Double(cg.width) / Double(max(cg.height, 1))
-        if pairRatio > 1.34, pairRatio < 1.62, cg.width >= 240 {
+        if pairRatio > 1.44, pairRatio < 1.53, cg.width >= 240 {
             let panel = Int((Double(cg.height) * (147.0 / 200.0)).rounded())
             if panel > 40, panel <= cg.width,
                let cut = cg.cropping(to: CGRect(x: cg.width - panel, y: 0, width: panel, height: cg.height)) {
