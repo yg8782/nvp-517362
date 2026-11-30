@@ -72,6 +72,8 @@ final class NVSelfCheck: ObservableObject {
         var coverNilTotal = 0
         /// 开量时预热还没跑完 —— 这一轮的切区耗时含冷缓存，只能当参考
         var coldPrep = false
+        /// 没备齐时的原因（人话）。空 = 备齐了，或者压根没等。
+        var coldNote = ""
 
         // 黑匣子先起来：之后主线程不管被什么占住，它都照旧每 5 秒把「当前阶段」写进
         // Documents/nv-selfcheck-progress.json。上一轮连挂两次，就是报告只在最后写，
@@ -152,26 +154,43 @@ final class NVSelfCheck: ObservableObject {
             var waited = 0
             var sawWarm = false
             var idle = 0
+            var waitNote = ""
             while waited < 180 {            // 最多 45 秒
                 if VideoItem.warmInFlight || VideoItem.warmStudiosRunning { sawWarm = true; idle = 0 }
-                if VideoItem.maskComplete && VideoItem.warmAllDone { break }
+                // 4.377/427：判据从 `warmAllDone` 换成 `warmStudiosSettled`。
+                // 前者只有「阶段二正常跑完」才置 true；阶段二被顶掉 / 被拉闸就永远是 false，
+                // 于是每一份报告都会顶着「别信这些数字」——而位图表其实早就全了。
+                // 后者跑完、明确放弃都算有结论，报告这才说得准。
+                if VideoItem.maskComplete && VideoItem.warmStudiosSettled { break }
                 // 阶段一建全了、阶段二也不在跑、而且没人在建 —— 说明这一轮就这么结束了
-                // （被掐断 / 没排上），再等下去只是空耗 45 秒。留 3 秒容忍，别把
-                // 「下一拍才起来的预热」当成跑完了。
+                // （没起来 / 被顶掉 / 被掐断），再等下去只是空耗 45 秒。留 3 秒容忍，
+                // 别把「下一拍才起来的预热」当成跑完了。
                 if VideoItem.maskComplete, !VideoItem.warmStudiosRunning, !VideoItem.warmInFlight {
                     idle += 1
-                    if idle >= 12 { break }
+                    if idle >= 12 {
+                        waitNote = VideoItem.warmStudiosNote.isEmpty
+                            ? "阶段二没起来（阶段一结束后没人接着跑）"
+                            : "阶段二中途停了：\(VideoItem.warmStudiosNote)"
+                        break
+                    }
                 }
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 waited += 1
             }
+            if waited >= 180 { waitNote = "等满 45 秒还没备齐" }
             let tableMS = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
-            coldPrep = !(VideoItem.maskComplete && VideoItem.warmAllDone)
+            coldPrep = !(VideoItem.maskComplete && VideoItem.warmStudiosSettled)
+            coldNote = coldPrep ? waitNote : ""
             prep.append(("等预热", Int(tableMS.rounded())))
+            // 4.377/427：这一行以前的「阶段二没收尾」看不出是「还在跑」「没起来」还是
+            // 「跑到一半被顶掉」—— 三种处理方式完全不同。现在按 settle 状态写清楚。
+            let studiosText: String = VideoItem.warmStudiosSettled
+                ? (VideoItem.warmStudiosNote.isEmpty ? "跑完" : "停·\(VideoItem.warmStudiosNote)")
+                : "没起来"
             NVTrace.mark("selfcheck-prep",
                          "等预热 \(Int(tableMS.rounded()))ms · 等 \(waited * 250)ms · "
                          + "表\(VideoItem.maskComplete ? "全" : "缺") · \(VideoItem.maskStats.rows) 条 · "
-                         + "阶段二\(VideoItem.warmAllDone ? "跑完" : "没收尾")"
+                         + "阶段二\(studiosText)"
                          + (sawWarm ? "" : " · 预热没起来"))
 
             // 日期键（欧美区排序要用）：整库一遍几百毫秒，属于准备，不是界面耗时。
@@ -288,12 +307,22 @@ final class NVSelfCheck: ObservableObject {
             // 往上算（按 pickcode 找 → 按番号借 → 片墙借 → 兜底），全在主线程上。
             // 而且以前**算了两遍**（一次数「有没有地址」，一次给几何用）。
             //
-            // 现在：只算一遍，结果两头共用；每 6 张让一次行，主线程喘口气；
+            // 现在：只算一遍，结果两头共用；每 4 张真让出一次；
             // 阶段名打成「自检·封面采样」—— 它再慢，报告也只会说是我在采样，
             // 不会再冒充「界面卡了 9 秒」。
+            //
+            // 4.377/427：426 报告里这一段还是「卡 6559ms」。两个原因，都修了：
+            // ① `Task.yield()` 在主线程上只是把任务重新排队，**不保证交出一帧**，
+            //    主线程照样连着按住几秒。改成 sleep 1ms，真的把 runloop 让出去。
+            // ② 慢的主体不在这一层，在 `vixenScene` → `VixenGroupCatalog.match`：
+            //    那条缓存 4000 条就整表清空（见那边的注释），两万四千条的库等于一直在
+            //    全失效状态里跑，一次 match 要把厂牌、归一化、分词、池子过一遍。
+            //    这里顺手把采样耗时写进报告，下次一眼能看出还慢不慢。
             NVSelfCheckProbe.shared.setPhase("采样 \(cat.title) 封面")
             NVStage.enter("自检·封面采样")
+            let tCover = CFAbsoluteTimeGetCurrent()
             var coverMap: [String: URL] = [:]
+            var nilIDs = Set<String>()
             var withURL = 0
             var nilURL = 0
             var idx = 0
@@ -303,17 +332,21 @@ final class NVSelfCheck: ObservableObject {
                     withURL += 1
                 } else {
                     nilURL += 1
+                    nilIDs.insert(it.id)
                     if coverMissSamples.count < 3 {
                         coverMissSamples.append("\(cat.title)：\(it.code.isEmpty ? "（无番号）" : it.code) | \(it.title.prefix(46))")
                     }
                 }
                 idx += 1
-                if idx % 6 == 0 { await Task.yield() }
+                if idx % 4 == 0 { try? await Task.sleep(nanoseconds: 1_000_000) }
             }
+            let coverMS = Int(((CFAbsoluteTimeGetCurrent() - tCover) * 1000).rounded())
             coverNilTotal += nilURL
 
+            // 已经问过一遍的（含「确定没有」的那些）不再重算：426 里这一层对 nil 的卡
+            // 又走了一遍完整借图路径，等于 60 张算了 1.5 遍。
             let geo = NVLayoutProbe.sample(category: cat, section: store.section, list: list,
-                                           coverURL: { coverMap[$0.id] ?? store.coverURL(for: $0) })
+                                           coverURL: { coverMap[$0.id] ?? (nilIDs.contains($0.id) ? nil : store.coverURL(for: $0)) })
             NVStage.enter("切区 \(cat.title)")
             geoLines.append(NVLayoutProbe.line(title: cat.title, geo))
             var geoRow = NVLayoutProbe.dict(geo)
@@ -356,7 +389,7 @@ final class NVSelfCheck: ObservableObject {
             if standalone {
                 lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms")
             } else {
-                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
             }
             // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
@@ -423,22 +456,31 @@ final class NVSelfCheck: ObservableObject {
             }
             // 4.376/426：等不到就直说。425 的准备阶段 0ms 就放行，整轮量的是冷缓存，
             // 报告读起来却像「欧美TVB 去重要 2 秒」—— 照着这个数字改代码等于对影子修机器。
+            // 4.377/427：但上一版这句写死了「等满 45 秒」—— 426 报告里实际只等了 2.75 秒
+            // （逃逸出去的），报告却说等了 45 秒，又是一句假话。现在按真实原因写。
             if coldPrep {
-                out += "  ⚠️ 等满 45 秒预热也没跑完 —— 这一轮的切区耗时含冷缓存，只能当参考，别拿来判界面快慢。\n"
+                out += "  ⚠️ 预热没备齐（\(coldNote.isEmpty ? "原因没记下来" : coldNote)）"
+                out += " ——「去重 / 去重·解析」这两项可能偏冷；列表、切区那几项照旧可参考。\n"
             }
         }
         // 报告最上面先给结论：位图表建全没有、一区的耗时花在哪段、卡在哪个阶段。
         // 用户只发报告也要能定案，就不能让读报告的人再从二十行数字里自己推。
         let mask = VideoItem.maskStats
+        // 4.377/427：位图表是字典（一个 id 一条），片单是数组（同一个 id 可能出现两次）。
+        // 「位图表 24776 / 主片单 24781」那种差 5 条，多半不是表漏了，是片单自己重了 5 条 ——
+        // 拿数组条数当分母，报告就会永远说「差几条」。这里按唯一 id 算，重复的条数单独写出来。
+        let uniqueIDs = Set(store.items.map { $0.id }).count
+        let dupCount = store.items.count - uniqueIDs
         let verdict = NVVerdict.lines(maskRows: mask.rows,
-                                      maskTotal: max(store.items.count, 1),
+                                      maskTotal: max(uniqueIDs, 1),
                                       warmFinished: mask.finished,
                                       maskComplete: mask.complete,
                                       catalogReady: VixenGroupCatalog.shared.ready,
                                       stalls: stalls,
                                       zoneTops: zoneTops,
                                       coverNil: coverNilTotal,
-                                      coldPrep: coldPrep)
+                                      coldPrep: coldPrep,
+                                      coldNote: coldNote)
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
@@ -447,9 +489,18 @@ final class NVSelfCheck: ObservableObject {
             out += geoLines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         }
         out += "\n【内部状态】\n"
-        out += "  位图表 \(mask.rows) 条 / 主片单 \(store.items.count) 条 · "
+        out += "  位图表 \(mask.rows) 条 / 片单唯一 id \(uniqueIDs) 条"
+        out += dupCount > 0 ? "（片单 \(store.items.count) 条里有 \(dupCount) 条重复 id）" : ""
+        out += " · "
         out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · "
         out += "表\(mask.complete ? "建全了" : "没建全")\(mask.finished ? "" : " · 这一轮预热还没结束")\n"
+        out += "  阶段二（厂牌/欧美解析）"
+        if mask.studiosSettled {
+            out += mask.studiosNote.isEmpty ? "已跑完" : "停了：\(mask.studiosNote)"
+        } else {
+            out += "没起来（这一轮的预热没走到那一步）"
+        }
+        out += "\n"
         out += "  官网总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪（欧美TVB 走兜底匹配）")\n"
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
         out += "  最近一次失败：\(img.lastFail.isEmpty ? "无" : img.lastFail)\n"

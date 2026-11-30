@@ -297,7 +297,8 @@ enum NVVerdict {
                       stalls: [NVStallHit],
                       zoneTops: [(title: String, seg: String, ms: Double, total: Double)],
                       coverNil: Int,
-                      coldPrep: Bool = false) -> [String] {
+                      coldPrep: Bool = false,
+                      coldNote: String = "") -> [String] {
 
         var out: [String] = []
         var n = 0
@@ -307,15 +308,24 @@ enum NVVerdict {
         // 冷缓存下量出来的「去重·解析 913ms」不是界面的真实耗时，
         // 425 就是拿这种数字当结论的，等于对着影子修机器。
         if coldPrep {
-            add("开量时预热还没跑完 —— 下面的切区耗时含冷缓存，只能看个大概，不能拿来判界面快慢")
+            // 4.377/427：426 报告里这句写的是「开量时预热还没跑完」，可实际只等了 2.75 秒
+            // （阶段二压根没在跑，逃逸出去的）。说清是哪一项冷，别一杆子把整份报告作废。
+            add("开量时预热没备齐（\(coldNote.isEmpty ? "原因没记下来" : coldNote)）"
+                + " ——「去重 / 去重·解析」那两项可能偏冷，列表和切区照旧可参考")
         }
 
         // 1. 位图表：这一条是切区慢的总开关。表没建全，每个区都在逐条现算，
         //    界面上的表现是「切过去先卡两三秒，之后才顺」。
         if maskTotal > 0 {
             let cover = Double(maskRows) / Double(maskTotal)
-            if cover >= 0.95 {
+            let miss = maskTotal - maskRows
+            if maskRows >= maskTotal {
                 add("位图表 \(maskRows)/\(maskTotal) 条 —— 建全了，切区走查表，正常")
+            } else if cover >= 0.95 {
+                // 4.377/427：426 报告写「24776/24781 —— 建全了」，两个数对不上却说建全，
+                // 读报告的人只能当成 bug。差几条就是差几条，说清这几条走的是哪条路。
+                add("位图表 \(maskRows)/\(maskTotal) 条 —— 差 \(miss) 条（\(Int(cover * 100))%），"
+                    + "这几条切区时现算，其余都走查表")
             } else if cover >= 0.30 {
                 add("位图表只有 \(maskRows)/\(maskTotal) 条（\(Int(cover * 100))%）—— 没建完，"
                     + "没建到的那部分区还在逐条现算")

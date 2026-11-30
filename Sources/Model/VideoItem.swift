@@ -205,6 +205,15 @@ struct VideoItem: Identifiable, Hashable {
     private(set) static var warmAllDone = false
     /// 阶段二是不是正在跑（自检等它时用来判断「还没开始」还是「正在跑」）
     private(set) static var warmStudiosRunning = false
+    /// 阶段二有没有**结论**：跑完了、或者明确放弃了，都算有结论。
+    ///
+    /// 4.377/427：以前自检只认 `warmAllDone`，而它只有一个地方置 true（阶段二正常收尾）。
+    /// 阶段二中途一被顶掉 / 被 HeavyGuard 拉闸，`warmAllDone` 就**永远**是 false，
+    /// 而位图表其实早就建全了 —— 于是每一份报告都顶着「别拿这些数字判界面快慢」。
+    /// 426 报告里「阶段二没收尾 · 预热没起来」就是这个：不是预热慢，是旗子没人翻。
+    private(set) static var warmStudiosSettled = false
+    /// 阶段二没跑完时的原因（给报告说人话用）。
+    private(set) static var warmStudiosNote = ""
     /// 阶段一是不是正在跑。
     ///
     /// 4.374/424：自检等位图表时要用它做闸门。模拟器里主片单会被后台重建冲成空的，
@@ -216,11 +225,12 @@ struct VideoItem: Identifiable, Hashable {
     /// 自检用：位图表建了多少条 / 建的时候总账就绪没有。
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
     /// 报告里没这一行，就只能看着各区毫秒数干猜。
-    static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool, complete: Bool) {
+    static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool, complete: Bool,
+                           studiosSettled: Bool, studiosNote: String) {
         maskLock.lock()
         let n = maskCache.count
         maskLock.unlock()
-        return (n, warmFinished, maskHasCatalog, maskComplete)
+        return (n, warmFinished, maskHasCatalog, maskComplete, warmStudiosSettled, warmStudiosNote)
     }
 
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
@@ -442,9 +452,17 @@ struct VideoItem: Identifiable, Hashable {
     /// 位图表早就建完了，`warmFinished` 却要等它们，报告里就永远「预热没跑完」。
     static func warmStudios(_ list: [VideoItem], token: UInt64, catalogReady: Bool) {
         Self.warmStudiosRunning = true
+        Self.warmStudiosSettled = false
+        Self.warmStudiosNote = ""
         DispatchQueue.global(qos: .background).async {
+            // 4.377/427：所有出口都要落一个「结论」，不然自检永远等不到那位旗子。
+            var stop = ""
             defer {
                 Self.warmStudiosRunning = false
+                Self.warmStudiosSettled = true
+                if !Self.warmAllDone {
+                    Self.warmStudiosNote = stop.isEmpty ? "跑到一半断了（没写原因）" : stop
+                }
                 NVStage.background("-")
             }
             let chunk = 240
@@ -452,7 +470,8 @@ struct VideoItem: Identifiable, Hashable {
             var yielded = 0
             while i < list.count {
                 // 这一段可以掐：掐了只影响欧美区去重那一步，不影响任何区切过去查表。
-                if !Self.warmIsCurrent(token) || HeavyGuard.aborted { return }
+                if !Self.warmIsCurrent(token) { stop = "被新一轮预热顶掉"; return }
+                if HeavyGuard.aborted { stop = "系统拉闸（HeavyGuard）"; return }
                 // 4.374/424：只在自检**真的开始量**之后才让路。
                 //
                 // 422 那版是「自检一启动就让」，而自检自己又要先等预热——两边互等，
@@ -482,6 +501,8 @@ struct VideoItem: Identifiable, Hashable {
                 // 每次切过去都要逐条现算 —— 而且这个状态会跟着表一起落盘，再也补不上。
                 if catalogReady { Self.patchEutvb(list, token: token) }
                 Self.warmAllDone = true
+            } else {
+                stop = "被新一轮预热顶掉"
             }
         }
     }
@@ -550,6 +571,10 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskFromDisk = false
         Self.factsWarmed = false
         Self.warmAllDone = false
+        // 4.377/427：新一轮一起来，阶段二上一次的结论就不作数了。
+        // 不重置的话，自检会拿上一轮的「跑完了」当这一轮的，量到冷缓存还以为备齐了。
+        Self.warmStudiosSettled = false
+        Self.warmStudiosNote = ""
         // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
         // 以前 .utility + 每块只歇 6ms，等于跟主线程抢一半 CPU，
         // 「能点但每次点都慢半拍」有一份是它。

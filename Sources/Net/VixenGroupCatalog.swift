@@ -315,7 +315,26 @@ final class VixenGroupCatalog {
         let hit = compute(raw)
         if !key.isEmpty {
             lock.lock()
-            if cache.count > 4000 { cache.removeAll(keepingCapacity: true) }
+            // 4.377/427：这里以前是 `> 4000` 就 `removeAll`。
+            //
+            // 库里有 24781 条片，`vixenScene` 每次都要拿片名（有时还有文件名）来这里对一次，
+            // 阶段二预热又会把整库刷一遍 —— 四千条的上限十几秒就填满，然后整表清空，
+            // 下一张卡再从零算。**这条缓存等于一直在全失效状态里跑**。
+            //
+            // 426 报告里「Sophia Locke 卡 6559ms，卡在自检·封面采样」就是这个：
+            // 采样 60 张卡 × 每张两次 match，每次都在重新 compute（认厂牌 + 归一化 +
+            // 分词 + 遍历该系列那一池场景）。60 张就是六秒多。
+            //
+            // 现在两个改法：
+            // · 上限按库的大小给足（两万四千条 × 片名/文件名两种键，留到 8 万）；
+            // · 真要淘汰也只淘汰一半，不再一次清空 —— 清空之后每一张卡都要重算，
+            //   那是界面卡顿，不是内存问题。
+            if cache.count > 80_000 {
+                // 先拷一份键再删 —— 直接拿 `cache.keys` 一边遍历一边 removeValue 会崩。
+                let dropN = cache.count / 2
+                let victims = Array(cache.keys.prefix(dropN))
+                for k in victims { cache.removeValue(forKey: k) }
+            }
             cache[key] = hit
             lock.unlock()
         }
