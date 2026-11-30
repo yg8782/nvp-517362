@@ -255,8 +255,12 @@ enum NVLayoutProbe {
         }
         // 只有真到「一张图几百上千 KB」这一档才写，别让正常的一两行小字变成噪音
         if z.maxBytes > 200 * 1024 {
-            s += "\n    封面文件：最大 \(mb(z.maxBytes)) · 超 400KB 的 \(z.bigFiles) 张"
-                + "（这几张就是这一屏解码最贵的地方）"
+            if z.bigFiles > 0 {
+                s += "\n    封面文件：最大 \(mb(z.maxBytes)) · 超 400KB 的 \(z.bigFiles) 张"
+                    + "（这一屏解码最贵的地方就在这几张）"
+            } else {
+                s += "\n    封面文件：最大 \(mb(z.maxBytes))（都不算大，不是图大拖的时间）"
+            }
         }
         return s
     }
