@@ -57,6 +57,10 @@ struct LockScreenView: View {
             }
         }
         .onAppear {
+            // 4.376/426：锁屏出来了就记一笔。425 的「界面 13.45 秒才起来」有两种可能：
+            // 主屏那棵树卡住了，或者压根停在锁屏等用户解锁。光看总秒数分不出来，
+            // 有这一行就能判：锁屏出现 = 时间花在等解锁；没出现 = 是主屏在卡。
+            NVTrace.markOnce("boot-lock-appear", "锁屏出现 · 等解锁")
             focused = true
             if !security.needsPINSetup, security.bioEnabled, security.canUseBiometrics {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { biometric() }
