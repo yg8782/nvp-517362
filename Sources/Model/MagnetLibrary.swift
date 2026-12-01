@@ -321,17 +321,22 @@ final class MagnetLibrary: ObservableObject {
             guard !h.isEmpty, !seen.contains(String(h.prefix(6))) else { continue }
             seen.insert(String(h.prefix(6)))
             let day = Self.normalizedDay(r.date)
-            extra.append(MagnetItem(id: r.infohash,
-                                    num: JavCode.matchKey(r.title),
-                                    name: r.title,
-                                    display: r.title,
-                                    studio: r.studio,
-                                    actress: "", size: "", mb: 0,
-                                    censored: "", seed: "", tools: "",
-                                    date: day, day: day,
-                                    magnet: raw, region: "west",
-                                    imgN: 0, fallback: r.cover ?? "",
-                                    pageURL: ""))
+            let dict: [String: Any] = [
+                "id": r.infohash,
+                "num": JavCode.matchKey(r.title),
+                "name": r.title,
+                "display": r.title,
+                "studio": r.studio,
+                "size": "", "mb": 0,
+                "magnet": raw,
+                "date": day, "day": day,
+                "region": "west",
+                "fallback": r.cover ?? "",
+                "imgN": 0,
+                "url": ""
+            ]
+            guard let mi = MagnetItem(json: dict) else { continue }
+            extra.append(mi)
         }
         guard !extra.isEmpty else { return list }
         // 新抓到的排前面:磁力库是按日期倒着分组的,不先放就得翻到最底下才看得见
