@@ -2305,8 +2305,11 @@ struct DetailCover: View {
         .task {
             NVTrace.mark("detail-cover", item.displayTitle)
             if !ready {
-                // 等弹层动画走完再建详情页（280ms 差不多，和设置页一个节奏）
-                try? await Task.sleep(nanoseconds: 280_000_000)
+                // 4.381：以前在这里干等 280ms 黑屏，老 iPad 上再叠上详情页首次布局，
+                // 点一下要盯着一整块黑一两秒——「点了打不开」有一半是这么来的。
+                // 现在只让出一帧（弹层动画那一下），骨架立刻挂上；重活（虚化底、
+                // 版本行）各自在详情页里延后，不再挤在首帧。
+                await Task.yield()
                 ready = true
                 NVTrace.mark("detail-built", item.displayTitle)
             }

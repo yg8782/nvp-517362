@@ -303,11 +303,63 @@ final class MagnetLibrary: ObservableObject {
         if !parsed.isEmpty { apply(parsed) }
     }
 
+    /// 本机自己抓到的磁力也并进磁力库(欧美 8 大厂周更那批)。
+    ///
+    /// 为什么需要:服务端那份 nv-magnets.json 是机房 IP 去抓的,色花堂/磁力站会挡,
+    /// 所以它停在哪天就停在哪天(用户看到的「点更新一直是 28 号」就是它)。
+    /// 设备这边是家宽 + 真浏览器,抓得到当天的片,所以只用它补「比服务端更新」的几条,
+    /// 不覆盖服务端那份,两边不打架。
+    private func mergeLocalHarvest(_ list: [MagnetItem]) -> [MagnetItem] {
+        let recs = StudioWeekly.shared.records
+        guard !recs.isEmpty else { return list }
+        var seen = Set(list.map { $0.shortHash })
+        var extra: [MagnetItem] = []
+        for r in recs {
+            let raw = r.magnet.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard raw.lowercased().hasPrefix("magnet:"), !r.infohash.isEmpty else { continue }
+            let h = String(r.infohash.lowercased().prefix(40))
+            guard !h.isEmpty, !seen.contains(String(h.prefix(6))) else { continue }
+            seen.insert(String(h.prefix(6)))
+            let day = Self.normalizedDay(r.date)
+            extra.append(MagnetItem(id: r.infohash,
+                                    num: JavCode.matchKey(r.title),
+                                    name: r.title,
+                                    display: r.title,
+                                    studio: r.studio,
+                                    actress: "", size: "", mb: 0,
+                                    censored: "", seed: "", tools: "",
+                                    date: day, day: day,
+                                    magnet: raw, region: "west",
+                                    imgN: 0, fallback: r.cover ?? "",
+                                    pageURL: ""))
+        }
+        guard !extra.isEmpty else { return list }
+        // 新抓到的排前面:磁力库是按日期倒着分组的,不先放就得翻到最底下才看得见
+        return extra.sorted { $0.day > $1.day } + list
+    }
+
+    /// 周更记录里的日期写法不一(2026-11-24 / 11-24 / 空),统一成 2026-11-24
+    nonisolated static func normalizedDay(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        if s.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil { return s }
+        if s.range(of: #"^\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+            f.dateFormat = "yyyy-MM-dd"
+            let y = Calendar.current.component(.year, from: Date())
+            return "\(y)-\(s)"
+        }
+        if let d = f.date(from: s) { return f.string(from: d) }
+        return f.string(from: Date())
+    }
+
     private func apply(_ list: [MagnetItem]) {
-        items = list
+        let merged = mergeLocalHarvest(list)
+        items = merged
         var order: [String] = []
         var bucket: [String: [MagnetItem]] = [:]
-        for it in list {
+        for it in merged {
             let d = it.day.isEmpty ? "未知日期" : it.day
             if bucket[d] == nil { order.append(d) }
             bucket[d, default: []].append(it)
@@ -317,10 +369,10 @@ final class MagnetLibrary: ObservableObject {
         dayCount = order.count
         latestDay = order.first ?? ""
         latestCount = days.first?.count ?? 0
-        if let first = list.first {
+        if let first = merged.first {
             updatedText = "\(first.dayText) \(first.timeText)"
         }
-        UserDefaults.standard.set(list.count, forKey: cacheKey + ".count")
+        UserDefaults.standard.set(merged.count, forKey: cacheKey + ".count")
     }
 
     /// 站上热门厂牌（欧美那批），筛选条用

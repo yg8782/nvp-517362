@@ -2265,10 +2265,12 @@ final class XxxClub: ObservableObject {
         // 以前这一趟只扫 4K 首页那 12 条详情。站上一天几十条，8 家的新片经常挤不进前 12，
         // 于是新片永远进不来 —— 用户看到的就是「站上明明有 26.11.25 的 Milfy，
         // 客户端最新还停在 11.18」。现在按系列名去站上搜，每家都能拿到自己最新的几条。
-        let perPath = quiet ? 0 : 3
-        let paths = quiet ? Self.listPaths(page: 1)
-                          : (Self.seriesPaths() + Self.listPaths(page: 1))
-        let detailCap = quiet ? detail : max(detail, 27)
+        let perPath = quiet ? 1 : 3
+        // 4.381：静默补片以前只翻列表第 1 页、一个系列页都不开，于是「8 系列的新片」
+        // 永远进不来——用户说的「XXXclub 上最新的 8 系列最新片根本不更新」就是这个。
+        // 现在静默也走系列页：每个系列只取第 1 页、每页 1 条详情，量小但当天新片能看见。
+        let paths = Self.seriesPaths() + Self.listPaths(page: 1)
+        let detailCap = quiet ? max(detail, 18) : max(detail, 27)
         let bases = await MagnetSites.reachableFirst(MagnetSites.list(from: StudioWeekly.siteRaw))
         for base in bases {
             let host = URL(string: base)?.host ?? base

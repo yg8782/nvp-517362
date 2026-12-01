@@ -244,6 +244,10 @@ struct NightVaultApp: App {
                 // 等 12 秒再动，别跟登录和片单抢那点网络；以前等 30 秒，急着看新片的人早退出了。
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
                 await StudioWeekly.shared.checkIfDue()
+                // XXXClub 那 8 个系列也顺手补一趟。以前只有进那一区才补，
+                // 不进就永远停在上次看到的那天 ——「最新的 8 系列根本不更新」。
+                // 里面自带 6 小时节流 + 8 秒延后，不会和上面抢。
+                await XxxClub.shared.autoFillIfStale()
             }
             .onChange(of: security.unlocked) { ok in
                 // 开机停在锁屏上时也照样登；解锁那一刻再补一次，进主屏就已经是登录状态

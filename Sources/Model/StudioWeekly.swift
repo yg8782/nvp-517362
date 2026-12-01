@@ -348,7 +348,13 @@ final class StudioWeekly: ObservableObject {
         guard Self.enabled else { return false }
         let last = Self.lastCheck
         if last <= 0 { return true }
-        return Date().timeIntervalSince1970 - last >= Double(Self.intervalDays) * 86400
+        let elapsed = Date().timeIntervalSince1970 - last
+        if elapsed >= Double(Self.intervalDays) * 86400 { return true }
+        // 4.381：上一趟一条新的都没抓到（站点被挡 / 115 卡在验证 / 抓空了），
+        // 不能就这么睡满一整天 —— 那正是「新片一直停在 26 号」的样子。
+        // 这种情况 6 小时后再试一次，一天最多多试三趟。
+        if lastNewCount == 0 && elapsed >= 6 * 3600 { return true }
+        return false
     }
 
     // MARK: - 触发
