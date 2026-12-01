@@ -452,6 +452,12 @@ final class Cloud115Offline {
         let msg = firstMessage(root)
         let code = allCodes(root).first(where: { $0 != 0 }) ?? 0
 
+        // 是「这个号要验证」就记一笔：用户在 115 里点完验证回来，App 要认得出这一趟
+        // 该把判死的任务重提一遍（不然界面上就是「我验证过了，还是没新片」）。
+        if code == 911 || code == 990002 || code == 990005 || Cloud115.isVerifyTalk(msg) {
+            VerifyRecovery.noteFlagged()
+        }
+
         if !msg.isEmpty { return human(msg) }
         switch code {
         case 99, 401, 403:
