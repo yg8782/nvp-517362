@@ -198,6 +198,16 @@ private struct MLHeadBar: View {
                 Text("共 \(lib.items.count) 条 / \(lib.dayCount) 天")
                     .font(.system(size: 10.5))
                     .foregroundColor(Theme.dim.opacity(0.75))
+                // 本机抓这一趟的结果直接摆出来：抓到几条、为什么没抓到。
+                // 以前这些只写在后台，用户看到的永远是「跟昨天一样」，只能怀疑没跑。
+                if !lib.crawlNote.isEmpty {
+                    Text(lib.crawlNote)
+                        .font(.system(size: 10))
+                        .foregroundColor(lib.crawlNote.hasPrefix("本机补了") ? Theme.gold.opacity(0.85)
+                                                                          : Theme.dim.opacity(0.8))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Spacer(minLength: 6)
@@ -209,7 +219,12 @@ private struct MLHeadBar: View {
                                                  set: { lib.autoDaily = $0 }))
                 Text(lib.lastUpdateText)
                 Button {
-                    Task { await lib.reload() }
+                    // 「更新一次」= 先拉站上那份，再用本机补今天的帖。
+                    // 只拉站上那份等于没更新：那份是机房抓的，抓不动这家站。
+                    Task {
+                        await lib.reload()
+                        await lib.crawlToday(force: true)
+                    }
                 } label: {
                     Label("现在更新一次", systemImage: "arrow.clockwise")
                 }
@@ -600,7 +615,7 @@ private struct MLFootNote: View {
                     .font(.system(size: 11))
                     .foregroundColor(Theme.dim.opacity(0.8))
             }
-            Text("片单由后台每天抓取；要更新跟我说一声「更新磁力库」。")
+            Text("每天自动更新：开机后先用本机抓当天的新帖（站上那份是机房抓的，这家站会挡它）。要马上更新就点右上角那颗钟表 → 现在更新一次。")
                 .font(.system(size: 10.5))
                 .foregroundColor(Theme.dim.opacity(0.6))
                 .multilineTextAlignment(.center)

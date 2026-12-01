@@ -798,6 +798,25 @@ struct VideoItem: Identifiable, Hashable {
     /// 否则一条标签写错的杂牌片就能混进来。
     var strictStudio: String { studioLookup(allowTags: false) }
 
+    /// 这条其实是日本片吗 —— 用来挡住「115 按文件夹名打标」打进欧美演员区的错片。
+    ///
+    /// 现场（2026-12-01 用户截图）：115 里「Melissa Stratton」那个文件夹被丢进了几部
+    /// 日本片，扫盘时按文件夹名一路打了她的演员标，于是她那一格出现
+    /// 「MELISSA STRATTON」+ `sns-476「母の体を好きに使えない。」` 这种
+    /// 演员、片名、封面三样对不上的卡 —— 用户说的「封面显示错误」有一批就是它。
+    ///
+    /// 判据只认两条，都是片子自己说得清的：
+    ///   ① 片名里有假名 → 日片，没有例外；
+    ///   ② 认得出合法番号（`item.code` 是 JavCode v6 算出来的，日期 / 厂牌 / 画质
+    ///      那些假号已经被挡掉）→ 日片。
+    /// 不看标签：标签正是出错的那一层。
+    var looksJapanese: Bool {
+        for u in title.unicodeScalars where (0x3040...0x30FF).contains(u.value) { return true }
+        for u in displayTitle.unicodeScalars where (0x3040...0x30FF).contains(u.value) { return true }
+        if !code.isEmpty { return true }
+        return false
+    }
+
     private func studioLookup(allowTags: Bool) -> String {
         let key = id + (allowTags ? "|a" : "|s")
         let stamp = studioStamp
@@ -1336,9 +1355,15 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .melissa:            // 115 网盘里她的全部资源：4K 与 1080 都收。
             // 同一部片多版本在库里由 reconcile 归并成一条（中字 > 画质 > 体积），
             // 所以这里不再按 1080 挡，否则只有 1080 的新作会整条看不见。
-            return item.tags.contains("Melissa Stratton")
+            //
+            // 2026-12-01：再加一道「这条本身得说得清是她那一类片」。
+            // 她的标是 115 扫盘按文件夹名打的，文件夹里混进日本片就会一路混进这一格，
+            // 屏幕上出现演员 / 片名 / 封面三样对不上的卡（用户截图那张 sns-476）。
+            guard item.tags.contains("Melissa Stratton") else { return false }
+            return !item.looksJapanese
         case .jessi:
-            return item.tags.contains("Jessi Rae")
+            guard item.tags.contains("Jessi Rae") else { return false }
+            return !item.looksJapanese
         case .sophia:
             // 跟磁力库 / XXXClub 一样：条目不在片单里，这一格有专门页面渲染。
             // 这里返回 false，别让 store 把整库片当她的片筛一遍。

@@ -568,13 +568,26 @@ struct RootView: View {
             Image(systemName: "folder.badge.questionmark")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(Theme.gold.opacity(0.85))
-            Text(CloudLibrary.shared.weeklyScanNote.isEmpty
-                 ? "周更目录「\(StudioWeekly.folderName)」这一轮还没扫过 —— 进「115 库」手动同步一次，回来这里就会写出读到几条"
-                 : CloudLibrary.shared.weeklyScanNote)
-                .font(.system(size: 10.5))
-                .foregroundColor(Theme.dim)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(CloudLibrary.shared.weeklyScanNote.isEmpty
+                     ? "周更目录「\(StudioWeekly.folderName)」这一轮还没扫过 —— 进「115 库」手动同步一次，回来这里就会写出读到几条"
+                     : CloudLibrary.shared.weeklyScanNote)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Theme.dim)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                // XXXClub 那 8 个系列的本机补片结果也摆在这儿。
+                // 那一格 11-28 起就不在首页了，以前补片成没成只有片墙里看得见 ——
+                // 用户只能盯着「怎么还是老片」猜它到底跑没跑。
+                if !XxxClub.shared.siteNote.isEmpty {
+                    Text("XXXClub 补片 · \(XxxClub.shared.siteNote)")
+                        .font(.system(size: 10))
+                        .foregroundColor(XxxClub.shared.siteNote.hasPrefix("本机直连：站上给")
+                                         ? Theme.dim.opacity(0.8) : Theme.gold.opacity(0.8))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Spacer(minLength: 6)
             if CloudLibrary.shared.weeklyScanNote.isEmpty {
                 Button {
@@ -604,7 +617,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— 这一版四件事：① 网盘里找不到周更目录时，自动退回扫「云下载 / 最近接收」，8 大厂的片照样进欧美TVB（那行会写明是兜底扫的）② 索菲娅专区改成全盘按名字搜她的片，4K 与 1080 去重后全进这一格 ③ 磁力库隔天再点进来会自己重拉，不再停在昨天 ④ 她的片优先探真实画质")
+            Text("已更新到 \(AppBuildStamp.short) —— 这一版修的是「装了跟没装一样」：① 磁力库改成用本机自己抓当天的新帖（站上那份是机房抓的，那家论坛挡机房，所以它永远停在同一天；抓了几条、为什么没抓到，都写在磁力库头栏）② 点封面打不开的问题修了 —— 卡片那圈描边把整块封面的点击吃掉了，只有点标题才进得去 ③ 欧美演员那两格不再收日本片（115 是按文件夹名打的演员标，文件夹里混进日本片就会顶着她的名字出现在那一格）④ XXXClub 补片结果现在写在「欧美TVB」上面那行，跑没跑、卡在哪一步都看得见")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)
@@ -1910,6 +1923,7 @@ struct VideoCard: View {
                             Spacer(minLength: 0)
                         }
                         .padding(7)
+                        .allowsHitTesting(false)
                     }
 
                     // 右上：画质 / 中字
@@ -1944,6 +1958,7 @@ struct VideoCard: View {
                         Spacer()
                     }
                     .padding(7)
+                    .allowsHitTesting(false)
 
                     // 排行榜序号
                     if let rankNo {
@@ -1999,13 +2014,21 @@ struct VideoCard: View {
                                 .fill(Theme.gold)
                                 .frame(height: 3)
                                 .scaleEffect(x: min(max(record.progress, 0), 1), y: 1, anchor: .leading)
+                                .allowsHitTesting(false)
                         }
+                        .allowsHitTesting(false)
                     }
                 }
                 .overlay(
                     // 描边只是一根一像素的线，用纯色就够；以前这里是渐变，一千多张卡各算一遍没意义
+                    //
+                    // 2026-12-01：这一行 `.allowsHitTesting(false)` 必须留着 ——
+                    // Shape 的命中区是「填充区」而不是那根线，所以这圈描边会把
+                    // 整块封面的点击全吃掉：点片子没反应、点标题却能进详情。
+                    // 用户报的「欧美TVB 那片用手点不开」就是它。
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(Theme.gold.opacity(0.2), lineWidth: 0.9)
+                        .allowsHitTesting(false)
                 )
 
                 // 跟 missav 一样：封面下面第一行是番号，紧接着是片名。

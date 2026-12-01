@@ -1999,6 +1999,118 @@ final class MagnetCrawler {
         min(want, max(4, deadline.timeIntervalSinceNow))
     }
 
+    // MARK: - 论坛版块（磁力库那条链路）
+
+    /// 打开一个 Discuz 版块列表页，取回帖子清单（tid / 标题 / 日期）。
+    ///
+    /// 为什么磁力库要自己抓：站上那份 `nv-magnets.json` 是机房 IP 抓的，
+    /// 色花堂对机房回 403、对 18+ 入口还要过一次「进入」——所以它抓一天就停一天。
+    /// 设备这边是真浏览器 + 家宽，能过；这条链路就是把「今天的新帖」补回来。
+    func forumThreads(url: URL, budget: Double) async -> [(tid: String, title: String, day: String)] {
+        deadline = Date().addingTimeInterval(max(20, budget))
+        hitChallenge = false
+        defer { close() }
+        say("打开版块…")
+        guard await load(url, timeout: step(20)) else {
+            say("版块打不开（被挡 / 网络不通）")
+            return []
+        }
+        // 「进入」那一下：点掉之后列表才会出来
+        _ = await jsString(Self.enterJS, timeout: 6)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        guard let raw = await jsString(Self.forumListJS, timeout: 18),
+              let data = raw.data(using: .utf8),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String]]
+        else {
+            say("列表页没解出帖子")
+            return []
+        }
+        var out: [(tid: String, title: String, day: String)] = []
+        var seen = Set<String>()
+        for r in rows where r.count >= 3 {
+            let tid = r[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tid.isEmpty, !seen.contains(tid) else { continue }
+            let title = r[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            seen.insert(tid)
+            out.append((tid, title, r[2].trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        say("版块里有 \(out.count) 帖")
+        return out
+    }
+
+    /// 打开单个帖子，取磁力（没有就返回 nil）和大图。
+    func forumPost(tid: String, base: URL, budget: Double) async -> (magnet: String, images: [String], title: String)? {
+        deadline = Date().addingTimeInterval(max(15, budget))
+        defer { close() }
+        guard let url = URL(string: "thread-\(tid)-1-1.html", relativeTo: base)?.absoluteURL else { return nil }
+        guard await load(url, timeout: step(18)) else { return nil }
+        guard let raw = await jsString(Self.forumPostJS, timeout: 15),
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let mag = (obj["m"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard mag.lowercased().hasPrefix("magnet:") else { return nil }
+        let imgs = (obj["img"] as? [String] ?? []).filter { $0.lowercased().hasPrefix("http") }
+        let title = obj["title"] as? String ?? ""
+        return (mag, imgs, title)
+    }
+
+    /// 18+ 入口那颗「进入」按钮（没有就什么都不做）
+    private static let enterJS = """
+    (function(){
+      try{
+        var b=document.querySelector('a.enter-btn')||document.querySelector('.enter-btn');
+        if(b){b.click();return '1'}
+      }catch(e){}
+      return '0';
+    })()
+    """
+
+    /// 版块列表：Discuz 每个帖一行 tbody#normalthread_<tid>
+    private static let forumListJS = """
+    (function(){
+      var out=[];
+      try{
+        var tbs=document.querySelectorAll('tbody[id^="normalthread_"]');
+        for(var i=0;i<tbs.length;i++){
+          var tb=tbs[i];
+          var id=String(tb.id||'').replace('normalthread_','');
+          var a=tb.querySelector('a.xst')||tb.querySelector('a[href*="thread-"]');
+          var title=a?String(a.textContent||'').trim():'';
+          var day='';
+          var sp=tb.querySelector('em span[title]');
+          if(sp){day=String(sp.getAttribute('title')||'')}
+          if(!day){var em=tb.querySelector('em');if(em){day=String(em.textContent||'').trim()}}
+          out.push([id,title,day]);
+        }
+      }catch(e){}
+      return JSON.stringify(out);
+    })()
+    """
+
+    /// 帖子详情：磁力链接 + 正文里的大图
+    private static let forumPostJS = """
+    (function(){
+      var r={m:'',img:[],title:''};
+      try{
+        var h=String(document.body?document.body.innerHTML:'');
+        var mm=h.match(/magnet:\\?xt=urn:btih:[0-9a-zA-Z]{20,}/g);
+        if(mm&&mm.length){r.m=mm[0]}
+        var imgs=[];
+        var nodes=document.querySelectorAll('td.t_f img, div.t_f img, .t_f img');
+        for(var i=0;i<nodes.length;i++){
+          var s=nodes[i].getAttribute('src')||nodes[i].getAttribute('file')||'';
+          if(/^https?:/i.test(s)){imgs.push(s)}
+          if(imgs.length>=4){break}
+        }
+        r.img=imgs;
+        r.title=String(document.title||'');
+      }catch(e){}
+      return JSON.stringify(r);
+    })()
+    """
+
     private func close() {
         web?.stopLoading()
         web?.configuration.userContentController.removeAllUserScripts()

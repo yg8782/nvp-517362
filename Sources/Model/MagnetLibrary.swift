@@ -212,14 +212,121 @@ final class MagnetLibrary: ObservableObject {
     /// 下次回前台还会再试，不会出现「昨天没拉到就等明天」。
     func dailyRefreshIfNeeded() async {
         guard autoDaily else { return }
+        var needServer = true
         if let t = lastLoadedAt {
             let sameDay = Calendar.current.isDate(t, inSameDayAs: Date())
-            if sameDay, Date().timeIntervalSince(t) < 20 * 3600 { return }
+            if sameDay, Date().timeIntervalSince(t) < 20 * 3600 { needServer = false }
         }
-        if reloadingNow { return }
-        NVTrace.step("磁力库·每日自动更新")
-        await reload(silent: true)
-        NVTrace.step("")
+        if needServer, !reloadingNow {
+            NVTrace.step("磁力库·每日自动更新")
+            await reload(silent: true)
+            NVTrace.step("")
+        }
+        // 站上那份是机房 IP 抓的，色花堂给机房回 403、18+ 入口还要点一下，
+        // 所以它抓一天就停一天 —— 光拉它，最新一天永远停在它停下的那天。
+        // 设备本机是真浏览器 + 家宽，能过；这一趟补的才是「今天的新帖」。
+        await crawlToday()
+    }
+
+    // MARK: - 本机抓今天的新帖
+
+    /// 本机这一趟的状态，磁力库头栏直接显示（失败原因也写在这儿，不闷着）。
+    @Published private(set) var crawlNote = ""
+    @Published private(set) var crawling = false
+
+    private static let crawlDayKey = "nv.magnet.crawl.day"
+
+    /// 用设备自己的网络去论坛版块抓当天的新帖，抓完并进现有片单。
+    ///
+    /// 为什么必须由设备来抓：站上那份 `nv-magnets.json` 是机房 IP 抓的，
+    /// 那家站对机房回 403、18+ 入口还要点一下「进入」——它抓一天停一天。
+    /// 用户点多少次「更新」都只会拿到同一份（「一直是 28 号」就是这么来的）。
+    @discardableResult
+    func crawlToday(force: Bool = false) async -> Int {
+        guard autoDaily || force else { return 0 }
+        if crawling { return 0 }
+        let today = Self.todayString()
+        if !force,
+           UserDefaults.standard.string(forKey: Self.crawlDayKey) == today,
+           latestDay >= today { return 0 }
+
+        let hostRaw = SiteConfig.base("magforum.host")
+        guard let base = URL(string: hostRaw),
+              let listURL = URL(string: "/forum.php?mod=forumdisplay&fid=103&orderby=dateline",
+                                relativeTo: base)?.absoluteURL else {
+            crawlNote = "版块地址不对"
+            return 0
+        }
+
+        crawling = true
+        defer { crawling = false }
+        crawlNote = "正在用本机抓今天的新帖…"
+        NVTrace.step("磁力库·本机抓今天")
+
+        let threads = await MagnetCrawler().forumThreads(url: listURL, budget: 90)
+        guard !threads.isEmpty else {
+            crawlNote = "这次没进到版块（验证没过或被挡），上次那份还在"
+            NVTrace.step("")
+            return 0
+        }
+
+        // 先只挑今天发的；今天一帖都没有就退一步抓列表最上面那几条 ——
+        // 免得站上当天没发帖时界面一句话都没有，看着像没跑。
+        var picked = threads.filter { Self.normalizedDay($0.day) == today }
+        var scope = "今天"
+        if picked.isEmpty {
+            scope = "最新"
+            picked = Array(threads.prefix(15))
+        }
+        picked = Array(picked.prefix(15))
+
+        var fresh: [MagnetItem] = []
+        var seen = Set(items.map { $0.shortHash })
+        for t in picked {
+            let crawler = MagnetCrawler()
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 60) else { continue }
+            let day = Self.normalizedDay(t.day)
+            let title = t.title.isEmpty ? post.title : t.title
+            let dict: [String: Any] = [
+                "id": t.tid,
+                "num": JavCode.matchKey(title),
+                "name": title,
+                "display": title,
+                "studio": MagnetParse.studio(title),
+                "actress": "",
+                "size": "", "mb": 0,
+                "magnet": post.magnet,
+                "date": "\(day) 00:00:00", "day": day,
+                "region": "jp",
+                "fallback": post.images.first ?? "",
+                "imgN": 0,
+                "url": ""
+            ]
+            guard let mi = MagnetItem(json: dict) else { continue }
+            if seen.contains(mi.shortHash) { continue }
+            seen.insert(mi.shortHash)
+            fresh.append(mi)
+        }
+
+        if fresh.isEmpty {
+            crawlNote = "这次没抓到新帖（\(scope)这批已经在库里了）"
+            NVTrace.step("")
+            return 0
+        }
+
+        fresh.sort { $0.date > $1.date }
+        apply(fresh + items)
+        UserDefaults.standard.set(today, forKey: Self.crawlDayKey)
+        crawlNote = "本机补了 \(fresh.count) 条（\(scope)）· 最新 \(latestDay)"
+        NVTrace.step("磁力库·本机补了 \(fresh.count) 条")
+        return fresh.count
+    }
+
+    nonisolated static func todayString() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
     }
 
     private var cacheFilePath: URL? {
@@ -240,6 +347,9 @@ final class MagnetLibrary: ObservableObject {
         loadCache()
         NVTrace.step("磁力库·拉新版")
         await reload(silent: true)
+        // 进来这一页时也补一趟：用户点进磁力库就是想看今天的新片，
+        // 而站上那份是机房抓的、抓不动这家站。当天已经抓过就直接跳过。
+        await crawlToday()
         NVTrace.step("")
     }
 

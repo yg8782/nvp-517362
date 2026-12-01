@@ -110,6 +110,10 @@ enum SiteConfig {
              note: "片单和封面索引的那个站，换域名就在这儿改",
              values: ["https://nightvault-9k2d.web.zaka.live"]),
 
+        Item(key: "magforum.host", title: "磁力库版块（论坛）",
+             note: "磁力库「每天新帖」从这家论坛的版块抓；换域名就在这儿改",
+             values: ["https://sehuatang.net"]),
+
         Item(key: "play.freeWebOrder", title: "免账号站兜底顺序",
              note: "填站 id，写在前面先试；删掉一家就不试它",
              values: ["javhdporn", "njav", "supjav", "javmix", "sevenmm", "javguru",
