@@ -2335,6 +2335,43 @@ final class XxxClub: ObservableObject {
     ///
     /// 限流很要紧：这一趟要开 WebKit 翻列表、进详情页，抓太勤会被站拉黑，
     /// 而且老机型上连着翻页也抢 CPU。6 小时一次、只抓第一页（12 条详情）够了。
+    // MARK: - 115 验证过了之后
+
+    /// 115 从「账号异常 / 要验证」恢复正常时调一次：
+    /// 把因验证判死的记录退回「没提交过」（顺手删掉 115 那边那条死任务，不然会撞重复任务），
+    /// 再清掉本机补片的 6 小时节流 —— 下一趟进这一区就能立刻去站上把新片抓回来。
+    @discardableResult
+    func recoverAfterVerify() async -> String {
+        var revived = 0
+        for i in records.indices {
+            guard records[i].status == -1, revived < 20 else { continue }
+            let note = records[i].note
+            let looksVerify = Cloud115.isVerifyTalk(note) || note.contains("911")
+            guard looksVerify || records[i].submittedAt > 0 else { continue }
+            await Cloud115Offline.shared.remove(infohash: records[i].infohash)
+            records[i].status = 0
+            records[i].submittedAt = 0
+            records[i].wanted = false
+            records[i].note = "115 已恢复 · 点开就下"
+            revived += 1
+        }
+        if revived > 0 { save() }
+
+        // 节流清零：这一趟本该等 6 小时，现在验证过了就立刻补
+        Self.deviceFeedAt = 0
+        if !records.isEmpty {
+            let newest = newestSiteDay
+            if !newest.isEmpty, newest >= Self.todayText {
+                return revived > 0 ? "XXXClub 放回 \(revived) 部" : ""
+            }
+        }
+        await refreshFromDevice(quiet: true)
+        var ls: [String] = []
+        if revived > 0 { ls.append("XXXClub 放回 \(revived) 部") }
+        if !siteNote.isEmpty { ls.append(siteNote) }
+        return ls.joined(separator: " · ")
+    }
+
     func autoFillIfStale() async {
         guard !running, !feedLoading else { return }
         let now = Date().timeIntervalSince1970

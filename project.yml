@@ -29,6 +29,7 @@ targets:
       - path: Sources/Model/Cloud115QRLogin.swift
       - path: Sources/Model/Cloud115Session.swift
       - path: Sources/Model/Cloud115VerifyView.swift
+      - path: Sources/Model/VerifyRecovery.swift
       - path: Sources/Model/Cloud115WebFetch.swift
       - path: Sources/Model/CloudLibrary.swift
       - path: Sources/Model/JavCode.swift
@@ -180,8 +181,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.382.0"
-        CURRENT_PROJECT_VERSION: "432"
+        MARKETING_VERSION: "4.383.0"
+        CURRENT_PROJECT_VERSION: "433"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

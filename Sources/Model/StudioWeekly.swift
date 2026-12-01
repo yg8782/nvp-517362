@@ -1126,6 +1126,44 @@ final class StudioWeekly: ObservableObject {
         return nil
     }
 
+    // MARK: - 115 验证过了之后
+
+    /// 115 从「账号异常 / 要验证」恢复正常时调一次。
+    ///
+    /// 卡在验证那阵子提交上去的磁力，115 会直接判死；验证过了它也不会自己捡回来。
+    /// 而重新提交同一条，它只回「任务已存在」。所以这里先删掉它那边那条死任务，
+    /// 再把记录退回「没提交过」，最后立刻跑一趟（不等一天 / 6 小时那套节流）。
+    @discardableResult
+    func recoverAfterVerify() async -> String {
+        guard Cloud115OfflineSelf.canRun else { return "115 还没登录，周更先放着" }
+
+        var revived = 0
+        for i in records.indices {
+            guard records[i].status == -1, revived < 20 else { continue }
+            let note = records[i].note
+            let looksVerify = Cloud115.isVerifyTalk(note) || note.contains("911")
+            // 不是验证导致的失败、也没提交过：原样留着，别乱重试
+            guard looksVerify || records[i].submittedAt > 0 else { continue }
+            await Cloud115Offline.shared.remove(infohash: records[i].infohash)
+            records[i].status = 0
+            records[i].submittedAt = 0
+            records[i].note = "115 已恢复，重新提交"
+            revived += 1
+        }
+        if revived > 0 { save() }
+
+        guard Self.enabled else {
+            return revived > 0 ? "周更里放回 \(revived) 部（周更现在是关着的）" : ""
+        }
+
+        await runNow()
+        let tail = lastNote.isEmpty ? "" : "· \(lastNote.split(separator: "\n").first ?? "")"
+        if revived > 0 {
+            return "周更放回 \(revived) 部，已重跑一趟 \(tail)"
+        }
+        return "周更已重跑一趟 \(tail)"
+    }
+
     // MARK: - 手动
 
     /// 设置页的「清掉失败记录」

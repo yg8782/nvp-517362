@@ -248,6 +248,9 @@ struct NightVaultApp: App {
                 // 不进就永远停在上次看到的那天 ——「最新的 8 系列根本不更新」。
                 // 里面自带 6 小时节流 + 8 秒延后，不会和上面抢。
                 await XxxClub.shared.autoFillIfStale()
+                // 115 要是刚在别处点完「账号异常」的验证，这里认出来就立刻把卡住的接上：
+                // 周更马上重跑一趟、XXXClub 立刻补片，不用再等 6 小时 / 一天。
+                await VerifyRecovery.checkAndRecover()
             }
             .onChange(of: security.unlocked) { ok in
                 // 开机停在锁屏上时也照样登；解锁那一刻再补一次，进主屏就已经是登录状态
@@ -280,6 +283,8 @@ struct NightVaultApp: App {
                     }
                     // 周更那批磁力任务：回前台顺手看一眼下完没，下完的直接进「欧美TVB」
                     Task { await StudioWeekly.shared.harvest() }
+                    // 115 的验证刚点完（用户可能就切出去点了一下又回来）：这一下立刻接上
+                    Task { await VerifyRecovery.checkAndRecover() }
                     // 磁力库每天自动更新：App 挂在后台好几天再打开，这一下就把片单换到当天
                     Task { await MagnetLibrary.shared.dailyRefreshIfNeeded() }
                 case .background:

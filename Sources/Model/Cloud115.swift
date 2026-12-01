@@ -2284,6 +2284,8 @@ final class Cloud115: @unchecked Sendable {
         }
         if meta.flagged {
             trace?("115 要验证（\(meta.note.isEmpty ? "账号异常" : meta.note)）")
+            // 记一笔：等用户去 115 点完验证，回来自动把卡住的补上
+            VerifyRecovery.noteFlagged()
             return nil
         }
         guard let cookie = savedCookie, !cookie.isEmpty else {
@@ -2422,6 +2424,7 @@ final class Cloud115: @unchecked Sendable {
         // 以前不知道 911 这回事，一路探到清单全被拒，最后屏幕上只剩一句
         // 「115 这条没给流」，人只能干猜。
         if let meta, meta.flagged {
+            VerifyRecovery.noteFlagged()
             throw Cloud115Error.accountVerify(Cloud115.verifyMessage(meta.note))
         }
         if let m = meta {
