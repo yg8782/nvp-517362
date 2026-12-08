@@ -751,6 +751,17 @@ final class CoverStore: ObservableObject {
         return true
     }
 
+    /// 日系带番号这批是不是「只要官网原图」（设置里能关，默认开）。
+    ///
+    /// 开着：官网取不到就显示「封面待出」，绝不落到片源站那批二手修复图
+    /// （EBOD-285 那种印着 MELISSA STRATTON / 98T / Restored 的，根本不是这部片的封面）。
+    /// 关掉：退回老行为，官网没有就用站上那张顶着。
+    static var officialOnly: Bool {
+        let d = UserDefaults.standard
+        if d.object(forKey: "nv.cover.officialOnly") == nil { return true }
+        return d.bool(forKey: "nv.cover.officialOnly")
+    }
+
     /// 已经装进客户端的官方大图（**不含**占位卡）。
     /// 界面拿它把站上那张旧的顶掉；没有就返回 nil，照原来的路走。
     func officialCover(for item: VideoItem) -> URL? {
@@ -1557,13 +1568,6 @@ private enum CoverNet {
     /// 静默期间全部降级到站上的二手修复图 —— 用户看到的「整区都是 98T 水印图」
     /// 就是这么来的。现在只有网络失败才计数，没图不算。
     static var vendorNetFailed = false
-
-    /// 日系带番号这批是不是「只要官网原图」（设置里能关，默认开）。
-    static var officialOnly: Bool {
-        let d = UserDefaults.standard
-        if d.object(forKey: "nv.cover.officialOnly") == nil { return true }
-        return d.bool(forKey: "nv.cover.officialOnly")
-    }
 
     static func vendorAllowed() -> Bool {
         vendorLock.lock()

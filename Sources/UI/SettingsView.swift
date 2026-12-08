@@ -905,8 +905,6 @@ struct SettingsView: View {
                                     .foregroundColor(Theme.gold.opacity(0.9))
                             }
 
-                            HStack {
-
                             // 这一版取图到底成没成、败在哪，摆在这儿。
                             // 以后再出现「满屏没封面」，看这两行就能分清是网络没通、
                             // 拿回来的是网页、还是图太小被拒了，不用再靠猜。
