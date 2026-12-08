@@ -37,6 +37,8 @@ final class CoverStore: ObservableObject {
     @Published private(set) var lastFail = ""
     /// 这一轮里有多少张是从视频里抓帧来的
     @Published private(set) var frameHitCount = 0
+    /// 这一轮里有多少张是官网原图（DMM / 片商官网），和站上二手图分开算
+    @Published private(set) var yesOfficial = 0
 
     private let hitsKey = "nv.cover.local.v3"
     private let missKey = "nv.cover.local.miss.v3"
@@ -52,6 +54,13 @@ final class CoverStore: ObservableObject {
     /// 该走竖框，两者不能混，所以这里单独记一份（只记文件名，重启后仍然有效）。
     private let vendorWideKey = "nv.cover.vendorwide.v1"
     private var vendorWide: Set<String> = []
+    /// 哪些 key**确实是官网原图**（不是站上那份二手修复图）。
+    ///
+    /// 以前只有「横/竖」的标记，没有「来源」的标记，于是界面上根本分不清
+    /// 一张图是 DMM 官方的还是片源站转的 98T 修复图 —— 混在一起，
+    /// 换代时也不敢清二手图，只能整片糊着。这个集合就是那条分界线。
+    private let vendorOfficialKey = "nv.cover.vendorofficial.v1"
+    private var vendorOfficial: Set<String> = []
     private let sweepKey = "nv.cover.sweep.v2"
     private let fullKey = "nv.cover.full.v2"
 
@@ -96,6 +105,8 @@ final class CoverStore: ObservableObject {
         let aspect: CGFloat
     }
 
+    /// 最近一次的片单（改设置后要按它整批重排）
+    private var lastList: [VideoItem] = []
     private var jobs: [Job] = []
     private var queued: Set<String> = []
     private var active = 0
@@ -128,6 +139,10 @@ final class CoverStore: ObservableObject {
         if let d = UserDefaults.standard.data(forKey: vendorWideKey),
            let m = try? JSONDecoder().decode([String].self, from: d) {
             vendorWide = Set(m)
+        }
+        if let d = UserDefaults.standard.data(forKey: vendorOfficialKey),
+           let m = try? JSONDecoder().decode([String].self, from: d) {
+            vendorOfficial = Set(m)
         }
         // 抓取规则升级过之后，以前判失败的那批要重新试一遍。
         // 不清这个，欧美那屏灰块得等半小时才轮得到重试。
@@ -200,6 +215,14 @@ final class CoverStore: ObservableObject {
     func cover(for item: VideoItem) -> URL? {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
         guard !key.isEmpty else { return nil }
+        // 日系带番号这批：手上这张不是官网原图就**不算封面**。
+        // 老版本在这条路上存过一批站上的二手修复图（98T / Melissa 那种），
+        // 不在这里拦住的话，界面照样会把它们摆出来 —— 光拦截取图没用。
+        if CoverStore.prefersVendorPoster(item), CoverStore.officialOnly,
+           !vendorOfficial.contains(key) {
+            if hits[key] != nil { claim(item, force: true) }
+            return nil
+        }
         // 真封面优先；没有再退回上次画的那张占位卡（有它至少不是一块黑）
         if let name = hits[key], ready.contains(name) {
             // 老版本一律按 2:3 存的图：遇上横框（欧美 1.78）或日本区的 147:200 框，
@@ -714,7 +737,7 @@ final class CoverStore: ObservableObject {
     ///    官方来源多了一个「白板占位图」判废（`isBlank` 白底判据）。
     ///    抬这一版会把这一批从头再问一遍：之前问空过、被记进 miss 的片子
     ///    （镜像那会儿抽风、或者片源刚补上）这次都能重新拿到图，旧的图一张不删。
-    static let vendorGen = 5
+    static let vendorGen = 6
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -732,7 +755,53 @@ final class CoverStore: ObservableObject {
     func officialCover(for item: VideoItem) -> URL? {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
         guard !key.isEmpty, let name = hits[key], ready.contains(name) else { return nil }
+        // 4.386：这个 key 手上那张如果不是官网原图（是站上那份 98T / Melissa 修复图），
+        // 「只认官网原图」模式下不交出去 —— 交出去就等于把二手图当官图显示。
+        if CoverStore.officialOnly, !vendorOfficial.contains(key) { return nil }
         return dir.appendingPathComponent(name)
+    }
+
+    /// 手上到底有多少张是官网原图（设置页显示用）。
+    var officialCount: Int {
+        var n = 0
+        for k in vendorOfficial where hits[k].map({ ready.contains($0) }) == true { n += 1 }
+        return n
+    }
+
+    /// 设置里改了「只用官网原图」之后调一次：把失败记录清掉、整批重新排队。
+    func bumpForOfficialChange() {
+        miss.removeAll()
+        saveMiss()
+        rev &+= 1
+        if !lastList.isEmpty { claimAll(lastList) }
+    }
+
+    /// 这条手上是不是真官图（界面自检用）。
+    func isOfficialCover(_ item: VideoItem) -> Bool {
+        let key = CoverStore.key(code: item.code, title: item.displayTitle)
+        guard !key.isEmpty, vendorOfficial.contains(key),
+              let name = hits[key], ready.contains(name) else { return false }
+        return true
+    }
+
+    /// 记下「这张是官网原图」。二手图永远进不了这个集合，换代时就靠它分辨。
+    fileprivate func markVendorOfficial(_ key: String) {
+        guard !key.isEmpty else { return }
+        yesOfficial += 1
+        guard vendorOfficial.insert(key).inserted else { return }
+        if vendorOfficial.count > 6000 {
+            vendorOfficial = Set(vendorOfficial.suffix(6000))
+        }
+        if let d = try? JSONEncoder().encode(Array(vendorOfficial)) {
+            UserDefaults.standard.set(d, forKey: vendorOfficialKey)
+        }
+    }
+
+    func forgetOfficial(_ key: String) {
+        guard !key.isEmpty, vendorOfficial.remove(key) != nil else { return }
+        if let d = try? JSONEncoder().encode(Array(vendorOfficial)) {
+            UserDefaults.standard.set(d, forKey: vendorOfficialKey)
+        }
     }
 
     /// FANZA / DMM 官方 package 大图的原始规格：**800 × 538**（横版）。
@@ -925,6 +994,7 @@ final class CoverStore: ObservableObject {
     }
 
     func refreshVendorPosters(_ list: [VideoItem]) {
+        if !list.isEmpty { lastList = list }
         let now = UserDefaults.standard.integer(forKey: vendorGenKey)
         guard now < CoverStore.vendorGen else { return }
         // ⚠️ 世代号要等**确认这一批真有东西要换**之后再记。
@@ -1479,6 +1549,21 @@ private enum CoverNet {
     private static var vendorFailStreak = 0
     private static var vendorBlockUntil: Double = 0
 
+    /// 这一轮 resolve 里有没有「网络真的不通」（超时 / 连不上 / DNS 挂）。
+    ///
+    /// ⚠️ 4.386：以前「这个番号官网没有」和「线路不通」回的都是一个空，
+    /// 于是连续 8 部冷门片（DMM 本来就没图的那批）就能把整批静默 10 分钟，
+    /// 静默期间全部降级到站上的二手修复图 —— 用户看到的「整区都是 98T 水印图」
+    /// 就是这么来的。现在只有网络失败才计数，没图不算。
+    static var vendorNetFailed = false
+
+    /// 日系带番号这批是不是「只要官网原图」（设置里能关，默认开）。
+    static var officialOnly: Bool {
+        let d = UserDefaults.standard
+        if d.object(forKey: "nv.cover.officialOnly") == nil { return true }
+        return d.bool(forKey: "nv.cover.officialOnly")
+    }
+
     static func vendorAllowed() -> Bool {
         vendorLock.lock()
         defer { vendorLock.unlock() }
@@ -1490,14 +1575,16 @@ private enum CoverNet {
         vendorFailStreak = 0
         vendorBlockUntil = 0
         vendorLock.unlock()
+        vendorNetFailed = false
     }
 
     static func vendorFailed() {
         vendorLock.lock()
         vendorFailStreak += 1
-        if vendorFailStreak >= 8 {
-            // 10 分钟：够一次网络抽风过去，也不至于把这一批永远钉在旧图上
-            vendorBlockUntil = Date().timeIntervalSince1970 + 10 * 60
+        if vendorFailStreak >= 6 {
+            // 3 分钟就够一次抽风过去。以前是 10 分钟，那是因为熔断期间还能拿站上图顶着；
+            // 现在熔断就是整区占位，熬太久用户只会以为坏掉了。
+            vendorBlockUntil = Date().timeIntervalSince1970 + 3 * 60
             vendorFailStreak = 0
         }
         vendorLock.unlock()
@@ -1530,7 +1617,8 @@ private enum CoverNet {
         if vendorFirst, CoverNet.vendorAllowed() {
             var got: String? = nil
             var wide = false
-            if let remote = await resolve(code: code, title: title),
+            let strict = vendorFirst && CoverStore.officialOnly
+            if let remote = await resolve(code: code, title: title, officialOnly: strict),
                let url = URL(string: remote),
                let data = await download(url), let img = UIImage(data: data) {
                 let bigEnough = img.size.width >= 480 && img.size.height >= 270 && !isBlank(img)
@@ -1558,6 +1646,7 @@ private enum CoverNet {
             }
             if let name = got {
                 CoverNet.vendorOK()
+                CoverStore.shared.markVendorOfficial(key)
                 // 存的是竖版（已经裁好正面）：把「横版官图」这个标记撤掉，
                 // 卡片就不会再拿这张竖图去裁一次右半。
                 if wide {
@@ -1567,16 +1656,21 @@ private enum CoverNet {
                 }
                 return (name, "官网")
             }
-            CoverNet.vendorFailed()
+            // 只有「网络真的不通」才记一笔。番号官网本来就没图的那种不算，
+            // 否则几部冷门片就能把整批打进静默，静默期全部退到二手修复图。
+            if CoverNet.vendorNetFailed { CoverNet.vendorFailed() }
         }
 
         // 第一优先：自家站上预先备好的官方封面。国内直连，没有墙也没有人机校验。
-        // 以前这里有一条「连着问空一批就安静六小时」的保险，本意是别在空库上白跑；
-        // 结果是站上明明有图，客户端也可能正处在静音期里，一张都不问，直接满屏占位。
-        // 现在图上齐了，这条保险撤掉：每次该问就问。
-        // 两路一起试：按 pickcode 的（115 库那批）、按番号铺好的（带番号就能取）。
+        //
+        // ⚠️ 4.386：日系带番号这批**整段跳过**。
+        // 站上那批图不是官网原图，是片源站转过来的二手修复图（EBOD-285 那张印着
+        // 「MELISSA STRATTON / 98T / Restored」），拿它顶上去 = 整区封面全是别人的水印。
+        // 官方没取到就交给占位卡，绝不拿这张糊上去。
+        let siteCandidates: [String] = (vendorFirst && CoverStore.officialOnly)
+            ? [] : (sites + codeSites)
         do {
-            for raw in sites + codeSites {
+            for raw in siteCandidates {
                 guard let url = URL(string: raw) else { continue }
                 guard let data = await download(url), let img = UIImage(data: data) else { continue }
                 // 站上给的图尺寸不一：自家那几个目录是 360×540 的竖图，
@@ -1646,6 +1740,9 @@ private enum CoverNet {
                 await CloudFrameQueue.shared.request(pickcode)
                 return (name, "占位卡")
             }
+        }
+        if vendorFirst, CoverStore.officialOnly {
+            return (nil, "官网没有这部原图")
         }
         return (nil, sites.isEmpty && codeSites.isEmpty ? "公开站没找到这部" : "站上和公开站都没有")
     }
@@ -1833,7 +1930,9 @@ private enum CoverNet {
     }
 
     /// 一条条试下来，第一个能用的就是它。全部失败返回 nil。
-    static func resolve(code: String, title: String) async -> String? {
+    static func resolve(code: String, title: String,
+                        officialOnly: Bool = false) async -> String? {
+        vendorNetFailed = false
         // 欧美大厂没有番号，DMM / fourhoi 那套对它们完全无效。
         // 直接去片商官网的搜索页，拿官方竖版海报（mainPortrait，640×724）。
         if let v = vendorQuery(title), let s = await vendorCover(v) { return s }
@@ -1846,6 +1945,12 @@ private enum CoverNet {
                 if await usable(u, referer: nil) { return u.absoluteString }
             }
         }
+        // 🚨 4.386：只要官网原图的那批，到这儿就停。
+        // 下面这几家（fourhoi / missav / javtiful）给的是**别人转过的二手图**：
+        // 破解组修过的版本，图上印着「98T / MELISSA STRATTON / Restored」这类水印。
+        // DMM 没有的番号宁可空着，也不能拿这种图冒充官网原图。
+        if officialOnly { return nil }
+
         // 再退 fourhoi（免账号站的官方原图；带 Referer 反而被挡，别加）
         for c in codes {
             for u in fourhoiURLs(c) {
@@ -2361,8 +2466,12 @@ private enum CoverNet {
         req.setValue("image/avif,image/webp,image/jpeg,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
 
-        guard let (data, resp) = try? await ZoneNet.session(for: req.url).data(for: req),
-              let http = resp as? HTTPURLResponse,
+        guard let (data, resp) = try? await ZoneNet.session(for: req.url).data(for: req) else {
+            // 连不上 / 超时 / DNS 挂了：这才是「线路不通」，要计数
+            CoverNet.vendorNetFailed = true
+            return false
+        }
+        guard let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else { return false }
 
         if let final = resp.url?.absoluteString, final.contains("now_printing") { return false }

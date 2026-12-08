@@ -64,6 +64,8 @@ struct SettingsView: View {
     /// 封面统计不走实时订阅：补图时每补一张都会发一次变更，这一页就会整页重算，
     /// 老 iPad 上直接卡成点不动。改成两秒取一次快照。
     @State private var coverSnap = CoverSnapshot()
+    /// 日系区是不是只用官网原图（默认开）
+    @AppStorage("nv.cover.officialOnly") private var onlyOfficialCover = true
     @State private var showPinSheet = false
     @State private var showShield = false
     @State private var showSubtitleLib = false
@@ -876,6 +878,35 @@ struct SettingsView: View {
                                     .foregroundColor(Theme.gold)
                             }
 
+                            Toggle(isOn: $onlyOfficialCover) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("日系区只用官网原图")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(Theme.text)
+                                    Text("关掉之后，官网取不到的片会用片源站那张顶着。站上那批是别人转的修复图，图上带着「98T / Restored」这类第三方水印，不是官网那张。开着的时候取不到就显示「封面待出」，绝不拿二手图糊上去。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Theme.dim.opacity(0.7))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .onChange(of: onlyOfficialCover) { v in
+                                UserDefaults.standard.set(v, forKey: "nv.cover.officialOnly")
+                                // 改完立刻重算一遍封面
+                                CoverStore.shared.bumpForOfficialChange()
+                            }
+
+                            HStack {
+                                Text("其中官网原图")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Theme.dim.opacity(0.85))
+                                Spacer()
+                                Text("\(coverSnap.official) 张")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Theme.gold.opacity(0.9))
+                            }
+
+                            HStack {
+
                             // 这一版取图到底成没成、败在哪，摆在这儿。
                             // 以后再出现「满屏没封面」，看这两行就能分清是网络没通、
                             // 拿回来的是网页、还是图太小被拒了，不用再靠猜。
@@ -1200,6 +1231,7 @@ struct SettingsView: View {
                 if tick % 2 == 0 {
                     let c = CoverStore.shared
                     let s = CoverSnapshot(installed: c.installed,
+                                          official: c.officialCount,
                                           tryCount: c.tryCount,
                                           hitCount: c.hitCount,
                                           siteHitCount: c.siteHitCount,
@@ -1472,6 +1504,7 @@ private struct NVTraceCard: View {
 
 struct CoverSnapshot: Equatable {
     var installed: Int = 0
+    var official: Int = 0
     var tryCount: Int = 0
     var hitCount: Int = 0
     var siteHitCount: Int = 0

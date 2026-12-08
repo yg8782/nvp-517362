@@ -2145,9 +2145,12 @@ struct CardCover: View {
         // 这一串是**第一次取图失败时才现算**（@State 存着），不是每帧算 ——
         // 一屏几十张卡，每帧都去归一化番号 + 拼地址，A10X 直接就拖滞了。
         for u in vendorFallbacks where !out.contains(u) { out.append(u) }
-        // 官网彻底不通：退到站上那张原图，宁可换张图也别空着
+        // 官网彻底不通：退到站上那张原图，宁可换张图也别空着。
+        // 日系带番号那批**不这么干** —— 站上那张是二手修复图（带 98T / Melissa 水印），
+        // 宁可留占位卡，也不拿它把官网原图顶掉。这才是「官网原图」该有的样子。
         let sc = item.siteCover
-        if sc.lowercased().hasPrefix("http"), let u = URL(string: sc), !out.contains(u) { out.append(u) }
+        if !CoverStore.prefersVendorPoster(item),
+           sc.lowercased().hasPrefix("http"), let u = URL(string: sc), !out.contains(u) { out.append(u) }
         return out
     }
 
@@ -2188,7 +2191,12 @@ struct CardCover: View {
                        tallFit: wideFrame,
                        fitWhole: fitWhole,
                        autoJacket: jacketCrop)
-                .onAppear { pickVendor() }
+                .onAppear {
+                    pickVendor()
+                    // 日系带番号这批：本机还没有官图（primary 是 nil）就直接去官网取，
+                    // 别再等「primary 挂掉」才退 —— primary 本来就没有，等不到那个回调。
+                    seedVendor()
+                }
                 .onReceive(CoverStore.shared.$rev) { _ in pickVendor() }
         } else {
             WaitingCover(item: item, maxPixel: maxPixel, wideFrame: wideFrame)
@@ -2201,6 +2209,17 @@ struct CardCover: View {
         guard let u = CoverStore.shared.officialCover(for: item),
               CoverStore.prefersVendorPoster(item) else { return }
         if u != vendor { vendor = u }
+    }
+
+    /// 手上没有官图时，直接把官网那几条原址摆进取图链。
+    private func seedVendor() {
+        guard CoverStore.prefersVendorPoster(item), primary == nil else { return }
+        if vendorFallbacks.isEmpty {
+            let v = CoverStore.shared.vendorOriginals(for: item)
+            if !v.isEmpty { vendorFallbacks = v }
+        }
+        // 顺手让后台把官图落到本机，下次断网也能看
+        CoverStore.shared.claim(item)
     }
 }
 

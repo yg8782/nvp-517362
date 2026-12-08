@@ -1555,6 +1555,17 @@ final class AppStore: ObservableObject {
             }
             return CoverStore.shared.cover(for: item)
         }
+        // 🚨 4.386：日系带番号这批，封面**只认官网原图**。
+        //
+        // 以前这里往下走会依次命中「按 pickcode 借」「按番号借」「站上自带 coverPath」，
+        // 而站上那张根本不是官网图，是片源站转的二手修复图 ——
+        // 用户截图里 EBOD-285 卡上印着「MELISSA STRATTON / 98T / Restored」，
+        // 就是被这几条借来的。所以这一刀必须切在最前面：
+        // 官图在本机就直接给，没有就交给占位卡，后面那些路一条都不许走。
+        if CoverStore.prefersVendorPoster(item) {
+            if let v = CoverStore.shared.officialCover(for: item) { return v }
+            if CoverStore.officialOnly { return nil }
+        }
         // 115 扫进来的条目（115 库 / 欧美TVB 中文合集 / 卡卡 / Lada·LTX 合集）本身没封面：
         // 先在站上片单里按 **pickcode** 对同一部那张 —— 对上了当场就有图，
         // 不用等公开站猜、也不用等到画占位卡。这是「那几格九成空白」最直接的一刀。
