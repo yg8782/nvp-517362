@@ -1820,7 +1820,25 @@ struct VideoCard: View {
     /// - 官网原图 → 按官网自己的比例（Vixen 320×362、FANZA 800×538）
     /// - 欧美区 → 16:9 横框
     /// - 其余 → 2:3 竖框
+    /// 4.390：这一条是不是「在竖框的区里、封面却走的日本官网 800×538 原图」。
+    ///
+    /// 场上有两种区：日系那几个（框本来就按 800×538 摆）和欧美区 / 115 库（框 0.884）。
+    /// 可后者里混着被错标成「欧美大厂」的日系破解片（`www 98T La@dldss-504 Restored` 那种），
+    /// 它们 4.388 起封面走的是官网 800×538 原图 —— 框还是 0.884，
+    /// 于是那张 1.487 的横图被塞进 0.884 的竖框，上下各砍 17%。
+    /// 模拟器自检里量出来的正是这一条：「框 0.884 vs 图平均 0.735、平均裁掉 17%」。
+    ///
+    /// 既然它走的是官网原图那条链（`prefersVendorPoster`），框就按官网那个比例摆，
+    /// 整张铺满、一个像素不裁 —— 这才是用户要的「跟官网一张、尺寸也一致」。
+    private var officialPackageFrame: Bool {
+        guard let zoneAspect else { return false }
+        // 日系那几个区的框本来就是 1.487，不用再判
+        guard abs(zoneAspect - CoverStore.officialWideAspect) > 0.05 else { return false }
+        return CoverStore.prefersVendorPosterCached(item)
+    }
+
     private var coverRatio: CGFloat {
+        if officialPackageFrame { return CoverStore.officialWideAspect }
         if let zoneAspect { return zoneAspect }
         if let fixedAspect { return fixedAspect }
         if coverWide { return 16.0 / 9.0 }
@@ -1838,6 +1856,8 @@ struct VideoCard: View {
     /// 按「这条到底有没有官图」分开处理：有官图 → 整张铺（比例已经跟框一样，正好填满）；
     /// 没有（站上那张竖版海报 / 抽帧）→ 居中裁，框的尺寸不变，一屏还是齐的。
     private var coverFitWhole: Bool {
+        // 4.390：混合区里的日系官图 —— 框已按 1.487 摆好，图整张放进去，一个像素不裁
+        if officialPackageFrame { return true }
         if let zoneAspect {
             // 日系那几格一律「铺满」：取图那一步已经把横版拼图裁成右半正面（147:200），
             // 跟框一模一样，铺满就是整张显示。以前这里还会因为「这条标过官网横图」
@@ -1862,7 +1882,7 @@ struct VideoCard: View {
     /// 只对**确实拿到了官网那张横图**的条目开：站上那张竖版海报不裁，
     /// 不然一张竖图被当成横图去裁右半，就只剩个边角了。
     private var jacketFace: Bool {
-        guard zoneJacketCrop else { return false }
+        guard zoneJacketCrop, !officialPackageFrame else { return false }
         // 115 合集区（LTX&LADA 合集 / Lada / 4K / 其它 / 欧美中文合集）以前整块关掉，
         // 理由是「它们的封面是从视频里自己截的一帧，不是 FANZA 那种拼图」。
         // 那是这批还没有站上封面时候的事 —— 现在(4.36x)它们已经从片单里按番号借到了
@@ -1929,9 +1949,8 @@ struct VideoCard: View {
                    // 再大只是让 A10X 多解一遍、多占一份内存。
                    // 裁右半那一档还得再高一截:横图裁完只剩 0.735 的宽,
                    // 卡片 @2x 要 460 上下,给 520 才不至于放大发虚。
-                   maxPixel: jacketFace ? 760
-                                         : ((zoneAspect ?? 0) > 1.2 || coverWide ? 760 : 620),
-                              wideFrame: coverWide || ((zoneAspect ?? 1) > 1.2),
+                   maxPixel: (jacketFace || coverRatio > 1.2 || coverWide) ? 760 : 620,
+                              wideFrame: coverWide || coverRatio > 1.2,
                               fitWhole: coverFitWhole,
                               jacketCrop: jacketFace)
                         .aspectRatio(coverRatio, contentMode: .fit)

@@ -87,6 +87,8 @@ enum NVLayoutProbe {
 
     struct Zone {
         var boxAR: CGFloat = 2.0 / 3.0
+        /// 这一区里有几张卡按「官网原图」的比例摆框（4.390 起混合区是逐张判的）
+        var mixedBox = 0
         var sampled = 0
         var withImage = 0
         var noCache = 0
@@ -180,38 +182,38 @@ enum NVLayoutProbe {
             if url.isFileURL { z.fromFile += 1 } else { z.fromCache += 1 }
             let rawAR = px.width / px.height
 
-            // 4.372/422：日系那几格拿到的是官网「封面+封底」拼图（1.34~1.62），
-            // 渲染层（CoverImage.autoJacket）会按框高裁出**右半正面**再铺 ——
-            // 屏幕上根本不裁，可探针一直拿整张拼图的比例去比框，于是
-            // 421 报告里 LTXDA 合集写着「平均裁掉 42% · 最多 60%」，
-            // 那条是误报（那一区屏幕上跟别的日系卡一模一样）。
-            // 这里先按渲染层的真实结果折算，再算裁切。
-            // 判定跟渲染层**逐字一致**（CoverStore.looksLikeJacketPair：1.34~1.62 且宽≥240），
-            // 上一版自己写了个 1.30~1.68 的宽区间，跟渲染层不是一套，仍然会对不上。
-            let isJacket = rawAR > 1.34 && rawAR < 1.62 && px.width >= 240
-            let imgAR: CGFloat = (z.boxAR < 0.9 && isJacket)
-                ? CoverStore.officialPosterAspect
-                : rawAR
+            // 4.390：框不再一律「一区一个比例」。
+            // 竖框区（欧美TVB / 115 库）里混着那批被错标成「欧美大厂」的日系破解片，
+            // 它们的封面走的是官网 800×538 原图，卡片框现在也按 800×538 摆 ——
+            // 探针必须按**这一张卡自己的框**去算，否则又报「平均裁掉 17%」这种假数。
+            // （421~422 那几轮报的 42% / 17% 里，有一半就是这么来的：
+            //   探针以为渲染层会裁右半，可 home 的卡片早就不裁了。）
+            let itemBox: CGFloat = {
+                guard abs(z.boxAR - CoverStore.officialWideAspect) > 0.05,
+                      CoverStore.prefersVendorPoster(it) else { return z.boxAR }
+                return CoverStore.officialWideAspect
+            }()
+            if itemBox != z.boxAR { z.mixedBox += 1 }
+            let imgAR: CGFloat = rawAR
 
             // 视频截帧：16:9 的画面塞进竖框，按定义就要裁两侧。它是「没有封面」时的兜底，
             // 不是封面选错了 —— 单独记一笔，别把它算进「裁超 20%」的告警里。
-            if px.width > px.height, rawAR > 1.66, rawAR < 1.90, !isJacket {
+            if px.width > px.height, rawAR > 1.66, rawAR < 1.90 {
                 z.frames += 1
-                z.frameCrops.append(cropRatio(imgAR: rawAR, boxAR: z.boxAR))
+                z.frameCrops.append(cropRatio(imgAR: rawAR, boxAR: itemBox))
                 continue
             }
             // 「图平均」只算封面本身，把截帧排除（16:9 拉进来会把平均数带偏）
             z.imgARSum += Double(imgAR)
 
-            // 框按这张图的比例摆的那几格（日系 147:200 / 欧美 640:724）：
-            // 比例差不多的就是「整张铺进去、一个像素都不裁」，别记成一笔裁切。
-            let near = abs(imgAR - z.boxAR) / z.boxAR < 0.10
+            // 框按这张图的比例摆的：比例差不多就是「整张铺进去、一个像素都不裁」
+            let near = abs(imgAR - itemBox) / itemBox < 0.10
             if near {
                 z.wholeFit += 1
                 z.crops.append(0)
                 continue
             }
-            let c = cropRatio(imgAR: imgAR, boxAR: z.boxAR)
+            let c = cropRatio(imgAR: imgAR, boxAR: itemBox)
             z.crops.append(c)
             if c > 0.20 { z.over20 += 1 }
             if c > z.worstCrop {
@@ -245,6 +247,9 @@ enum NVLayoutProbe {
         }
         if z.over20 > 0 { s += " · 裁超 20% 的 \(z.over20) 张" }
         if z.wholeFit > 0 { s += " · 整张不裁 \(z.wholeFit) 张" }
+        if z.mixedBox > 0 {
+            s += "\n    其中 \(z.mixedBox) 张按官网 800×538 摆框（这批是日系番号混在竖框区里，框跟图一样大）"
+        }
         if z.small480 > 0 {
             s += "\n    图宽 < 480px \(z.small480) 张（大卡会糊）"
             if z.small360 > 0 { s += " · < 360px \(z.small360) 张（明显糊）" }

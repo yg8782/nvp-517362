@@ -599,9 +599,14 @@ final class CoverStore: ObservableObject {
                 var bad = true
                 if let name = hitsSnap[k], readySnap.contains(name),
                    let sz = self.pixelSize(of: name) {
-                    // 竖的、而且够大：已经是官图那一版，不用动
-                    let portrait = sz.height >= sz.width
-                    bad = !portrait || sz.width < 600
+                    // 4.390：判据跟下面的 verifyRepair 统一 —— 「跟这条片该有的框比例差多少」，
+                    // 不再写「必须是竖的」。
+                    // 4.388 起日系那几格的官图就是 800×538 横图，横的才合格；
+                    // 按「竖的才合格」判，会把已经正确的整批每轮重取一遍
+                    // （每次启动 200 张、每张 150KB，纯白烧流量），而且永远判不完。
+                    let target = CoverStore.targetAspect(for: it)
+                    let r = sz.width / max(sz.height, 1)
+                    bad = abs(r - target) / target > 0.10 || sz.width < 500
                 }
                 if bad {
                     need.append(k)
@@ -777,6 +782,28 @@ final class CoverStore: ObservableObject {
         }
         if it.isWesternContent { return false }
         return solid
+    }
+
+    /// 渲染层专用：同一结果只算一次。
+    ///
+    /// 卡片一屏一百多张、滚动时每个 body 都要问一次「这条走的是不是官网原图」，
+    /// 而 `prefersVendorPoster` 里要跑几个正则 + 厂牌识别，逐帧重算就是白烧 A10X 的 CPU。
+    /// 按「id + 番号 + 标题」记结果（片单换了标题自然换键），上限四万条自己清一次。
+    private static var vendorPosterMemo: [String: Bool] = [:]
+    private static let vendorPosterMemoLock = NSLock()
+
+    static func prefersVendorPosterCached(_ it: VideoItem) -> Bool {
+        let key = it.id + "|" + it.code + "|" + String(it.title.hashValue)
+        vendorPosterMemoLock.lock()
+        let memo = vendorPosterMemo[key]
+        vendorPosterMemoLock.unlock()
+        if let memo { return memo }
+        let v = prefersVendorPoster(it)
+        vendorPosterMemoLock.lock()
+        if vendorPosterMemo.count > 40_000 { vendorPosterMemo.removeAll(keepingCapacity: true) }
+        vendorPosterMemo[key] = v
+        vendorPosterMemoLock.unlock()
+        return v
     }
 
     /// 番号是不是「日本片商那种形状」：字母头 2~6 位 + 数字尾 2~5 位（`EBOD-285`）。
