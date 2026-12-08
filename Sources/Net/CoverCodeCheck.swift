@@ -27,13 +27,35 @@ enum CoverCodeCheck {
 
     /// 这张图上的番号是不是这个。
     static func matches(image: UIImage, code: String) -> Bool {
-        let key = CoverNet.normalizeCode(code)
+        let key = canonical(code)
         guard !key.isEmpty else { return false }
         lock.lock(); let hit = cache[key]; lock.unlock()
         if let hit { return hit }
         let ok = matches(text: readText(image), code: key)
         lock.lock(); cache[key] = ok; lock.unlock()
         return ok
+    }
+
+    /// 番号归一：`SSIS-001` / `ssis001` / `SSIS_001_4K` 都收成 `SSIS-001`。
+    /// 这里自带一份，是因为 `CoverNet` 在工程里是 private 作用域，跨文件取不到。
+    static func canonical(_ raw: String) -> String {
+        var s = raw.uppercased().replacingOccurrences(of: "_", with: "-")
+        for junk in ["-UNCENSORED", "-LEAK", "-UC", "-4K", "-1080P", "-C"] {
+            if s.hasSuffix(junk) { s = String(s.dropLast(junk.count)) }
+        }
+        var letters = "", digits = ""
+        var seenDigit = false
+        for ch in s {
+            if ch.isLetter {
+                if !seenDigit { letters.append(ch) }
+            } else if ch.isNumber {
+                seenDigit = true
+                digits.append(ch)
+            }
+        }
+        guard !letters.isEmpty, !digits.isEmpty, letters.count <= 8, digits.count <= 6
+        else { return "" }
+        return letters + "-" + digits
     }
 
     /// 图上有没有印着这个番号（也认 `IRO-64` 对 `IRO-064` 这种少一位零的写法）
