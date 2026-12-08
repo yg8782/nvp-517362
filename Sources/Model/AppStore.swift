@@ -1617,6 +1617,22 @@ final class AppStore: ObservableObject {
            let vendor = CoverStore.shared.officialCover(for: item) {
             return vendor
         }
+        // 4.391：日本带番号、但片单里**没给封面地址**的那批 —— 115 库扫出来的、
+        // 以及片墙上还没配图的新片，`coverPath` 是空的。
+        //
+        // 以前这批一路走到最后 `VaultAPI.absolute("")` 拿到 nil：不是取图失败，
+        // 是**连地址都没算出来**。模拟器自检量到的「Jasna 0/32、LTX 0/16、115 库 0/60」
+        // 就是这一批 —— 用户看到的整区「没封面 / 待出」根子在这儿。
+        //
+        // 现在直接按番号取自家镜像那张高清官方图（服务端按原始出处取回、过完图像指纹
+        // 核对才铺上去的那批），地址立刻就有，不用等后台补图队列。
+        if item.coverPath.isEmpty, CoverStore.prefersVendorPoster(item) {
+            let raw = item.code.isEmpty ? (CoverNet.strictCode(item.displayTitle) ?? "") : item.code
+            let code = CoverNet.normalizeCode(raw)
+            if !code.isEmpty, let u = CoverMirror.byCodeURLs(code).first {
+                return u
+            }
+        }
         // 站上自带的封面优先，别拿外站图把 javdb 原图顶掉。
         // 自家站的相对路径（/eu/ /jdb/ /msv/ /cnph/）改从图床取：路径一模一样、只换域名。
         // 主站那台机房对外拿静态图会被回落成首页（拿回来是一段 HTML，解不出图 = 满屏黑卡），
