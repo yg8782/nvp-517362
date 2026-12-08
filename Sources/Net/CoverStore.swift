@@ -744,10 +744,33 @@ final class CoverStore: ObservableObject {
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
     static func prefersVendorPoster(_ it: VideoItem) -> Bool {
         if it.source == "local" { return false }
-        if it.isWesternContent { return false }
         let raw = it.code.isEmpty ? (CoverNet.strictCode(it.displayTitle) ?? "") : it.code
         let code = CoverNet.normalizeCode(raw)
-        guard !code.isEmpty, !CoverNet.isJunkCode(code) else { return false }
+        let solid = !code.isEmpty && !CoverNet.isJunkCode(code)
+        // 🚨 4.387：「Lada·LTX 合集」里那批日本破解片被塞进了「欧美大厂」标签 ——
+        // 条目长这样：title = `www 98T La@ebod-285 Restored wm`、code = 空、
+        // tags = ["欧美大厂"]、studio = 空、label = 欧美女优名。
+        // 按老判据它算「欧美片」，于是整条链绕开官图、直接用站上 /eu/ 那张 ——
+        // 而那张是别人修复过的截图，印着「MELISSA STRATTON / 98T / Restored」。
+        // 用户截图里 EBOD-285、SNOS-024 就是这么来的。
+        //
+        // 现在先认番号：只要标题里能解出规范日本番号（字母头 + 数字尾）、
+        // 又没有片商名（studio 空 = 不是真正的欧美厂牌），就当日本片走官图。
+        // 真正的欧美片有 studio（Vixen / Blacked / Deeper…），进不来这条。
+        if solid, it.studio.isEmpty, CoverStore.looksJapaneseCode(code) { return true }
+        if it.isWesternContent { return false }
+        return solid
+    }
+
+    /// 番号是不是「日本片商那种形状」：字母头 2~6 位 + 数字尾 2~5 位（`EBOD-285`）。
+    /// 只用来把被错标成欧美大厂的日本破解片认回来，不做别的判断。
+    static func looksJapaneseCode(_ code: String) -> Bool {
+        if code.hasPrefix("FC2-PPV-") { return true }
+        let parts = code.split(separator: "-")
+        guard parts.count == 2 else { return false }
+        let head = String(parts[0]), tail = String(parts[1])
+        guard (2...6).contains(head.count), head.allSatisfy({ $0.isLetter }) else { return false }
+        guard (2...5).contains(tail.count), tail.allSatisfy({ $0.isNumber }) else { return false }
         return true
     }
 
