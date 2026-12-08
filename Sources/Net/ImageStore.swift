@@ -512,6 +512,10 @@ final class ImageStore {
         // 走的是镜像地址、而镜像上还没这张图（回 404）时，退回官网原图；
         // 原图那条路会自动带防盗链 Referer，见下面 probe。
         if let orig = CoverMirror.original(for: url) { bases.append(orig) }
+        // 反过来也兜一条：手上是**官方原图**、官网 CDN 连不上（国内网络常态）
+        // 或者那张图防盗链不给时，退到我们镜像上那份同一张图。
+        // 官方优先不变，兜底顺序排在原图之后。
+        if let mirror = CoverMirror.mirrorURL(for: url) { bases.append(mirror) }
         if let alt = Self.alternateHost(url) { bases.append(alt) }
         // 已知不通（连错 6 张）的域名**直接跳过**，不排到后面再试。
         // 以前是排到后面照样试：一台死图床就是 8 秒超时 × 2 次，一屏 120 张卡

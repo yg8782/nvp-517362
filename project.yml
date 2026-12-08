@@ -60,6 +60,7 @@ targets:
       - path: Sources/Net/CoverMirror.swift
       - path: Sources/Net/CoverPlaceholder.swift
       - path: Sources/Net/CoverStore.swift
+      - path: Sources/Net/ZoneNet.swift
       - path: Sources/Net/EmbedResolver.swift
       - path: Sources/Net/EnglishSubtitleSource.swift
       - path: Sources/Net/FreeSource.swift
@@ -181,8 +182,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.383.0"
-        CURRENT_PROJECT_VERSION: "433"
+        MARKETING_VERSION: "4.384.0"
+        CURRENT_PROJECT_VERSION: "434"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

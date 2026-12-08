@@ -110,11 +110,16 @@ enum CoverMirror {
         return comps.url
     }
 
-    /// 入口：能换就换成镜像，换不了原样返回
+    /// 入口：**原样返回官方图**，只把镜像地址记下来备用。
+    ///
+    /// 4.374/424：以前这里是把地址改写成镜像的 —— 结果是全站封面都成了我们二次搬过的那一份，
+    /// 尺寸、裁切、压缩全跟官网不是一回事，用户一眼就看出来「跟官网不一样」。
+    /// 现在一律用官方原图原尺寸，镜像只在**原图取不到**的时候兜底：
+    /// 取图那一步（`ImageStore.fetch`）会按 `mirrorURL(for:)` 再试一次，
+    /// 所以这张映射表照记，一行不删。
     static func mapIfNeeded(_ url: URL, thumb: Bool = false) -> URL {
-        guard let m = mirrorURL(for: url, thumb: thumb) else { return url }
-        remember(mirror: m, original: url)
-        return m
+        if let m = mirrorURL(for: url, thumb: thumb) { remember(mirror: m, original: url) }
+        return url
     }
 
     /// 官网 CDN 的防盗链要靠 Referer：不发就回 403，一张都出不来。

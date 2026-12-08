@@ -6,6 +6,8 @@ struct SettingsView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var netAuto = ZoneNet.autoRouting
+    @State private var netProxy = ZoneNet.proxyURLString
     @State private var site: String = Defaults.site
     @State private var savedHint = false
     @State private var iconMode: String = UserDefaults.standard.string(forKey: "nv.icon.mode") ?? "default"
@@ -103,6 +105,37 @@ struct SettingsView: View {
                         // 用户翻过去只看到「屏幕常亮」接着就是字幕库,以为这功能没做。
                         section("115 借票 · 加设备不用重登（这台当客户端）") {
                             Cloud115BorrowCard()
+                        }
+
+                        // 4.374/424：各区用的网络通道不一样 —— 自建站直连最快，
+                        // 境外站（DMM / MissAV / XXXClub / 官网 CDN）得走代理。
+                        // 以前全靠用户在代理软件里配规则，漏一条那片墙就是空的。
+                        // 现在客户端自己按区认，这里只留一个总闸和一个代理端口。
+                        section("网络通道 · 哪个区直连、哪个区走代理") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Toggle(isOn: $netAuto) {
+                                    Text("自动分流")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(Theme.text)
+                                }
+                                .onChange(of: netAuto) { v in ZoneNet.autoRouting = v }
+
+                                TextField("代理端口，例如 127.0.0.1:8080（留空就交给系统代理）", text: $netProxy)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundColor(Theme.text)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 11)
+                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.07)))
+                                    .onSubmit { ZoneNet.proxyURLString = netProxy }
+
+                                Text("自建站（片单、封面图床）永远直连；DMM、MissAV、XXXClub、八系列官网这些区自动走代理。代理软件开的是全局 VPN 时这一栏留空就行。")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Theme.dim.opacity(0.75))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         section("站点") {

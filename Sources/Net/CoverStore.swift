@@ -2282,8 +2282,11 @@ private enum CoverNet {
         // 自家镜像排在最前面：pics.dmm.co.jp 在国内基本连不上，
         // 服务器那边已经把 800×538 的官图按番号抓好了，客户端先读自家这台，
         // 镜像里没有这张（新片还没搬过去）再退回官网原址。
+        // 4.374/424：官方图排前面，镜像挪到最后当兜底。
+        // 用户的口径是「所有区都用官方原图、尺寸也和官方一致」，
+        // 以前镜像在最前面，等于全站封面都是咱们二次搬过的那一份。
         let mirrored = out.compactMap { CoverMirror.mirrorURL(for: $0) }
-        return mirrored + out
+        return out + mirrored
     }
 
     /// missav 搜索页：只在页面里找「地址本身带着这个番号」的图。
@@ -2358,7 +2361,7 @@ private enum CoverNet {
         req.setValue("image/avif,image/webp,image/jpeg,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
 
-        guard let (data, resp) = try? await session.data(for: req),
+        guard let (data, resp) = try? await ZoneNet.session(for: req.url).data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else { return false }
 
@@ -2385,7 +2388,7 @@ private enum CoverNet {
         req.setValue(SiteCookies.shared.refererOrigin(for: url) ?? (SiteConfig.base("missav.hosts") + "/"),
                      forHTTPHeaderField: "Referer")
         req.setValue("image/avif,image/webp,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        guard let (data, resp) = try? await session.data(for: req),
+        guard let (data, resp) = try? await ZoneNet.session(for: req.url).data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               data.count > 4000, data.count < 8_000_000 else { return nil }
@@ -2397,7 +2400,7 @@ private enum CoverNet {
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
         if let referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
-        guard let (data, resp) = try? await session.data(for: req),
+        guard let (data, resp) = try? await ZoneNet.session(for: req.url).data(for: req),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               data.count > 400, data.count < maxBytes else { return nil }
