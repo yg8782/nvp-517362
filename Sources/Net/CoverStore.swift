@@ -2382,12 +2382,19 @@ private enum CoverNet {
         guard parts.count == 2 else { return [] }
         let head = String(parts[0]).lowercased()
         let tail = String(parts[1])
+        // 4.387：补零位数**不按一个固定值来**。
+        //
+        // DMM 的 cid 是「厂牌 + 编号」，编号补几位各家不一样：
+        //   EBOD-285 -> ebod00285（5 位）  SONE-877 -> sone00877（5 位）
+        //   SNOS-024 -> snos00024（5 位）  IPZZ-102 -> ipzz00102（5 位）
+        // 但商品页地址里写的是 4 位（`/digital/video/snos0024/`），
+        // 还有一批老厂牌就是 3 位、少数新的是 6 位。
+        // 老代码只试 5 位和 3 位、再加原样，**独独漏了 4 位** ——
+        // 用户拿官网地址一对（snos0024），我们就说「官网没这张」，其实是没试。
+        // 现在从 6 位到原样全试一遍，谁先回图用谁；顺序把 5 位放最前（实测命中最多）。
         var cids: [String] = []
-        if tail.count < 5 {
-            cids.append(head + String(repeating: "0", count: 5 - tail.count) + tail)
-        }
-        if tail.count < 3 {
-            cids.append(head + String(repeating: "0", count: 3 - tail.count) + tail)
+        for width in [5, 4, 3, 6] where tail.count < width {
+            cids.append(head + String(repeating: "0", count: width - tail.count) + tail)
         }
         cids.append(head + tail)
         var out: [URL] = []
