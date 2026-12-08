@@ -220,7 +220,8 @@ final class CoverStore: ObservableObject {
         // 不在这里拦住的话，界面照样会把它们摆出来 —— 光拦截取图没用。
         if CoverStore.prefersVendorPoster(item), CoverStore.officialOnly,
            !vendorOfficial.contains(key) {
-            if hits[key] != nil { claim(item, force: true) }
+            // 这里只拒绝，不排队：这个方法在卡片渲染路径上被高频调用，
+            // 在这儿 claim 等于每帧往队列里插一次。排队交给卡片的 onAppear。
             return nil
         }
         // 真封面优先；没有再退回上次画的那张占位卡（有它至少不是一块黑）
