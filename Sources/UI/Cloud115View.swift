@@ -456,6 +456,15 @@ struct Cloud115LibraryView: View {
     /// 卡卡自查那行点过复制没有（点一下变「已复制」，方便他贴给我看）
     @State private var kakaNoteCopied = false
 
+    /// 115 亲口说这份登录态不算数了（不是网络问题、也不是风控）
+    @State private var authDead = false
+    /// 登录失效那一页要说的话：恢复链跑到哪一步、为什么失效
+    @State private var authNote = ""
+    /// 一句话体检：四项齐不齐、身份是哪一套、上次 115 认账是什么时候
+    @State private var diagText = ""
+    /// 恢复链正在跑（顶预置态 / 静默重登），卡片上要看得出来在动
+    @State private var repairing = false
+
     /// Lada / LTX 里有多少部不用登 115 就能看
     @State private var freeText = ""
     @State private var showMounts = false
@@ -559,6 +568,8 @@ struct Cloud115LibraryView: View {
             loggedIn = Cloud115.shared.isLoggedIn
             verifiedText = Cloud115Session.shared.verifiedText
             if let e = error, e.hasPrefix("正在用预置账号") { error = nil }
+            // 登录页关掉时人就该看到真实结果：登上了就撤掉「登录失效」那一页，没登上就留着
+            authDead = !loggedIn
             if loggedIn {
                 Task {
                     await Cloud115.shared.keepAlive(force: true)
@@ -604,36 +615,15 @@ struct Cloud115LibraryView: View {
                 // 对不上先拿包里那份预置登录态顶上——这一步不打扰人，成了就是「打开即用」。
                 let r = await Cloud115.shared.keepAlive(force: true)
                 verifiedText = Cloud115Session.shared.verifiedText
-                // 真过期了就给条明白话，别让人只看到列目录失败
+                // 115 说这份登录态不算数了：交给统一的恢复链，别在这一页各写一套。
                 if let r, r.verdict == .expired {
-                    // 先试包里带的那份随包登录态：它还有效就是「打开即用」，不扫码、不输密码
-                    let presetOK = await Cloud115PresetSession.shared.adopt(force: true)
-                    if presetOK {
-                        verifiedText = Cloud115Session.shared.verifiedText
-                        error = nil
-                    } else if Cloud115Account.shared.hasSaved {
-                        // 存着账号密码（含包外自存那份）：直接扔给后台静默登，不弹整屏登录页
-                        let gate = AccountShield.shared.canAutoLogin(.cloud115)
-                        if gate.ok, Cloud115AutoLogin.shared.twoStep {
-                            error = "115 登录过期了。这个号开了短信验证，得点「重新登录」输一次短信码（或扫一次码），过了以后长期有效。"
-                        } else if gate.ok {
-                            error = "115 登录过期了（\(r.message)）。正在用这台设备存的账号重登…"
-                            Cloud115AutoLogin.shared.start(reason: "登录过期", manual: true)
-                        } else {
-                            error = "115 登录过期了（\(r.message)）。\(gate.reason)。"
-                            Cloud115AutoLogin.shared.ensureLater()
-                        }
-                    } else if Cloud115Session.shared.isQR {
-                        // 没存账号密码、扫码那份还占着位：不换身份、不弹登录窗，后台自己对回来
-                        error = "115 这会儿没认上（\(r.message)）。登录态还在本机，后台继续在试。"
-                        Cloud115AutoLogin.shared.ensureLater()
-                    } else {
-                        error = "115 登录失效了（\(r.message)）。点「重新登录」扫一次码，之后长期有效。"
-                    }
+                    await repairSession(r.message)
                 } else if let r, r.needVerify {
                     error = r.message
                 }
-                await load()
+                if !authDead {
+                    await load()
+                }
                 // 你刚往网盘里丢进去的 LTX / Jasna 新片：进来这一页就补一次，
                 // 只列目录、不探画质，几秒就完，扫完立刻能在专区里看到（走 115 直链播）
                 await CloudLibrary.shared.quickSyncIfStale()
@@ -655,15 +645,21 @@ struct Cloud115LibraryView: View {
         }
         .onChange(of: auto115.running) { running in
             guard !running else {
-                if !auto115.lastMessage.isEmpty { error = auto115.lastMessage }
+                if !auto115.lastMessage.isEmpty {
+                    error = auto115.lastMessage
+                    // 静默重登正在跑：卡片上把这句话实时换出来，别一直停在上一步
+                    if authDead { authNote = auto115.lastMessage; repairing = true }
+                }
                 return
             }
+            repairing = false
             // 一轮静默登录收尾：成了就刷新列表，没成就把原因摊开
             oneTapBusy = false
             loggedIn = Cloud115.shared.isLoggedIn
             verifiedText = Cloud115Session.shared.verifiedText
             if loggedIn {
                 error = nil
+                authDead = false
                 Task {
                     await load()
                     // 刚登上来就顺手跟网盘对一遍：不用你再点第二次同步
@@ -1489,6 +1485,20 @@ struct Cloud115LibraryView: View {
         Group {
             if loading {
                 ProgressView().tint(Theme.gold).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if authDead {
+                // 115 明确说这份登录态不算数了。
+                // 以前这一页会被 load() 里那句原文覆盖回「115 没响应 / 登录超时，请重新登录」，
+                // 恢复链在后台干到哪一步、为什么失效，一个字都看不到——
+                // 人只能一遍遍点「重新登录」，重登完过几天又来，跟没修一样。
+                EmptyStateView(icon: "person.crop.circle.badge.exclamationmark",
+                               title: repairing ? "正在自动重登…" : "115 登录失效了",
+                               detail: authDetail,
+                               secondaryTitle: "再试一次",
+                               secondaryAction: { Task { await retryAuth() } },
+                               actionTitle: "手机扫码登录") {
+                    loginAuto = false
+                    showLogin = true
+                }
             } else if let error {
                 // 115 要验证这个号的时候，它的原话里带「验证 / 账号异常」。
                 // 以前这种一律显示成「115 没响应」，按钮是「重新登录」——
@@ -1649,6 +1659,70 @@ struct Cloud115LibraryView: View {
         Cloud115.isVerifyTalk(s)
     }
 
+    /// 115 不认这份登录态之后的恢复链。
+    ///
+    /// 顺序按「用户动手最少」排：
+    /// ① 随包那份预置登录态还有效 → 直接顶上，用户什么都不用做；
+    /// ② 这台设备存过账号密码 → 后台静默重登，不弹窗；
+    /// ③ 剩下的只能扫码（短信验证的号也走这条，扫码最快，扫完长期有效、自己续期）。
+    /// 每一步的结果都写进卡片，别让人对着一个「登录超时」自己猜。
+    private func repairSession(_ raw: String) async {
+        repairing = true
+        authDead = false
+        authNote = "115 说：\(raw)"
+        diagText = Cloud115.shared.diagLine()
+
+        // ① 随包预置态
+        if await Cloud115PresetSession.shared.adopt(force: true) {
+            let r = await Cloud115.shared.keepAlive(force: true)
+            verifiedText = Cloud115Session.shared.verifiedText
+            if r?.verdict == .ok {
+                loggedIn = true
+                repairing = false
+                await load(allowRepair: false)
+                return
+            }
+        }
+
+        // ② 存过的账号：扔给后台静默重登，成了它会自己把目录列出来
+        let gate = AccountShield.shared.canAutoLogin(.cloud115)
+        if Cloud115Account.shared.hasSaved, gate.ok, !Cloud115AutoLogin.shared.twoStep {
+            authNote = "115 说：\(raw)\n正在用这台设备存的账号自动重登，不用你动手。"
+            repairing = false
+            authDead = true
+            Cloud115AutoLogin.shared.start(reason: "115 说登录超时", manual: true)
+            return
+        }
+
+        // ③ 扫码
+        if !gate.ok {
+            authNote = "115 说：\(raw)\n\(gate.reason)"
+        } else if Cloud115Account.shared.hasSaved {
+            authNote = "115 说：\(raw)\n这个号开了短信验证，自动重登过不去，扫一次码最快。"
+        }
+        repairing = false
+        authDead = true
+    }
+
+    /// 卡片上的「再试一次」：真去问一次 115，别只是把页面刷一下
+    private func retryAuth() async {
+        authDead = false
+        await Cloud115.shared.keepAlive(force: true)
+        loggedIn = Cloud115.shared.isLoggedIn
+        verifiedText = Cloud115Session.shared.verifiedText
+        await load()
+    }
+
+    /// 登录失效那一页的正文：115 的原话 + 体检 + 最容易踩的那条 + 构建号
+    private var authDetail: String {
+        var parts: [String] = []
+        if !authNote.isEmpty { parts.append(authNote) }
+        if !diagText.isEmpty { parts.append(diagText) }
+        parts.append("要是这台 iPad 上开着代理或 VPN，先关掉再点「再试一次」——115 看到境外 IP 会当成异地登录，直接把会话作废。")
+        parts.append(buildTag)
+        return parts.joined(separator: "\n\n")
+    }
+
     private func load(allowRepair: Bool = true, attempt: Int = 0) async {
         loading = true
         error = nil
@@ -1656,20 +1730,20 @@ struct Cloud115LibraryView: View {
         do {
             let result = try await Cloud115.shared.listFolder(cid: currentCID)
             apply(result)
+            // 列出来了 = 登录态是好的：之前那张「登录失效」的卡该撤
+            authDead = false
+            repairing = false
         } catch {
             let msg = Cloud115.humanError(error)
-            // 115 说「登录超时 / 请重新登录」的时候，多半是本机这份登录态被它作废了，
-            // 不是真没登录：拿包里那份预置登录态顶一次，顶上就当没事发生，接着把目录列出来。
-            // 只在第一次失败时修，修完还失败就照实报，别死循环。
-            if allowRepair, Cloud115Session.isAuthError(msg),
-               await Cloud115PresetSession.shared.adopt(force: true) {
-                await Cloud115.shared.keepAlive(force: true)
-                loggedIn = Cloud115.shared.isLoggedIn
-                verifiedText = Cloud115Session.shared.verifiedText
-                if loggedIn {
-                    await load(allowRepair: false, attempt: attempt)
-                    return
-                }
+            // 115 说「登录超时 / 请重新登录」= 它明确不认这份登录态了。
+            //
+            // 以前这里只拿包里那份预置登录态顶一次，顶不上就把 error 设成 115 那句原文，
+            // 卡片回落到「115 没响应」——恢复链在后台跑到哪、为什么失效，一个字都看不到。
+            // 现在统一交给 repairSession：预置态 → 存着的账号静默重登 → 扫码引导，
+            // 每一步都写在卡片上，不再用 115 的原话盖掉它。
+            if allowRepair, Cloud115Session.isAuthError(msg) {
+                await repairSession(msg)
+                return
             }
             // 网络 / 被挡这一类的，自己再试两次再喊人：115 偶尔回一张拦截页，
             // 隔一两秒重来就正常了。点一下「重试」才发现其实没事，很烦。

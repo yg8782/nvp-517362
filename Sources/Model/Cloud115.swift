@@ -262,6 +262,24 @@ final class Cloud115: @unchecked Sendable {
     /// 这份登录态是怎么来的（扫码 / 密码 / 网页）
     var sessionOrigin: String { Cloud115Session.shared.origin }
 
+    /// 登录态体检：一句话说清「差在哪」，出问题那一页直接显示，截一张图就能定位。
+    /// 只写事实（四项在不在、身份是哪一套、115 上次认账是什么时候），不猜原因。
+    func diagLine() -> String {
+        let c = savedCookie ?? ""
+        let missing = Cloud115Session.requiredKeys.filter { !c.contains("\($0)=") }
+        let keyText = c.isEmpty
+            ? "本机没有登录态"
+            : (missing.isEmpty ? "UID/CID/SEID 齐" : "缺 " + missing.joined(separator: "/"))
+        let kidText = c.contains("KID=") ? "有 KID" : "没 KID"
+        let u = loginUA
+        let uaText: String
+        if u.contains("iPad") || u.contains("iPhone") { uaText = "iPad Safari 身份" }
+        else if u.contains("Chrome") || u.contains("Chromium") { uaText = "桌面 Chrome 身份" }
+        else if u.isEmpty { uaText = "没记下身份" }
+        else { uaText = "自定义身份" }
+        return "\(keyText) · \(kidText) · \(uaText) · 115 上次认账：\(Cloud115Session.shared.verifiedText)"
+    }
+
     /// 登录态还在本机（不看 115 认不认），界面用它决定要不要弹登录
     var hasSession: Bool { isLoggedIn }
 
@@ -565,10 +583,22 @@ final class Cloud115: @unchecked Sendable {
         req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
         req.setValue("?1", forHTTPHeaderField: "Sec-Fetch-User")
         req.setValue("1", forHTTPHeaderField: "Upgrade-Insecure-Requests")
-        req.setValue("\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-                     forHTTPHeaderField: "sec-ch-ua")
-        req.setValue("?0", forHTTPHeaderField: "sec-ch-ua-mobile")
-        req.setValue("\"macOS\"", forHTTPHeaderField: "sec-ch-ua-platform")
+        // 这套身份头必须跟 UA 是同一副面孔。
+        //
+        // 登录态是绑在「哪台设备、哪个浏览器」上的。UA 写 Safari（网页登录 / 扫码那头
+        // 记下来的那份），头里却报 Chrome 131 + macOS 的 client hints，
+        // 115 一比对就是「这台设备跟登录时那台不是一台」，会话当场作废——
+        // 界面上看到的就是一句「登录超时，请重新登录」，重登完过两天又来一次。
+        // Safari 本来就不发 client hints，所以 Safari 身份下这几个头一个都不能带。
+        let looksSafari = ua.contains("Safari")
+            && !ua.contains("Chrome") && !ua.contains("Chromium") && !ua.contains("Edg")
+        if !looksSafari {
+            req.setValue("\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+                         forHTTPHeaderField: "sec-ch-ua")
+            req.setValue("?0", forHTTPHeaderField: "sec-ch-ua-mobile")
+            let platform = ua.contains("Macintosh") ? "\"macOS\"" : "\"iOS\""
+            req.setValue(platform, forHTTPHeaderField: "sec-ch-ua-platform")
+        }
         if let cookie, !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
         // 跟别人一样：核哪份就只发哪份，别让系统仓库里的旧身份混进 Cookie 头
         req.httpShouldHandleCookies = false
