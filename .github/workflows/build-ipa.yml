@@ -129,7 +129,10 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" || true
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist" || true
 
+      # artifact 有总容量配额，满了就整份构建作废（4.384 这次就是这样）。
+      # 成品改走 Release（不计入 artifact 配额），这里只当尽力而为。
       - name: 上传成品
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: NightVault-ipa
@@ -161,6 +164,7 @@ jobs:
 
       - name: 失败也留日志
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: build-log
