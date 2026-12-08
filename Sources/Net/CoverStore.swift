@@ -2044,7 +2044,9 @@ private enum CoverNet {
             if await usable(u, referer: nil) { return u.absoluteString }
         }
         for u in all where !CoverMirror.isMirrored(u) {
-            guard await usable(u, referer: nil),
+            // 原址在国内不稳，它挂掉不能算「这一轮线路不通」—— 否则镜像那条主路
+            // 也会跟着被熔断挡掉，整区一起变空。
+            guard await usable(u, referer: nil, countFailure: false),
                   let data = await download(u),
                   let img = UIImage(data: data),
                   img.size.width >= 600, img.size.height >= 300 else { continue }
@@ -2565,7 +2567,10 @@ private enum CoverNet {
 
     /// 只取前 2KB 探一下：是不是真的图片、够不够大。
     /// DMM 那种「番号不存在」是 302 到一张占位小图，长度门槛能直接拦掉。
-    static func usable(_ url: URL, referer: String?) async -> Bool {
+    /// - Parameter countFailure: 连不上时算不算「这一轮线路不通」。
+    ///   主路（自家镜像）算；辅助的公开源不算 —— 那家在国内本来就不稳，
+    ///   它一挂就把整批拖进静默，连自家镜像都不去取了，那是帮倒忙。
+    static func usable(_ url: URL, referer: String?, countFailure: Bool = true) async -> Bool {
         var req = URLRequest(url: url)
         req.setValue("bytes=0-2047", forHTTPHeaderField: "Range")
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
@@ -2574,7 +2579,7 @@ private enum CoverNet {
 
         guard let (data, resp) = try? await ZoneNet.session(for: req.url).data(for: req) else {
             // 连不上 / 超时 / DNS 挂了：这才是「线路不通」，要计数
-            CoverNet.vendorNetFailed = true
+            if countFailure { CoverNet.vendorNetFailed = true }
             return false
         }
         guard let http = resp as? HTTPURLResponse,
