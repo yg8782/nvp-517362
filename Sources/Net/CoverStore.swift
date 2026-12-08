@@ -2454,6 +2454,15 @@ private enum CoverNet {
     }
 
     /// 番号归一：SSIS-001 / ssis001 / SSIS_001_4K / SSIS-001-UC 都收成 SSIS-001
+    /// 这条片按番号取镜像官图时该用哪个番号（认不出返回空）。
+    /// 片单里 code 字段空着的（115 库扫出来的那批），从标题里认一次。
+    static func mirrorCode(for item: VideoItem) -> String {
+        let raw = item.code.isEmpty
+            ? (CoverNet.strictCode(item.displayTitle) ?? "")
+            : item.code
+        return normalizeCode(raw)
+    }
+
     static func normalizeCode(_ raw: String) -> String {
         var s = raw.uppercased()
         s = s.replacingOccurrences(of: "_", with: "-")

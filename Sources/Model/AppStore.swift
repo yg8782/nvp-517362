@@ -1627,8 +1627,7 @@ final class AppStore: ObservableObject {
         // 现在直接按番号取自家镜像那张高清官方图（服务端按原始出处取回、过完图像指纹
         // 核对才铺上去的那批），地址立刻就有，不用等后台补图队列。
         if item.coverPath.isEmpty, CoverStore.prefersVendorPoster(item) {
-            let raw = item.code.isEmpty ? (CoverNet.strictCode(item.displayTitle) ?? "") : item.code
-            let code = CoverNet.normalizeCode(raw)
+            let code = CoverStore.mirrorCode(for: item)
             if !code.isEmpty, let u = CoverMirror.byCodeURLs(code).first {
                 return u
             }
