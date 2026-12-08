@@ -746,7 +746,12 @@ final class CoverStore: ObservableObject {
     /// 8：DMM 没上架的那批（DLDSS / START / CHUC 这类无码破解）改从「官方包装图」源取，
     ///    并且图上番号对得上才用。抬这一版会把之前「官网没有这部原图」记进 miss
     ///    的那批全部重新问一遍 —— 不抬的话它们永远停在「封面待出」。
-    static let vendorGen = 8
+    /// 9：日本片区（msv / jdb / jdbm 那 2277 条）改从「按番号镜像」取高清原图：
+    ///    服务端拿片单记的原始出处 id 去**同一条目**取大图，过完图像指纹核对再铺上
+    ///    `<dmm 镜像>/<番号>.jpg`。之前站上 /msv/ 那批只有 330 宽缩略图，
+    ///    DMM 又没有这几家（START / HEYZO / SIRO / MIUM …），整片区看着像没封面。
+    ///    抬这一版会把之前记进 miss 的那批全部重新问一遍。
+    static let vendorGen = 9
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -2020,6 +2025,22 @@ private enum CoverNet {
                 if await usable(u, referer: nil) { return u.absoluteString }
             }
         }
+        // 4.391：**按番号取自家镜像的高清官方图**。
+        //
+        // 片单里每条都记着原始出处（/msv/<番号>、/jdb/<javdb id>），服务端就是拿
+        // 这个 id 去同一条目取高清原图，再跟站上那张缩略图做图像指纹比对，对上了
+        // 才铺到镜像 `<dmm 镜像>/<番号>.jpg`。所以这一档是「同一条目的原图」，
+        // 不是拿番号猜地址 —— 不会错配，也就不必再过 OCR。
+        //
+        // 它解决的是这个老问题：站上 /msv/ 那批只有 330 宽的缩略图（放大就糊），
+        // DMM 又没有这几家（DLDSS / START / HEYZO / SIRO 这类），
+        // 结果整片区看着像「没封面」。
+        for c in codes {
+            for u in CoverMirror.byCodeURLs(c) {
+                if await usable(u, referer: nil) { return u.absoluteString }
+            }
+        }
+
         // 🚨 4.386：只要官网原图的那批，到这儿就停。
         // 下面这几家（fourhoi / missav / javtiful）给的是**别人转过的二手图**：
         // 破解组修过的版本，图上印着「98T / MELISSA STRATTON / Restored」这类水印。

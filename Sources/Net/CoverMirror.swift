@@ -79,6 +79,38 @@ enum CoverMirror {
             || h.hasSuffix(".milfy.com") || h.hasSuffix(".wifey.com")
     }
 
+    /// 日本片区：**按番号**直接从自家镜像取这条片子自己的高清官方图。
+    ///
+    /// 为什么能这么干：片单里每条都记着它的原始出处
+    /// （`/msv/<番号>` = MissAV 那条、`/jdb/<javdb 短 id>` = javdb 那条），
+    /// 服务端就是拿这个 id 去**同一条目**取高清原图，再跟站上那张缩略图
+    /// 做一次图像指纹比对（dHash）—— 指纹对得上才铺上来。
+    ///
+    /// 所以这一档不需要 OCR、也不会错配：它不是「拿番号猜地址」，
+    /// 而是「照片单记的那个 id 把同一张图的大图取回来」。
+    /// 客户端拿到就是能直接用的官方图。
+    static let byCodeRev = "20261209a"
+
+    /// 按番号取镜像地址。文件名就是番号大写（`START-141.jpg`）。
+    /// 先用带横杠的，再试去掉横杠的（片单里两种写法都出现过）。
+    static func byCodeURLs(_ code: String) -> [URL] {
+        let c = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard c.count >= 4, !dmmBase.isEmpty else { return [] }
+        let plain = c.replacingOccurrences(of: "-", with: "")
+        var names = [c]
+        if plain != c { names.append(plain) }
+        var out: [URL] = []
+        for n in names {
+            guard var comps = URLComponents(string: dmmBase) else { continue }
+            var path = comps.path
+            if !path.hasSuffix("/") { path += "/" }
+            comps.path = path + n + ".jpg"
+            comps.query = "v=" + byCodeRev
+            if let u = comps.url { out.append(u) }
+        }
+        return out
+    }
+
     /// 镜像地址带一个版本参数。
     ///
     /// 为什么要带：那台站是单页站（找不到的路径回首页 HTML），CDN 又会把这个 HTML
