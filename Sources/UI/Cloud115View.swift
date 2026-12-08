@@ -568,8 +568,9 @@ struct Cloud115LibraryView: View {
             loggedIn = Cloud115.shared.isLoggedIn
             verifiedText = Cloud115Session.shared.verifiedText
             if let e = error, e.hasPrefix("正在用预置账号") { error = nil }
-            // 登录页关掉时人就该看到真实结果：登上了就撤掉「登录失效」那一页，没登上就留着
-            authDead = !loggedIn
+            // 登录页关掉时人就该看到真实结果：登上了就撤掉「登录失效」那一页；
+            // 没登上就保留原样（本来就只是「还没登录」的，别给人家扣一顶「登录失效」）
+            if loggedIn { authDead = false }
             if loggedIn {
                 Task {
                     await Cloud115.shared.keepAlive(force: true)
