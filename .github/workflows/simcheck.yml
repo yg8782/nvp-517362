@@ -362,8 +362,10 @@ jobs:
           ls -la simcheck/*.ips 2>/dev/null || echo "没有 .ips" 
           ls -la simcheck/ || true
 
+      # artifact 配额满了不该把一次跑通的自检判成失败 —— 报告正文上面已经打进日志。
       - name: 上传证据
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: simcheck-evidence
