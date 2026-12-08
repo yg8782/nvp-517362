@@ -728,7 +728,26 @@ final class CloudLibrary {
         for n in names where f.contains(n) { return true }
         let low = f.lowercased()
         if low.contains("tvb") && (low.contains("4k") || f.contains("合集")) { return true }
+        // 4.388：用户网盘里那个目录现在长这样 ——「(2026 欧美TVB 4k 合集」，
+        // 前面多了个括号（有的是全角括号、有的前后带【】、有的中间空格数不一样）。
+        // 上面那几条按原文比对全会漏，界面就写「根目录里没找到周更目录」，
+        // 而它明明就在那儿。这里把两个名字都压成「只剩字母数字」再比一次。
+        let flatName = Self.flatName(f)
+        for n in names where !n.isEmpty && flatName.contains(Self.flatName(n)) { return true }
+        if flatName.contains("tvb") && (flatName.contains("4k") || flatName.contains("合集")) {
+            return true
+        }
         return false
+    }
+
+    /// 目录名压平：去掉括号、空格、标点、全角半角差异，只留字母和数字。
+    static func flatName(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s.lowercased() {
+            if ch.isLetter || ch.isNumber { out.append(ch) }
+        }
+        return out
     }
 
 

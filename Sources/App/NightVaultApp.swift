@@ -63,7 +63,11 @@ struct NightVaultApp: App {
         if !BootGate.shared.safeMode {
             BootGate.shared.afterFirstFrame {
                 Task.detached(priority: .utility) {
-                    await VixenGroupCatalog.shared.loadIfNeeded()
+                    // 4.388：以前这里是不带 force 的 `loadIfNeeded()`，
+                    // 而 bootstrap 已经先用缓存把 ready 置真了 —— 这句等于永远直接返回，
+                    // 装完第一版之后客户端就再没联网对过账，片单日期永远停在缓存那天。
+                    // 现在按「上次真拉成功是多久前」决定去不去要；要就带时间戳破 CDN 缓存。
+                    await VixenGroupCatalog.shared.autoRefreshIfStale()
                 }
             }
         }
@@ -76,6 +80,22 @@ struct NightVaultApp: App {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 await MagnetLibrary.shared.dailyRefreshIfNeeded()
+            }
+        }
+
+        // 115 网盘：开机自己跟它对一次账（4.388）。
+        //
+        // 用户原话：「日期停在 11 月 26 号，能不能设置成自动更新最新日期」。
+        // 以前这条只在**回前台**时走（scenePhase 变 active），而用户打开 App
+        // 就是冷启动进来的 —— 那一下不进 active 分支，于是开机从来不扫；
+        // 他要是习惯直接退出再打开，网盘那份就永远停在最后一次手动同步那天。
+        // 现在冷启动也扫一次（等 25 秒，排在登录 / 片单 / 磁力后面，别抢网络）。
+        if !BootGate.shared.safeMode {
+            BootGate.shared.afterFirstFrame {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 25_000_000_000)
+                    await CloudLibrary.shared.quickSyncIfStale()
+                }
             }
         }
         // 自检黑匣子从这里就起来：它不依赖任何界面，也不碰主线程。

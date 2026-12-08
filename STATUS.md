@@ -3735,3 +3735,16 @@ XXXClub 本机补片「6 小时最多一次」。验证刚过的那一刻，这�
   我这边没有他的 115 登录态，替代不了。
 - 恢复只把「提交」这步重做；最终下不下得完仍取决于 115 自己（任务排队、限速）。
 - XXXClub 站仍挡机房出口，服务端索引还是 11-27，只能靠设备本机补（这版把节流清了）。
+
+## 4.388.0 (439) — 2026-12-08
+- 根因：那批封面带 `MELISSA STRATTON / 98T / Restored` 水印的卡（DLDSS-504 / DLDSS-500 / START-649 / JUQ-773 等），
+  标题是 `www 98T La@dldss-504 Restored`、code 空、tags=["欧美大厂"]、label=欧美女优名。
+  `studio` 宽松口径把 label 认成了厂牌 → studio 非空 → 4.387 的 `it.studio.isEmpty` 判据永远不成立 → 绕开官图链，
+  落到站上 /eu/ 那张二手修复图。
+- 改动 `Sources/Net/CoverStore.swift`：`prefersVendorPoster` 改成「先认番号」——能解出规范日本番号就一律走官网图，
+  只有真·Vixen 系八大厂（WesternStudio.identify 命中）才让路；`vendorGen` 6 → 7（老客户端整批重取）。
+- 官网总账 `vixen-group.json` 重抓：3913 条 / updated 2026-11-27 → **3926 条 / updated 2026-12-12**，
+  服务器 `https://magnet-vault.web.zaka.live/nv-vixengroup.json` 已同步。
+- 已知：DLDSS / START / HBAD / WIFENO 这类「无码破解」在 DMM 官网本身不上架（pics.dmm.co.jp 返回 19KB 占位图），
+  这些条目在「只认官网原图」模式下显示「封面待出」，不再显示带水印的二手图。
+- 出包：GitHub Actions macos-14 → `NightVault_4.388.0_439.ipa`（37,450,347 字节，包内 4.388.0 / 439 / minOS 16.0）。

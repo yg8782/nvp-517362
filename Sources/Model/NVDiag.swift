@@ -119,7 +119,7 @@ enum NVLayoutProbe {
         switch cat {
         case .jasna, .ltx, .ltxLadaPack, .missav,
              .cloudLada, .cloudLtx, .cloud4k, .cloudOther:
-            return CoverStore.officialPosterAspect          // 147:200
+            return CoverStore.officialWideAspect            // 800×538（4.388 起不裁右半）
         case .eutvb, .eutvbPack, .western, .eu4k, .kakaSub:
             return VGScene.portraitAspect                   // 640×724
         case .cloud115:

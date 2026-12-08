@@ -1383,8 +1383,14 @@ struct RootView: View {
             // 8 系列的卡片封面现在存的就是官网竖版原图（640×724），框按同一个比例摆，
             // 整张铺满、不裁不变形，一屏里每张卡一样大。
             // 以前这里不传（走 2:3），官网竖图 0.884 塞进 0.667 的框，左右各砍掉一截。
+            // 4.388：日系那几格改成**跟官网同一张、同一个尺寸**（800×538）。
+            //
+            // 以前框摆的是 147:200（官网拼图右半正面），取图时按像素把右半裁下来。
+            // 用户 4.388 的要求是「所有日本片的区封面都用官网原图和官网尺寸一致」——
+            // 那就别裁了：框直接按 800×538 摆，官网那张横图整张放进去，
+            // 一个像素不切，看到的就是官网商品页上那张。
             let zoneAspect: CGFloat? = japanWideZone
-                ? CoverStore.officialPosterAspect
+                ? CoverStore.officialWideAspect
                 : ((euZone || store.category == .cloud115) ? VGScene.portraitAspect : nil)
             // 4.372/422：115 库也按 0.884 摆框。这一格缓存里的图平均就是 0.884
             // （官网竖版主图那一档），以前落进 2:3，左右各切一截 ——
@@ -1445,7 +1451,7 @@ struct RootView: View {
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
                                           zoneAspect: zoneAspect,
-                                          zoneJacketCrop: japanWideZone,
+                                          zoneJacketCrop: false,
                                           rankNo: idx + 1,
                                           isNew: store.isNewMissAV(item),
                                           codeOnlyTitle: codeOnlyZone,
@@ -1472,7 +1478,7 @@ struct RootView: View {
                                           coverWide: false,
                                           brand: euZone ? BrandMark.badge(for: item) : nil,
                                           zoneAspect: zoneAspect,
-                                          zoneJacketCrop: japanWideZone,
+                                          zoneJacketCrop: false,
                                           isNew: store.isNewMissAV(item),
                                           codeOnlyTitle: codeOnlyZone,
                                           tapped: {
@@ -1574,6 +1580,26 @@ struct RootView: View {
                         .font(.system(size: 10.5))
                         .foregroundColor(Theme.dim)
                     Spacer(minLength: 0)
+                    // 4.388：用户原话「自动更新最新日期，或者说日期停在那怎么解」。
+                    // 自动那条链在 App 启动 / 进这个区时都会自己对一次账，
+                    // 但服务器那边要是刚重抓过，想立刻看到就点这一颗，别只能重启。
+                    Button {
+                        Task { @MainActor in
+                            ToastHub.shared.show("正在对一次账…")
+                            await VixenGroupCatalog.shared.loadIfNeeded(force: true)
+                            officialTick &+= 1
+                            let cat = VixenGroupCatalog.shared
+                            let d = cat.newestReleasedDay.isEmpty ? cat.updated : cat.newestReleasedDay
+                            ToastHub.shared.show(d.isEmpty ? "还是没对上，看下网络" : "已对到官网最新 \(d)")
+                        }
+                    } label: {
+                        Text("对账")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Theme.gold.opacity(0.9))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Capsule().stroke(Theme.gold.opacity(0.4), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 26)
                 .padding(.bottom, 10)
@@ -1606,6 +1632,11 @@ struct RootView: View {
                 .padding(.bottom, 14)
             }
         }
+        // 4.388：进这个区就对一次账（节流 4 小时）。以前只有开机那一下愿意联网，
+        // 而开机那一下又被 `ready` 挡住 —— 于是这一区能连着好几天不更新。
+        .onAppear {
+            Task { await VixenGroupCatalog.shared.autoRefreshIfStale() }
+        }
     }
 
     /// 顶上那句：站上还没收的有几部，今天官网发了几场。
@@ -1628,11 +1659,18 @@ struct RootView: View {
     }
 
     /// 没有新片时那一行：官网日期 + 下一场。
+    ///
+    /// 4.388：以前这句写的是「官网已同步到美国时间 <今天>」—— 拿的是**今天的日历**，
+    /// 跟手上那份数据是不是新鲜一点关系都没有。数据明明停在 11-27，
+    /// 这行还写着「已同步到今天」，用户当然以为客户端在骗他。
+    /// 现在如实写三样：官网最新一场发到哪天、手上这份数据是哪天抓的、下一场是哪天。
     private var officialBarStatus: String {
-        let today = VixenGroupCatalog.usTodayString()
-        var txt = "官网已同步到美国时间 \(today) · 没有站上还没收的场次"
+        let cat = VixenGroupCatalog.shared
+        let newest = cat.newestReleasedDay.isEmpty ? cat.updated : cat.newestReleasedDay
+        var txt = newest.isEmpty ? "官网片单还没读到" : "官网片单最新到 \(newest)"
+        if !cat.updated.isEmpty && cat.updated != newest { txt += "（数据 \(cat.updated)）" }
         let t = club.officialTodayCount
-        if t > 0 { txt = "官网已同步到美国时间 \(today) · 今天官网发了 \(t) 场，站上都收了" }
+        if t > 0 { txt += " · 今天官网发了 \(t) 场，站上都收了" }
         if let n = club.officialNextScene {
             txt += " · 下一场 \(n.series) \(n.date)"
         }

@@ -738,7 +738,10 @@ final class CoverStore: ObservableObject {
     ///    官方来源多了一个「白板占位图」判废（`isBlank` 白底判据）。
     ///    抬这一版会把这一批从头再问一遍：之前问空过、被记进 miss 的片子
     ///    （镜像那会儿抽风、或者片源刚补上）这次都能重新拿到图，旧的图一张不删。
-    static let vendorGen = 6
+    /// 8：DMM 没上架的那批（DLDSS / START / CHUC 这类无码破解）改从「官方包装图」源取，
+    ///    并且图上番号对得上才用。抬这一版会把之前「官网没有这部原图」记进 miss
+    ///    的那批全部重新问一遍 —— 不抬的话它们永远停在「封面待出」。
+    static let vendorGen = 8
 
     /// 这条该按「片商官网大图」取：日本片、认得出番号。
     /// 横版卡片框（欧美）不掺和——那边走的是片墙 / 片商官网另一条链。
@@ -757,7 +760,21 @@ final class CoverStore: ObservableObject {
         // 现在先认番号：只要标题里能解出规范日本番号（字母头 + 数字尾）、
         // 又没有片商名（studio 空 = 不是真正的欧美厂牌），就当日本片走官图。
         // 真正的欧美片有 studio（Vixen / Blacked / Deeper…），进不来这条。
-        if solid, it.studio.isEmpty, CoverStore.looksJapaneseCode(code) { return true }
+        //
+        // 🚨 4.388：光看「studio 空」不够。那批日本破解片在网盘里被打了
+        // 「欧美大厂」标签、还有一个欧美女优名当 label，`studio` 的宽松口径
+        // 就把 label 认成了片商 —— studio 非空 → 上面那条永远不成立 →
+        // 整批继续落到站上那张带「MELISSA STRATTON / 98T / Restored」水印的修复图上。
+        // 用户 4.388 的原话：「所有日本片的区封面都用官网原图和官网尺寸一致」。
+        //
+        // 现在改成一件事定生死：**认得出日本番号就是日本片，走官图**，
+        // 不再看 studio / 标签。唯一让路的是真·八大厂（Vixen / Blacked / Deeper
+        // / Tushy / Milfy / Wifey）——它们有自己那套竖版主图，别被番号形状抢走。
+        if solid, CoverStore.looksJapaneseCode(code) {
+            if it.studio.isEmpty { return true }
+            if WesternStudio.identify(it.displayTitle) == nil { return true }
+            return false
+        }
         if it.isWesternContent { return false }
         return solid
     }
@@ -882,7 +899,9 @@ final class CoverStore: ObservableObject {
     /// 必须和界面那套判定一致 —— 入库时按这个比例把图做好，卡片那头才是 1:1 贴合；
     /// 对不上的话，`.fill` 会裁掉大半（看着歪）、`.fit` 会缩成一小块（大小不一）。
     static func targetAspect(for item: VideoItem) -> CGFloat {
-        if isJapanPoster(item) { return officialPosterAspect }
+        // 4.388：日本区按官网那张 800×538 原样摆框（不裁右半了，见 RootView 的 zoneAspect）。
+        // 入库这一层跟着走同一个比例，卡片那头才是 1:1 贴合。
+        if isJapanPoster(item) { return officialWideAspect }
         // 欧美和其它区一样走 2:3：实测站上欧美封面 100% 是 2:3 竖版海报，
         // 按官网横图 1.78 摆框只有 14% 的条目填得满，其余一屏里一张满一张缩。
         // 官网那张横图仍原样存着，详情页照看。
@@ -924,7 +943,8 @@ final class CoverStore: ObservableObject {
         let raw = item.code.isEmpty ? (CoverNet.strictCode(item.displayTitle) ?? "") : item.code
         let code = CoverNet.normalizeCode(raw)
         guard !code.isEmpty else { return [] }
-        return CoverNet.dmmURLs(code).filter { !CoverMirror.isMirrored($0) }
+        return (CoverNet.dmmURLs(code) + CoverNet.officialPackageURLs(code))
+            .filter { !CoverMirror.isMirrored($0) }
     }
 
     /// 卡片每帧要问两次「这条是不是官网横图」（框比例 + 要不要裁正面），
@@ -1977,7 +1997,18 @@ private enum CoverNet {
         // 下面这几家（fourhoi / missav / javtiful）给的是**别人转过的二手图**：
         // 破解组修过的版本，图上印着「98T / MELISSA STRATTON / Restored」这类水印。
         // DMM 没有的番号宁可空着，也不能拿这种图冒充官网原图。
-        if officialOnly { return nil }
+        //
+        // 🚨 4.389：但「DMM 没有」不等于「官方没有图」。DLDSS / START / CHUC 这批
+        // 无码破解在 DMM 连条目都不上架，官方包装图却是有的（800×538、A+B 拼图、
+        // 无水印，跟 DMM 那张规格一模一样）。所以这里补一条：
+        // 去「官方包装图」源取，**图上印的番号必须对得上**才用 ——
+        // 用户的口径是「宁缺勿错配」，认不出是本片的就当没有，继续显示「封面待出」。
+        if officialOnly {
+            for c in codes {
+                if let s = await packageCover(c) { return s }
+            }
+            return nil
+        }
 
         // 再退 fourhoi（免账号站的官方原图；带 Referer 反而被挡，别加）
         for c in codes {
@@ -1995,6 +2026,33 @@ private enum CoverNet {
         // 那条路基本就是把搜索页的第一张图抓回来，几十部片顶着同一张脸；
         // 有官网的上面 vendorQuery 那一步已经试过了，剩下的宁可空着显示
         // 「暂无封面」，也不拿一张不相干的图糊上去。
+        return nil
+    }
+
+    /// 取「官方包装图」：自家镜像先看，镜像没有再去原址取、并且当场核对图上番号。
+    ///
+    /// 两道口子分开，是因为两边能信的程度不一样：
+    /// · **镜像**那批是服务端用同一套核对筛过的（图上番号对得上才铺上去），
+    ///   存的就是官网那张 800×538 原图（不裁不缩，跟 DMM 那张规格一致）。
+    ///   服务端认过一遍了，客户端直接信，不再重复认。
+    /// · **原址**（fourhoi）是按地址里的 slug 直出图的，没有核对这一层，
+    ///   实测会把隔壁番号那张给你（KING-346 → SVIS-016 那张）。所以必须自己认，
+    ///   认不出本片番号就当没有 —— 用户的口径是「宁缺勿错配」。
+    static func packageCover(_ code: String) async -> String? {
+        let all = officialPackageURLs(code)
+        for u in all where CoverMirror.isMirrored(u) {
+            if await usable(u, referer: nil) { return u.absoluteString }
+        }
+        for u in all where !CoverMirror.isMirrored(u) {
+            guard await usable(u, referer: nil),
+                  let data = await download(u),
+                  let img = UIImage(data: data),
+                  img.size.width >= 600, img.size.height >= 300 else { continue }
+            let ok = await Task.detached(priority: .utility) {
+                CoverCodeCheck.matches(image: img, code: code)
+            }.value
+            if ok { return u.absoluteString }
+        }
         return nil
     }
 
@@ -2422,16 +2480,24 @@ private enum CoverNet {
         // 自家镜像排在最前面：pics.dmm.co.jp 在国内基本连不上，
         // 服务器那边已经把 800×538 的官图按番号抓好了，客户端先读自家这台，
         // 镜像里没有这张（新片还没搬过去）再退回官网原址。
-        // 4.374/424：官方图排前面，镜像挪到最后当兜底。
-        // 用户的口径是「所有区都用官方原图、尺寸也和官方一致」，
-        // 以前镜像在最前面，等于全站封面都是咱们二次搬过的那一份。
-        // 4.387：镜像排到**前面**。
-        // 镜像里那批就是官方原图（服务器抓的 awsimgsrc 2184×1468，右半正面裁成 720×980），
-        // 不是二手修复图；自家域名在国内秒回，官网原址在国外、
-        // 排在前面就要先等一条超时（15 秒）才轮到镜像 —— 一屏四十张卡能白等好几分钟。
-        // 镜像里没有这张（新片还没搬）会立刻 404，再退官网原址，一点不耽误。
         let mirrored = out.compactMap { CoverMirror.mirrorURL(for: $0) }
         return mirrored + out
+    }
+
+    /// DMM 压根没上架那批（DLDSS / START / CHUC 这类无码破解）的**官方包装图**。
+    ///
+    /// 这批在 DMM 连条目都没有（DLDSS-001 都回 now_printing 占位），
+    /// 但它们的官方 package 图是存在的：同一张 800×538、A+B 拼图、无水印。
+    /// 服务器那边已经按番号把核对过的那批原样铺在 `dmm` 镜像目录里，
+    /// 所以这里照旧先出镜像地址，镜像没传上去再退原址。
+    ///
+    /// ⚠️ 这条和 DMM 那条分开，是因为它必须**多过一道核对**：
+    /// 原址是按地址里的 slug 直出图的，实测会把隔壁番号那张给你
+    /// （KING-346 → SVIS-016 的封面）。所以 `resolve` 里取回来之后还要
+    /// 用 `CoverCodeCheck` 认一遍图上印的番号，对不上就不用。
+    static func officialPackageURLs(_ code: String) -> [URL] {
+        let raw = fourhoiURLs(code)
+        return raw.compactMap { CoverMirror.mirrorURL(for: $0) } + raw
     }
 
     /// missav 搜索页：只在页面里找「地址本身带着这个番号」的图。

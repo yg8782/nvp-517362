@@ -183,6 +183,43 @@ final class VixenGroupCatalog {
 
     // MARK: - 取数
 
+    /// 上一次**真去服务器要过**最新那份的时刻（网络成功、解析成功才算）。
+    private static let fetchedKey = "nv.vg.fetchedAt"
+    static var lastFetchedAt: Date {
+        let t = UserDefaults.standard.double(forKey: fetchedKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : Date(timeIntervalSince1970: 0)
+    }
+    private static func markFetched() {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: fetchedKey)
+    }
+
+    /// 自动刷新间隔。官网每个系列一周发几场，客户端隔 4 小时对一次账足够；
+    /// 用户真要立刻看最新，区头那颗按钮就是 force。
+    static let autoRefreshInterval: TimeInterval = 4 * 3600
+
+    /// 开机 / 进「欧美TVB」区时调这一句：距上次成功拉取超过阈值就自己去要最新那份。
+    ///
+    /// 以前只有 `loadIfNeeded(force:)`，而启动时那条链是
+    /// `bootstrap()`（先用包里/缓存那份 → ready 置真）→ `loadIfNeeded()`（`ready && !force` 直接返回）。
+    /// 结果就是**装完第一次之后就再也没联网过**：服务器天天更新，客户端永远吃缓存那份。
+    /// 用户截图里「日期停在 11 月 26 号，手动刷新也不更新」就是这么来的。
+    func autoRefreshIfStale() async {
+        if Date().timeIntervalSince(Self.lastFetchedAt) < Self.autoRefreshInterval { return }
+        await loadIfNeeded(force: true)
+    }
+
+    /// 手上这份片单离今天差多少天（按官网的美国时间口径）。
+    /// 区头拿它决定要不要亮「需要更新」。
+    var daysBehind: Int {
+        let newest = newestReleasedDay.isEmpty ? updated : newestReleasedDay
+        guard newest.count == 10 else { return 0 }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "America/Los_Angeles")
+        guard let d = f.date(from: newest), let today = f.date(from: Self.usTodayString()) else { return 0 }
+        return max(0, Int(today.timeIntervalSince(d) / 86400))
+    }
+
     /// 进 App 调一次。有缓存先用着，再去服务器要最新那份。
     func loadIfNeeded(force: Bool = false) async {
         if ready && !force { return }
@@ -193,15 +230,27 @@ final class VixenGroupCatalog {
         defer { lock.lock(); loading = false; lock.unlock() }
 
         let raw = SiteConfig.base("vixen.catalog")
-        guard let u = URL(string: raw), !raw.isEmpty else { return }
+        guard !raw.isEmpty else { return }
+        // 4.388：官网片单在服务器上是约每周重抓一次的那份文件，
+        // CDN 那边对同名 .json 会按自己的 TTL 缓存（最长的见过挂 12 小时）。
+        // 客户端这边明明是「刚去要过一次」，拿回来的还是昨天那份 ——
+        // 用户看到的就是「日期停在 11 月 26 号，怎么刷都不动」。
+        // 现在每一次真去要，都带一个秒级时间戳，让 CDN 和 URLSession 都当新文件处理。
+        let stamp = String(Int(Date().timeIntervalSince1970))
+        let bust = raw + (raw.contains("?") ? "&" : "?") + "d=" + stamp
+        guard let u = URL(string: bust) else { return }
         var req = URLRequest(url: u, timeoutInterval: 40)
-        req.cachePolicy = force ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode ?? 0 == 200, data.count > 1000 else { return }
             let env = try JSONDecoder().decode(Envelope.self, from: data)
             guard !env.scenes.isEmpty else { return }
+            // 真拿到了（哪怕服务器那份跟手上一样新）—— 记下这一刻，
+            // 自动刷新据此算「下一次什么时候该去问」。
+            Self.markFetched()
             if let f = Self.cacheFile { try? data.write(to: f, options: .atomic) }
             // 服务器那份不比手上新就别覆盖（内置那份日期相同也算一样）
             guard (env.updated ?? "") >= self.updated || self.sceneCount == 0 else { return }

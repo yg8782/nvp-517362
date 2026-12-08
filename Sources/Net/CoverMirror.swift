@@ -45,6 +45,19 @@ enum CoverMirror {
         return dmmHosts.contains(h)
     }
 
+    /// 「官方包装图」那家的主机（DMM 没上架的厂牌，官方 package 图 800×538）。
+    ///
+    /// DLDSS / START / CHUC 这批无码破解在 DMM 压根没有条目（连 DLDSS-001 都回占位图），
+    /// 但它们的官方包装图是有的 —— 同一张 800×538 的 A+B 拼图，无水印。
+    /// 服务器那边已经按番号把确认过的那批裁好、铺在 `dmm` 这个镜像目录里，
+    /// 客户端先用镜像（自家域名秒回），镜像没传上去再退回原址。
+    static let packageHosts: Set<String> = ["fourhoi.com"]
+
+    static func isPackage(_ url: URL) -> Bool {
+        guard let h = url.host?.lowercased() else { return false }
+        return packageHosts.contains(h)
+    }
+
     /// XXXClub 那批（站上自己的图床 imgxclub）。
     ///
     /// 这批图不是官网 CDN，也没登记在站点配置里，客户端以前是直连 imgxclub.com 去拿的 ——
@@ -74,6 +87,9 @@ enum CoverMirror {
     /// 旧的那批脏缓存直接绕开。镜像内容整批换过一次就抬一次这个号。
     static let mirrorRev = "20261127a"
 
+    /// 「官方包装图」那一批自己的缓存版本（跟上面分开，各换各的）。
+    static let packageRev = "20261208a"
+
     /// 镜像上那张图的名字（和服务器上搬过去的那份一一对应）
     static func fileName(for original: URL) -> String {
         let s = original.absoluteString
@@ -93,6 +109,7 @@ enum CoverMirror {
         let isVixen = isOfficialCDN(original)
         if isVixen { root = base }
         else if isDMM(original) { root = dmmBase }
+        else if isPackage(original) { root = dmmBase }
         else if isXC(original) { root = base }
         else { return nil }
         guard !root.isEmpty, var comps = URLComponents(string: root) else { return nil }
@@ -106,7 +123,10 @@ enum CoverMirror {
         let isLandscape = original.absoluteString.contains("mainLandscape")
         if thumb && isVixen && isLandscape { prefix += "t/" }
         comps.path = prefix + name
-        comps.query = "v=" + mirrorRev
+        // 「官方包装图」那批用自己的版本号：它们后铺上来，之前同一批地址被 CDN
+        // 按老版本号缓存过一份「查无此文件」的站首页（750 字节 HTML）——
+        // 换一个版本号就是换一套缓存键，直接绕开那份脏缓存，也不用动 DMM 那几千张。
+        comps.query = "v=" + (isPackage(original) ? packageRev : mirrorRev)
         return comps.url
     }
 
