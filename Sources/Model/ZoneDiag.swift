@@ -115,10 +115,19 @@ enum ZoneDiag {
         if it.is4KQuality { flags.append("4K") }
         let live = category.matches(it, favorites: favorites)
         let mask = it.inZone(category, favorites: favorites)
-        return "\(it.title)\n"
-            + "    目录=「\(it.folder)」 分类=\(it.cat) 番号=\(it.code.isEmpty ? "—" : it.code)"
-            + " 严格厂牌=\(it.strictStudio.isEmpty ? "—" : it.strictStudio)\n"
-            + "    标=[\(it.tags.joined(separator: ", "))] 特征=[\(flags.joined(separator: ", "))]\n"
-            + "    现判=\(live ? "进" : "不进") 查表=\(mask ? "进" : "不进")"
+        // 一行一行拼：整段写成一个 + 长表达式时，编译器类型推断会直接超时
+        // （云端 build 报的就是这行 "unable to type-check this expression in reasonable time"）
+        let codeText = it.code.isEmpty ? "—" : it.code
+        let studioText = it.strictStudio.isEmpty ? "—" : it.strictStudio
+        let tagText = it.tags.joined(separator: ", ")
+        let flagText = flags.joined(separator: ", ")
+        let liveText = live ? "进" : "不进"
+        let maskText = mask ? "进" : "不进"
+        var lines: [String] = []
+        lines.append(it.title)
+        lines.append("    目录=「\(it.folder)」 分类=\(it.cat) 番号=\(codeText) 严格厂牌=\(studioText)")
+        lines.append("    标=[\(tagText)] 特征=[\(flagText)]")
+        lines.append("    现判=\(liveText) 查表=\(maskText)")
+        return lines.joined(separator: "\n")
     }
 }
