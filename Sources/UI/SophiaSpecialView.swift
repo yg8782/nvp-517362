@@ -309,7 +309,12 @@ struct SophiaSpecialView: View {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .topLeading) {
                     Color.black
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        // 4.404：框跟图走官网那一档 800×538（1.487）。
+                        // 以前这里是 16:9（1.778），可她这格的封面是官网 800×538，
+                        // 横图塞进更扁的框 → 模拟器量出「平均裁掉 16%」，
+                        // 用户要的是「欧美区封面按厂商官网原图、尺寸大小一致」，
+                        // 那就让框就是官网那个比例，整张铺满、一个像素不裁。
+                        .aspectRatio(CoverStore.officialWideAspect, contentMode: .fit)
                         .overlay {
                             CoverImage(url: coverMap[it.id], corner: 12,
                                        fallback: it.title,
