@@ -1021,14 +1021,42 @@ final class AppStore: ObservableObject {
     /// 同一个 pickcode 的两条记录合成一条：站上那条留标题 / 封面（官方图），
     /// 标签和画质取两边的并集。卡卡这类「按 115 目录归区」的专区全靠标签，
     /// 少了这一步，网盘扫到的片只要有同一个 pickcode 在站上，就进不了那一格。
+    /// 比「是不是同一部片同一个名字」用的归一化：小写、标点抹平、画质/压制尾巴去掉。
+    nonisolated static func nameKey(_ raw: String) -> String {
+        var s = raw.lowercased()
+        for ch in [".", "_", "-", "(", ")", "[", "]", ",", "'", "\"", "@"] {
+            s = s.replacingOccurrences(of: ch, with: " ")
+        }
+        for w in ["2160p", "1080p", "720p", "4ks", "4k", "uhd", "hdr", "x264", "x265",
+                  "hevc", "aac", "h264", "restored", "wm", "uncensored", "leak"] {
+            s = s.replacingOccurrences(of: w, with: " ")
+        }
+        s = JavCode.stripNoise(s)
+        s = s.replacingOccurrences(of: "  ", with: " ")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     nonisolated static func mergedEntry(_ item: VideoItem, with cloud: VideoItem) -> VideoItem {
         var tags = item.tags
         for t in cloud.tags where !tags.contains(t) { tags.append(t) }
         // 画质别盲目留站上那条：站上写 1080、网盘里那份其实是 4K 的情况不少见
         // （重新离线换过版本）。欧美TVB 现在只收 4K，取错的这一条就直接被筛没了。
         let res = Self.betterRes(item.res, cloud.res)
+        // 🚨 4.396：网盘里把文件改了名，站上那条片单不会主动变 ——
+        // 它的标题是当年按**旧文件名**生成好写进片单的，客户端再合并也只会盖章用站上那个，
+        // 于是「我明明改过名了，卡片上还是以前那个名字」。
+        // 现在改成：盘上扫出来的名字跟站上那条对不上，就以盘上这份为准。
+        // 站上片单根本不带文件名，所以只能拿标题比 —— 两边都过一遍归一化
+        // （小写、点/下划线当空格、抹掉 4k/2160p/restored 这类尾巴）再比，
+        // 免得「cleanTitle 小改一版」就把全库标题都翻成原始文件名。
+        var title = item.title
+        var fname = item.fileName
+        if !cloud.title.isEmpty, Self.nameKey(cloud.title) != Self.nameKey(item.title) {
+            title = cloud.title
+            fname = cloud.fileName
+        }
         let json: [String: Any] = [
-            "id": item.id, "title": item.title, "fname": item.fileName, "code": item.code,
+            "id": item.id, "title": title, "fname": fname, "code": item.code,
             "cover": item.coverPath, "date": item.date, "tags": tags, "res": res,
             "play": item.playPath, "embed": item.embedURL, "source": item.source,
             "label": item.label, "dur": item.duration, "page": item.pageURL,

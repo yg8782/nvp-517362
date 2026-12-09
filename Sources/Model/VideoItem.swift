@@ -1333,12 +1333,18 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 以前这里还要过一道「必须探到 4K」：目录里那些片 115 没报分辨率、
             // 片名也没写 2160p 的，就被判成「不是 4K」直接不进区 ——
             // 用户看到的就是「周更目录里的片一条都没多出来，跟老版本一样」。
+            // 115 里「历年欧美TVB 4K 中文合集」那个文件夹的片有自己一格，
+            // 不再同时挤进这儿（同一部片两处出现，翻起来会以为重复入库了）。
+            //
+            // 4.436：这一道必须放在「周更目录」那一道**前面**。老版本先判周更再看这里，
+            // 而「历年欧美TVB 4K 中文合集」这个名字里同时带 tvb 和 4k，
+            // 被 isWeeklyFolder 的宽判当成周更落地目录，整块中文合集的片都打了周更标；
+            // 结果这一区的第一格就是中文合集 —— 用户看到的就是「欧美TVB 区里全是中文合集的片，
+            // 真正的 8 厂新片反倒被顶下去」。
+            if item.tags.contains(VideoItem.eutvbPackTag) { return false }
             // 目录名本身已经写明是 4K 合集，这一道就不再当门用。
             if item.tags.contains(VideoItem.weeklyTag) { return true }
             guard !item.strictStudio.isEmpty else { return false }
-            // 115 里「历年欧美TVB 4K 中文合集」那个文件夹的片有自己一格，
-            // 不再同时挤进这儿（同一部片两处出现，翻起来会以为重复入库了）。
-            if item.tags.contains(VideoItem.eutvbPackTag) { return false }
             // 这个区的定义就是「8 系列的 4K 新片」，只看 4K，不再挂开关。
             // 以前挂了个 `eutvbOnly4K` 的偏好：只要那个开关被关过一次（老版本默认 false），
             // 这一区就会连 1080 一起铺出来，卡片上明写着 1080P 还躺在 4K 区里。

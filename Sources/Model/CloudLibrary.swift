@@ -723,6 +723,15 @@ final class CloudLibrary {
     static func isWeeklyFolder(_ folder: String) -> Bool {
         let f = folder.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !f.isEmpty else { return false }
+        // 4.436：「历年欧美TVB 4K 中文合集」这一格永远不算周更落地目录。
+        // 它名字里同样带 tvb + 4k，下面那条宽判会把它整块认成周更目录：
+        // 中文合集里上千部片就全被打上「欧美TVB·周更」标，一股脑灌进「欧美TVB」区
+        // （用户看到的就是「这一区里全是中文合集的片」）。先摘出去，再走后面的判断。
+        if isEutvbPack(f) { return false }
+        let raw = f.lowercased().replacingOccurrences(of: " ", with: "")
+        // 名字里写明了「中文 / 中字」的目录不是周更落地目录
+        // （那个目录叫「2026欧美TVB4K合集」，不带这两个词）。
+        if raw.contains("中文") || raw.contains("中字") { return false }
         let names = weeklyFolderNames()
         if names.contains(f) { return true }
         for n in names where f.contains(n) { return true }
@@ -1656,6 +1665,40 @@ final class CloudLibrary {
                             collected[file.pickcode] = v
                             touched += 1
                         }
+                        // 4.396：网盘里改了文件名，这里必须跟着改。
+                        //
+                        // 以前老条目一律 `continue`：pickcode 没变，片名就被永久冻在
+                        // 第一次扫到的那一份上。用户在 115 里把
+                        // `www 98T La@dldss-504 Restored` 改成正经名字，重扫一遍
+                        // 卡上还是老文件名、封面占位图里印的也是老名字 ——
+                        // 他连着问了两轮「为什么还是显示没改之前的名字」，就是这一行。
+                        //
+                        // 只改真正变了的字段：片名、认出来的番号、画质角标、体积、所在目录。
+                        // 归区（cat）除了上面那几个整块目录，别的不动 —— 免得把
+                        // 用户手挑过的分区冲掉。
+                        let nowTitle = CloudLibrary.cleanTitle(file.name)
+                        let nowCode = CloudLibrary.codeOf(file.name)
+                        let (nowRes, _) = CloudLibrary.quality(file.name)
+                        var v = collected[file.pickcode] ?? old
+                        var renamed = false
+                        if !nowTitle.isEmpty, nowTitle != old.title {
+                            v.title = nowTitle
+                            renamed = true
+                        }
+                        if nowCode != old.code { v.code = nowCode }
+                        if !nowRes.isEmpty, nowRes != old.res { v.res = nowRes }
+                        if file.size > 0, file.size != old.size { v.size = file.size }
+                        if eutvbPackFolder || packFolder || kakaFolder || weeklyFolder {
+                            v.folder = t.name
+                        }
+                        if !file.folderID.isEmpty, file.folderID != old.cid { v.cid = file.folderID }
+                        if renamed || nowCode != old.code || v.res != old.res || v.size != old.size {
+                            collected[file.pickcode] = v
+                            touched += 1
+                            // 改了名的这条，本机按番号/片名存过的封面索引就作废了：
+                            // 老的「按名字借图」结果留着的话，卡上会继续挂别人的图。
+                            if renamed { CoverStore.shared.forget(itemID: file.pickcode) }
+                        }
                         continue
                     }
                     let title = CloudLibrary.cleanTitle(file.name)
@@ -2166,6 +2209,13 @@ final class CloudLibrary {
             if CloudLibrary.isWeeklyFolder(n.folder) {
                 if !tags.contains(VideoItem.weeklyTag) { tags.append(VideoItem.weeklyTag) }
                 if !tags.contains("欧美") { tags.append("欧美") }
+            }
+            // 4.436：两个标同时落上的，一律以「中文合集」为准。
+            // 「历年欧美TVB 4K 中文合集」这个名字过去会被宽判成周更落地目录，
+            // 整块片于是同时是「周更」又是「中文合集」，欧美TVB 区里全是它。
+            // 现在目录判断已经修好，这里再兜一道：中文合集里的片不带周更标。
+            if tags.contains(VideoItem.eutvbPackTag) {
+                tags.removeAll { $0 == VideoItem.weeklyTag }
             }
             if !n.res.isEmpty { tags.append(n.res) }
             if n.is4K && !tags.contains("4K") { tags.append("4K") }
