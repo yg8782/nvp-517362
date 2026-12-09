@@ -828,7 +828,7 @@ final class CloudLibrary {
     /// 周更目录」，可那个文件夹就在根目录里列着（用户 12-09 的诊断报告里两句话自相矛盾）。
     /// 结果就是「欧美TVB」这一区一条都不多。
     /// 现在把「用户最在意的那几个专区目录」排到队首：掐也先掐没分区的杂物。
-    nonisolated static func scanPriority(_ name: String) -> Int {
+    static func scanPriority(_ name: String) -> Int {
         if isWeeklyFolder(name) { return 0 }
         if isKakaSeries(name) { return 1 }
         if isLtxLadaPack(name) { return 2 }
