@@ -1814,6 +1814,17 @@ final class CloudLibrary {
                             collected[file.pickcode] = v
                             touched += 1
                         }
+                        // 老库里那两类「按来源+画质猜出来的」归区，改成跟目录走：
+                        // 目录对应哪一格就归哪一格。卡卡 / 中文合集 / 合集上面已经单独处理。
+                        if let p = CloudLibrary.plan(for: t.name),
+                           old.cat != p.cat,
+                           old.cat == "115·无码破解" || old.cat == "115·4K无码" {
+                            var v = collected[file.pickcode] ?? old
+                            v.cat = p.cat
+                            v.folder = t.name
+                            collected[file.pickcode] = v
+                            touched += 1
+                        }
                         // 合集里每一条的 LTX / Lada 归属也要跟着重算：
                         // 4.410 以前整块目录记成 LTX，老的 Lada 那批不重算就永远进不了 Jasna 区
                         if packFolder {
@@ -1899,11 +1910,15 @@ final class CloudLibrary {
                     }
                     // 卡卡那个文件夹里的片，归区固定是它自己那一格；
                     // 其余还是按来源/画质分
+                    // 归区跟着**目录**走（目录 → 分区表）：网盘里那个文件夹对应哪一格，
+                    // 里面的片就进哪一格。以前是按来源再猜一遍，于是「4K 无码」目录里的
+                    // 1080P 片会被丢进「其它无码破解」——那一格首页根本不显示。
                     let zone = kakaFolder
                         ? CloudLibrary.kakaCat
                         : (eutvbPackFolder ? CloudLibrary.eutvbPackCat
                             : (packFolder ? CloudLibrary.packCat
-                                          : CloudLibrary.zone(src: src, h: 0, res: "")))
+                                          : (CloudLibrary.plan(for: t.name)?.cat
+                                             ?? CloudLibrary.zone(src: src, h: 0, res: ""))))
                     collected[file.pickcode] = Node(id: file.pickcode, title: title, code: code,
                                                     cat: zone, res: resName, size: file.size, date: "",
                                                     folder: folderLabel,
@@ -2009,10 +2024,12 @@ final class CloudLibrary {
                         v.h = m.height
                         v.res = m.res
                         // 卡卡那一格按目录定，不跟着画质走，否则一探到 4K 就被改成「115·欧美」
-                        v.cat = (cur.cat == CloudLibrary.kakaCat || cur.cat == CloudLibrary.eutvbPackCat
-                                 || cur.cat == CloudLibrary.packCat)
-                            ? cur.cat
-                            : CloudLibrary.zone(src: cur.src, h: m.height, res: m.res)
+                        // 4.410：归区由目录定死，探到 4K 不再把这条搬去别的区
+                        // （画质交给筛选条）。只有老库里没有目录依据的「其它无码破解」
+                        // 还按画质再分一次 —— 那批本来就会在下一轮被清掉。
+                        v.cat = cur.cat == "115·无码破解"
+                            ? CloudLibrary.zone(src: cur.src, h: m.height, res: m.res)
+                            : cur.cat
                         collected[id] = v
                         done += 1
                     }
