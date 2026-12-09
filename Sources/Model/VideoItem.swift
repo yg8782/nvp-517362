@@ -1032,6 +1032,22 @@ struct VideoItem: Identifiable, Hashable {
             // —— 整台机器一直卡着，还看不出原因。
             // 现在：facts（去重用的身份）照算，专区位图等总账就绪了再算。
             let catalogReady = VixenGroupCatalog.shared.ready
+            // 4.416：**先从内存里把已经算好的接过来。**
+            //
+            // 用户 12-09 那两份诊断隔三分钟：库一条是 24704 条、另一条是 21958 条 ——
+            // 说明片单在被反复重建（扫盘分几次并进来、封面刷新也会触动）。
+            // 每次重建都会起一轮新预热，以前新一轮从零算，于是永远「没建全」，
+            // 表一直缺、界面一直等，CPU 也一直满负荷。
+            // 现在新一轮先把内存里已经有的位接过来，只补缺的那些 —— 几轮之后自然收敛。
+            let inMem = Self.maskSnapshot()
+            var already = Set<String>()
+            already.reserveCapacity(list.count)
+            if !inMem.isEmpty {
+                for it in list where inMem[it.id] != nil { already.insert(it.id) }
+            }
+            if !already.isEmpty {
+                NVStage.tick("预热·内存续算 \(already.count)/\(list.count)")
+            }
             // 4.415：整库重算这档子事，最怕的就是把两个核吃满、主线程饿死。
             // 块从 240 降到 160、每块后的让路从 20ms 提到 35ms，
             // 并且「主线程已经卡过一次」时再多让 200ms —— 慢一点没关系，别让人觉得卡死。
@@ -1050,7 +1066,10 @@ struct VideoItem: Identifiable, Hashable {
                 var part: [String: UInt64] = [:]
                 part.reserveCapacity(end - i)
                 for it in list[i..<end] {
+                    // facts 还是要备（去重、封面、筛选用得到，而且它比「十四个区判定」便宜得多）
                     _ = it.facts
+                    // 上一轮（或者刚才那一轮被顶掉之前）已经把位图算过的，不必再算一遍。
+                    if !already.isEmpty, already.contains(it.id) { continue }
                     var m: UInt64 = 0
                     for c in VaultCategory.allCases where c != .favorite {
                         // 4.416：**「欧美TVB」这一位不在这里算。**
