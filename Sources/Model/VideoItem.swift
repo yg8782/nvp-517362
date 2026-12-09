@@ -349,7 +349,6 @@ struct VideoItem: Identifiable, Hashable {
         // 4.421：跟 `matches(.eutvb)` 保持同一套口径 —— 网盘里归到欧美的直接算。
         if it.tags.contains("115·欧美") { return true }
         let weekly = it.tags.contains(VideoItem.weeklyTag)
-            || VideoItem.folderLooksWeekly(it.folder)
         if !weekly, it.surelyNot4K { return false }
         if it.studio.isEmpty { return false }
         return weekly ? true : it.is4KQuality
@@ -2165,7 +2164,6 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 站上片单来的那些（没有 115 标）仍旧按厂牌 + 4K 收，免得杂片涌进来。
             if item.tags.contains("115·欧美") { return true }
             let isWeekly = item.tags.contains(VideoItem.weeklyTag)
-                || VideoItem.folderLooksWeekly(item.folder)
             if !isWeekly, item.surelyNot4K { return false }
             // 站上来源：仍要说出自己是 8 家之一（4.413）。
             // 总账没就绪时 strictStudio 一定是空，这里退回标签厂牌，别让整区跟着总账一起空。
