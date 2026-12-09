@@ -844,6 +844,25 @@ struct VideoItem: Identifiable, Hashable {
     }
 
     private func computeStudio(_ allowTags: Bool) -> String {
+        // ⓪ 4.406：**日系番号先短路。**
+        //
+        // 这一步省掉的是一整条最贵的链：`vixenScene` → `VixenGroupCatalog.match`。
+        // 总账里 3926 场全是 Vixen 八个系列（欧美片），一部写着 JUQ-775 / SNOS-334
+        // 的日本片**不可能**是里面的某一场 —— 可预热时每条都要拿片名去问一次：
+        // 归一化、认厂牌、分词、再在池子里比一遍。
+        //
+        // 实测代价：云端自检里 1432 条建位图表要 45 秒还没走完（Release 版也一样），
+        // 110 条的小样本 2.5 秒 —— 折算每条二三十毫秒，全花在这条白问的路上。
+        // 用户那台真机两万四千条，就是这份钱乘以十七。
+        //
+        // 判据用 `looksJapanese`（片名有假名，或者认得出合法番号），它本身就是
+        // 几十个字符的扫描，比一次总账匹配便宜两个数量级。
+        // 宽松口径同样的道理：日系番号的片不是欧美片，`studio` 一律留空。
+        // 这一条还顺手治了另一个老毛病：115 按**文件夹名**打标时，把日本片丢进
+        // 「欧美大厂」文件夹 → 标签里有欧美厂牌 → `studio` 有值 → `isWesternContent`
+        // 成立 → 那张日本片就出现在欧美区（用户截图里 sns-476 混进 Melissa 那格）。
+        if looksJapanese { return "" }
+
         // ① 官网核过（Vixen Group 官方总账里真有这一场）：最硬，直接用它的系列名。
         //    这八个是**系列**不是厂商，一条片算不算这个系列，只有官网说得准。
         if let s = vixenScene?.series, !s.isEmpty { return s }
@@ -1375,6 +1394,9 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             if item.tags.contains(VideoItem.eutvbPackTag) { return false }
             // 目录名本身已经写明是 4K 合集，这一道就不再当门用。
             if item.tags.contains(VideoItem.weeklyTag) { return true }
+            // 4.406：日系番号直接否 —— Vixen 八个系列只出欧美片。
+            // 放在 strictStudio 之前，省掉一次总账匹配（那是预热里最贵的一步）。
+            if item.looksJapanese { return false }
             guard !item.strictStudio.isEmpty else { return false }
             // 这个区的定义就是「8 系列的 4K 新片」，只看 4K，不再挂开关。
             // 以前挂了个 `eutvbOnly4K` 的偏好：只要那个开关被关过一次（老版本默认 false），
