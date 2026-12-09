@@ -1229,6 +1229,29 @@ final class Cloud115: @unchecked Sendable {
             let have = f.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if have == want, !f.pickcode.isEmpty { out.append(f.pickcode) }
         }
+        // 4.396：一字不差没配上，再把两边都压成「只剩字母数字」比一次。
+        // 用户网盘里那个目录常被前面加个括号、名字中间多打一个空格、
+        // 或者「4k」的大写小写不一样 —— 原文比对全会漏，
+        // 界面上就变成「目录里没找到这个文件夹」，可它明明就在根目录里躺着。
+        if out.isEmpty {
+            let wantFlat = Self.flatFolder(want)
+            guard !wantFlat.isEmpty else { return out }
+            for f in res.folders {
+                let haveFlat = Self.flatFolder(f.name.lowercased())
+                if !haveFlat.isEmpty, haveFlat == wantFlat,
+                   !f.pickcode.isEmpty, !out.contains(f.pickcode) {
+                    out.append(f.pickcode)
+                }
+            }
+        }
+        return out
+    }
+
+    /// 目录名压成「只剩字母数字」，用来做容错比对。
+    private static func flatFolder(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s.lowercased() where ch.isLetter || ch.isNumber { out.append(ch) }
         return out
     }
 
