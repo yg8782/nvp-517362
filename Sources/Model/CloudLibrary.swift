@@ -402,8 +402,10 @@ final class CloudLibrary {
         if let i = mounts.firstIndex(where: { $0.cid == cid }) {
             mounts[i].name = name
         } else {
-            mounts.append(MountPoint(cid: cid, name: name,
-                                     src: CloudLibrary.sourceOf(name) ?? ""))
+            // src 只用来在「挂载目录」页上给人看一行说明：4.410 起归区由
+            // plan(for:) 按目录名定，不再用这个字段。合集目录的 src 是 "MIX"，
+            // 直接显示出去像乱码 —— 一律留空，界面写「自动归类」。
+            mounts.append(MountPoint(cid: cid, name: name, src: ""))
         }
         saveMounts()
     }
