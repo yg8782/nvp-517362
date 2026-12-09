@@ -84,6 +84,30 @@ enum ZoneDiag {
                    + (maskHit == liveHit ? "" : "（差 \(maskHit - liveHit)，界面按查表走）"))
         out.append("命中构成：周更标 \(weekly) · 中文合集标 \(pack) · 中文原盘 \(cn)（该是 0）· 认不出厂牌 \(noStudio)")
 
+        // 封面这一层：用户报「黑卡 / 封面待出」时，截图里只有片名，
+        // 是「随包的离线图里没有」还是「地址算不出来」看不出来。
+        // 这里把两者分开列，番号一次带全，我这边按号补图就行，不用再来回猜。
+        var noBundle: [String] = []
+        var noURL: [String] = []
+        var scanned = 0
+        for it in items where category.matches(it, favorites: favorites) {
+            if scanned >= 600 { break }
+            scanned += 1
+            let label = it.code.isEmpty ? it.displayTitle : it.code
+            if !it.code.isEmpty, !CoverBundle.isBundled(it.code) { noBundle.append(label) }
+            if CoverStore.shared.cover(for: it) == nil { noURL.append(label) }
+        }
+        out.append("封面：随包离线图没有 \(noBundle.count) 部 · 本机一张都没取到 \(noURL.count) 部"
+                   + "（扫了本区 \(scanned) 部）")
+        if !noBundle.isEmpty {
+            out.append("—— 随包缺（要补进离线包）——")
+            out.append(noBundle.prefix(80).joined(separator: " "))
+        }
+        if !noURL.isEmpty {
+            out.append("—— 本机没图（黑卡就是这批）——")
+            out.append(noURL.prefix(80).joined(separator: " "))
+        }
+
         if !wrong.isEmpty {
             out.append("")
             out.append("—— 查表说进、现判说不进（界面上那批错片就在这儿）——")

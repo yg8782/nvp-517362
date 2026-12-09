@@ -692,7 +692,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— ① 「欧美TVB」这一区只留认得出 8 家厂牌的片：周更目录里认不出厂牌的（`06魔.mkv` / `11号.mkv` 这类国产剧集切片）一律不进这一区了，分区表版本抬到 5，装上会整份重算 ② 「诊断这一区」不再是那行小灰字：现在是金色描边的整颗按钮，就在筛选条下面；顶栏右上角也加了一颗听诊器，哪一页都点得到 ③ 点它生成的明细一键分享发我，不用再拍照")
+            Text("已更新到 \(AppBuildStamp.short) —— ① 黑卡补图：JUR-356 / JUR-618 / JUR-748 / JUR-811 / SSIS-936 这批随包带上了，镜像站也补齐了，不再显示「文件夹」占位 ② 「欧美TVB」只留认得出 8 家厂牌的片（`06魔.mkv` 这类国产切片不再进这一区），分区表版本抬到 5、装上整份重算 ③ 「诊断这一区」改成金色描边整颗按钮（筛选条下面），顶栏也有一颗听诊器；诊断里现在会列出本区缺封面的番号，点分享发我")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)
