@@ -777,12 +777,19 @@ struct VideoItem: Identifiable, Hashable {
         DispatchQueue.global(qos: .utility).async {
             ZoneMaskDisk.save(masks: snapMasks, ids: snapIds, catalogReady: catalogReady)
         }
+        // 厂牌预热排在后面：它慢，但慢了只影响欧美区那一步去重，不影响切区能不能查表。
+        //
+        // 4.417：**这一句必须紧跟在 `maskComplete = true` 后面。**
+        // 以前它前面还夹着 `SophiaVault.pickCached(list)`（整库认她的名字，一千多条也要几秒），
+        // 而自检那边看到「位图表建全 + 阶段二没在跑」满 3 秒就判定「阶段二没起来」——
+        // 4.417 的自检报告里正是这一条。现在先把阶段二点火，索菲娅那一步挪到它后面。
+        warmStudios(list, token: token, catalogReady: catalogReady)
         // 索菲娅那一格是「独立页面」，挑片要全库逐条认她的名字（两万四千条字符串）；
         // 主线程第一次算就是自检里那 3.7 秒。预热阶段顺手把结果备好，
         // 切进去时 pickCached 的 key 一致，直接命中。
-        _ = SophiaVault.pickCached(from: list)
-        // 厂牌预热排在后面：它慢，但慢了只影响欧美区那一步去重，不影响切区能不能查表。
-        warmStudios(list, token: token, catalogReady: catalogReady)
+        DispatchQueue.global(qos: .utility).async {
+            _ = SophiaVault.pickCached(from: list)
+        }
     }
 
     /// 阶段二：把「厂牌 / 严格厂牌 / 欧美场景」这些去重时要用的解析结果备进缓存。
