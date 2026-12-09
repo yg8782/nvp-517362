@@ -909,6 +909,16 @@ struct VideoItem: Identifiable, Hashable {
                     // 几十个字符的扫描（`looksJapanese` 是 unicode scalar 扫，
                     // `looksChineseNative` 是去噪后数汉字），比一次总账比对便宜两个数量级。
                     if it.looksJapanese || it.looksChineseNative { continue }
+                    // 4.421：**跟欧美无关的杂物不再往下解析。**
+                    //
+                    // 厂牌 / 官网场景解析（`strictStudio`、`WesternScene.info`）只服务两件事：
+                    // 「欧美TVB」那一区的归属、以及欧美片的同一场去重。
+                    // 用户库里「国产 3107 + 其它 14766」那批既不是欧美、也不是 4K，
+                    // 一条也用不上这些结论 —— 却照样跑满最贵的那条链，
+                    // 两个核就这么被吃干净，界面跟着卡（自检里 1432 条要 45 秒就是这么来的）。
+                    // 只给「带欧美标」或「真 4K」的片子解析，其余直接跳过。
+                    let western = it.tags.contains("欧美")
+                    if !western, !it.is4KQuality { continue }
                     _ = WesternScene.info(it.displayTitle)
                     if catalogReady {
                         _ = it.studio
