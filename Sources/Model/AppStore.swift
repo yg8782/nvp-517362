@@ -1638,7 +1638,14 @@ final class AppStore: ObservableObject {
         // 「欧美TVB 中文合集」/「卡卡」这两格不走上一条（怕借错片），
         // 但完全不借就九成空白。这里只开最硬的那一条：厂牌 + 日期 + 片名
         // 三样全对上才借，对不上照旧留占位 —— 宁可少一张，不贴错一张。
-        if (item.tags.contains(VideoItem.eutvbPackTag) || item.tags.contains(VideoItem.kakaTag)),
+        //
+        // 4.400：Sophia Locke 那一格也加进来。她那批片在他 115 里没有番号、
+        // 也不是 8 大系列，以前一路走到截帧/占位卡；片墙上要是真有同一场
+        // （厂牌 + 发片日 + 片名三样全对上），就用那张官方海报 —— 比截帧干净。
+        // 三样全对才借，所以不会把别人的片贴到她卡上。
+        if (item.tags.contains(VideoItem.eutvbPackTag)
+            || item.tags.contains(VideoItem.kakaTag)
+            || SophiaVault.isSophia(item)),
            let raw = XxxClub.shared.coverStrict(title: item.title,
                                                 studio: item.studio,
                                                 date: item.date),

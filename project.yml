@@ -154,6 +154,11 @@ targets:
       # 装机即有图，断网也在，不再靠任何外部站。
       - path: Resources/covers
         type: folder
+      # 4.400：这 13 张随包的封面宽度不足 640（官网那几张本来就是小图 / 拼图裁半的
+      # 天然上限，换过 DMM、javdb、fourhoi、r18 都拿不到更大的官方图）。
+      # 列在这里 = 它们在客户端算「低清」，卡片照常显示，但后台会继续去官网问高清版，
+      # 换到了下次进列表就是新图 —— 不列的话永远停在包里这张。
+      - path: Resources/covers_low.json
       - path: Resources/vixen-group.json
       - path: Resources/fonts
         type: folder
@@ -188,8 +193,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.399.0"
-        CURRENT_PROJECT_VERSION: "450"
+        MARKETING_VERSION: "4.400.0"
+        CURRENT_PROJECT_VERSION: "451"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"
