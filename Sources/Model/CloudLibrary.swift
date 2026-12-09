@@ -1806,7 +1806,13 @@ final class CloudLibrary {
                     weeklyListedFiles += files.count
                     if weeklyFolder { weeklyFolderSeen = true }
                 }
+                // 4.421：这一批文件是**在主线程上**逐条过（清标题、认番号、建条目）。
+                // 一个目录几千条时，中间不给别人机会，界面就是「点几下不动」。
+                // 每 120 条让一次，界面能接着响应，总耗时基本不变。
+                var fileTick = 0
                 for (file, folderName) in files {
+                    fileTick += 1
+                    if fileTick % 120 == 0 { await Task.yield() }
                     // 兜底扫的落地目录（云下载 / 最近接收…）：整盘东西太杂，
                     // 只收认得出 8 大厂牌、或者认得出是她本人的片，
                     // 其余的连 seenIDs 都不记，别让它们干扰对账。
