@@ -61,6 +61,7 @@ targets:
       - path: Sources/Net/CoverMirror.swift
       - path: Sources/Net/CoverPlaceholder.swift
       - path: Sources/Net/CoverStore.swift
+      - path: Sources/Net/CoverBundle.swift
       - path: Sources/Net/ZoneNet.swift
       - path: Sources/Net/EmbedResolver.swift
       - path: Sources/Net/EnglishSubtitleSource.swift
@@ -149,6 +150,11 @@ targets:
       # 注意：Resources/115-jp.json（用户 115 盘里的文件名 / 大小 / 挑码）**不再打进包**。
       # 那是「用户盘里有什么」，随包发出去等于把私库目录公开。现在改成装好后自己扫网盘生成。
       - path: Resources/free-115.json
+      # 4.398：离线封面（2277 张，按番号命名）。folder 形式整目录拷进包，
+      # 装机即有图，断网也在，不再靠任何外部站。
+      - path: Resources/covers
+        type: folder
+      - path: Resources/covers_low.json
       - path: Resources/vixen-group.json
       - path: Resources/fonts
         type: folder
@@ -183,8 +189,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.397.0"
-        CURRENT_PROJECT_VERSION: "448"
+        MARKETING_VERSION: "4.398.0"
+        CURRENT_PROJECT_VERSION: "449"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

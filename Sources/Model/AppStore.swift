@@ -1592,6 +1592,17 @@ final class AppStore: ObservableObject {
         // 官图在本机就直接给，没有就交给占位卡，后面那些路一条都不许走。
         if CoverStore.prefersVendorPoster(item) {
             if let v = CoverStore.shared.officialCover(for: item) { return v }
+            // 4.398：**包内离线封面**。装上去就有图，断网、新机、那几个站全连不上的
+            // 时候也照样有 —— 用户的原话是「封面能不能下载到本地写进客户端」。
+            // 放在「已经取到的官图」之后、「镜像地址」之前：能联网时用更清晰的那张，
+            // 联网取不到就落到包里这张，卡片永远不会是灰的。
+            if let b = CoverBundle.url(for: item) {
+                // 包里只有小图的那 40 张（147×200 那种），照样让后台继续去问高清，
+                // 换到了下次进列表就是新图。
+                let c = CoverStore.mirrorCode(for: item)
+                if CoverBundle.isLow(c) { CoverStore.shared.claim(item) }
+                return b
+            }
             // 4.395：本机还没有官图时，**先按番号取镜像那张**再决定要不要放弃。
             //
             // 4.386 那道「只认官网原图」是一刀切：本机没有就直接 return nil，
