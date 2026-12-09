@@ -1,5 +1,6 @@
 import UIKit
 import Vision
+import CoreImage
 
 /// 用系统自带的文字识别，核对一张封面上印的番号到底是不是这一部。
 ///
@@ -31,10 +32,65 @@ enum CoverCodeCheck {
         guard !key.isEmpty else { return false }
         lock.lock(); let hit = cache[key]; lock.unlock()
         if let hit { return hit }
-        let ok = matches(text: readText(image), code: key)
+        var ok = matches(text: readText(image), code: key)
+        if !ok {
+            // 整张缩进去认不出来的时候，按「番号印在图上哪个位置」裁出来再认一遍。
+            //
+            // 包装图上那串番号只有十来个像素高，整张图按 1000 宽喂进去，
+            // 遇上深色背景 + 小字（DAHLIA 那批 DLDSS 就是：黑底白字、还贴在
+            // 一堆版权小字中间）经常整段漏掉 —— 图本身完全对得上，却因为没认出来
+            // 被当成「不是本片」丢掉，卡片就一直是「封面待出」。
+            // 实测 DLDSS-504 / DLDSS-500 两张官方包装图就是这么被漏掉的。
+            //
+            // 裁的位置按各家片的排版来：左下角品番栏、整条下沿、左上角黑带。
+            // 先灰度 + 拉对比，白字压在深底上这一步最管用。
+            let spots: [(CGRect, CGFloat)] = [
+                (CGRect(x: 0, y: 0.78, width: 0.55, height: 0.22), 1500),
+                (CGRect(x: 0, y: 0.72, width: 1.00, height: 0.28), 2000),
+                (CGRect(x: 0, y: 0.00, width: 0.60, height: 0.16), 1500)
+            ]
+            for (box, width) in spots {
+                guard let piece = crop(image, box: box) else { continue }
+                let boosted = boost(piece)
+                if matches(text: readText(boosted, width: width), code: key)
+                    || matches(text: readText(piece, width: width), code: key) {
+                    ok = true
+                    break
+                }
+            }
+        }
         lock.lock(); cache[key] = ok; lock.unlock()
         return ok
     }
+
+    /// 按比例裁一块（box 用 0…1 的比例写，跟图片尺寸无关）
+    private static func crop(_ img: UIImage, box: CGRect) -> UIImage? {
+        guard let cg = img.cgImage else { return nil }
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let rect = CGRect(x: (box.origin.x * w).rounded(),
+                          y: (box.origin.y * h).rounded(),
+                          width: (box.width * w).rounded(),
+                          height: (box.height * h).rounded())
+            .intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        guard rect.width >= 40, rect.height >= 16,
+              let sub = cg.cropping(to: rect) else { return nil }
+        return UIImage(cgImage: sub, scale: 1, orientation: .up)
+    }
+
+    /// 灰度 + 拉对比：小字压在深色底上，这一步比单纯放大有效
+    private static func boost(_ img: UIImage) -> UIImage {
+        guard let ci = CIImage(image: img),
+              let f = CIFilter(name: "CIColorControls") else { return img }
+        f.setValue(ci, forKey: kCIInputImageKey)
+        f.setValue(0.0, forKey: kCIInputSaturationKey)
+        f.setValue(1.9, forKey: kCIInputContrastKey)
+        f.setValue(0.02, forKey: kCIInputBrightnessKey)
+        guard let out = f.outputImage,
+              let cg = ctx.createCGImage(out, from: out.extent) else { return img }
+        return UIImage(cgImage: cg, scale: 1, orientation: .up)
+    }
+
+    private static let ctx = CIContext(options: nil)
 
     /// 番号归一：`SSIS-001` / `ssis001` / `SSIS_001_4K` 都收成 `SSIS-001`。
     /// 这里自带一份，是因为 `CoverNet` 在工程里是 private 作用域，跨文件取不到。
@@ -81,16 +137,38 @@ enum CoverCodeCheck {
             var d = ns.substring(with: m.range(at: 2))
             while d.count > 1, d.hasPrefix("0") { d.removeFirst() }
             if h == head, d == digits { return true }
+            // 字母那截只错一个字符也算：OCR 常把 `DLDSS` 认成 `DLDS5` / `DLOSS`
+            // （白字压在深底上，S 和 5、D 和 O 最容易串）。数字那截必须一位不差 ——
+            // 换一部片就是换号码，号码对不上的一律不认，宁缺勿错配。
+            if d == digits, h.count >= 2, head.count >= 2,
+               abs(h.count - head.count) <= 1, editDistance(h, head) <= 1 { return true }
         }
         return false
+    }
+
+    /// 两串差几个字符（只用来兜 OCR 的单个字母误读）
+    private static func editDistance(_ a: String, _ b: String) -> Int {
+        let x = Array(a), y = Array(b)
+        if x.isEmpty { return y.count }
+        if y.isEmpty { return x.count }
+        var prev = Array(0...y.count)
+        for i in 1...x.count {
+            var cur = [i]
+            for j in 1...y.count {
+                cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                               prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1)))
+            }
+            prev = cur
+        }
+        return prev[y.count]
     }
 
     private static let reCode: NSRegularExpression? =
         try? NSRegularExpression(pattern: "([A-Z]{2,8})[\\s\\-_·]*([0-9]{2,5})")
 
     /// 图上读出来的全部文字；认不出返回空串。
-    static func readText(_ image: UIImage) -> String {
-        let big = enlarge(image, width: 1000)
+    static func readText(_ image: UIImage, width: CGFloat = 1000) -> String {
+        let big = enlarge(image, width: width)
         guard let cg = big.cgImage else { return "" }
         let req = VNRecognizeTextRequest()
         // .accurate 才认得出封面左下角那行小字；.fast 基本全漏。

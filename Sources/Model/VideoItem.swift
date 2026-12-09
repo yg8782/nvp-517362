@@ -826,6 +826,25 @@ struct VideoItem: Identifiable, Hashable {
         return false
     }
 
+    /// 这条是「中文原盘 / 国产剧集」那类东西吗 —— 115 里 `01人鬼情`、`02不准吸烟`、
+    /// `03变异的火种` 这种，一个汉字片名、认不出任何一家欧美厂牌。
+    ///
+    /// 为什么单立一条：周更落地目录（2026欧美TVB4K合集）里的片是**无条件**进
+    /// 「欧美TVB」区的（那是用户指定的来源目录，不按厂牌、不按画质卡）。
+    /// 老版本扫「最近接收 / 云下载」兜底时，把这些片集的 folder 记成了周更目录名，
+    /// 于是它们借着这道无条件门整屏占满了「欧美TVB」（2026-12 用户截图）。
+    /// 扫盘那边已经改成不伪造目录名，这里再兜一道：汉字为主、又没有厂牌的，一律不算周更新片。
+    var looksChineseNative: Bool {
+        var han = 0
+        var latin = 0
+        for ch in title.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(ch.value) { han += 1 }
+            else if (0x41...0x5A).contains(ch.value) || (0x61...0x7A).contains(ch.value) { latin += 1 }
+        }
+        guard han >= 2, han > latin else { return false }
+        return strictStudio.isEmpty
+    }
+
     private func studioLookup(allowTags: Bool) -> String {
         let key = id + (allowTags ? "|a" : "|s")
         let stamp = studioStamp
@@ -1393,7 +1412,12 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 真正的 8 厂新片反倒被顶下去」。
             if item.tags.contains(VideoItem.eutvbPackTag) { return false }
             // 目录名本身已经写明是 4K 合集，这一道就不再当门用。
-            if item.tags.contains(VideoItem.weeklyTag) { return true }
+            //
+            // 4.437：**但不是无条件的。** 老版本扫「最近接收 / 云下载」兜底时，
+            // 把那批国产 TS 剧集（`01人鬼情` / `02不准吸烟`）的 folder 记成了周更目录名，
+            // 于是它们凭着这一行 `return true` 一路进区 —— 用户截图那一整屏中文剧集就是它。
+            // 扫盘那边已经不再伪造目录名；这里补一道：汉字为主又认不出厂牌的，不算周更新片。
+            if item.tags.contains(VideoItem.weeklyTag) { return !item.looksChineseNative }
             // 4.406：日系番号直接否 —— Vixen 八个系列只出欧美片。
             // 放在 strictStudio 之前，省掉一次总账匹配（那是预热里最贵的一步）。
             if item.looksJapanese { return false }

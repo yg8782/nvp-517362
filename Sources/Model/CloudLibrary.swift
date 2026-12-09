@@ -192,8 +192,41 @@ final class CloudLibrary {
             refreshCodes()
             mergeWesternOnce()
             fixEutvbPackOnce()
+            fixWeeklyLooseOnce()
             dropFragmentNodesOnce()
         }
+    }
+
+    /// 2026-12：周更目录这次没找到时，扫盘会退回「云下载 / 最近接收」兜底，
+    /// 老版本把那批片的 folder 记成了「2026欧美TVB4K合集」这个**它们并不在里面**的目录名。
+    /// 结果 `isWeeklyFolder(folder)` 成立 → 打上周更标 → 「欧美TVB」区无条件收下，
+    /// 满屏都是国产 TS 剧集（`01人鬼情` / `02不准吸烟` / `03变异的火种`）。
+    ///
+    /// 扫盘那边已经改成照实记目录名、并且只收认得出厂牌的片；这里把老库里已经被写错的
+    /// 那一批就地纠正，用户不用重扫网盘就能看到「欧美TVB」区干净了。
+    /// 只动「folder 是周更目录名、但片名一看就是中文原盘」的那些，真周更目录里的片一个不碰。
+    private func fixWeeklyLooseOnce() {
+        let flag = "nv.115.weeklyLoose.v1"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        UserDefaults.standard.set(true, forKey: flag)
+        guard !nodes.isEmpty else { return }
+        var changed = 0
+        for i in nodes.indices {
+            let n = nodes[i]
+            guard CloudLibrary.isWeeklyFolder(n.folder),
+                  CloudLibrary.isChineseNativeName(n.title) else { continue }
+            var v = n
+            // 它真实的目录是「云下载 / 最近接收」这一层，但具体是哪个已经不知道了 ——
+            // 留空比留一个错的强：空目录名不会被任何专区当成来源。
+            v.folder = ""
+            v.cat = CloudLibrary.zone(src: v.src, h: v.h, res: v.res)
+            nodes[i] = v
+            changed += 1
+        }
+        guard changed > 0 else { return }
+        NVTrace.note("纠正被记成周更目录的中文原盘 \(changed) 条")
+        save()
+        loadGen &+= 1
     }
 
     /// 2026-11-25：老库里把「被切成几段的视频」当成片子收进来了（`01.ts`、`02.ts`、
@@ -757,6 +790,24 @@ final class CloudLibrary {
             if ch.isLetter || ch.isNumber { out.append(ch) }
         }
         return out
+    }
+
+    /// 这个名字是不是「中文原盘 / 国产剧集」那一类（`01人鬼情`、`02不准吸烟`）。
+    ///
+    /// 只看片名本身，不看目录：115 里那批国产 TS 剧集被上传者加了 `www.98T.la@`
+    /// 这类拉丁前缀，靠「拉丁字母数」判断会被骗；所以这里数的是汉字个数，
+    /// 汉字占多数、又认不出任何一家欧美厂牌，就算这一类。
+    ///
+    /// 用途只有一个：不能让它们借着周更目录的标进「欧美TVB」区。
+    static func isChineseNativeName(_ title: String) -> Bool {
+        var han = 0
+        var latin = 0
+        for ch in title.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(ch.value) { han += 1 }
+            else if (0x41...0x5A).contains(ch.value) || (0x61...0x7A).contains(ch.value) { latin += 1 }
+        }
+        guard han >= 2, han > latin else { return false }
+        return WesternStudio.brandOnly(title) == nil
     }
 
 
@@ -1631,8 +1682,18 @@ final class CloudLibrary {
                     // 兜底扫的落地目录（云下载 / 最近接收…）：整盘东西太杂，
                     // 只收认得出 8 大厂牌、或者认得出是她本人的片，
                     // 其余的连 seenIDs 都不记，别让它们干扰对账。
+                    //
+                    // 4.437：这一道的门槛以前用的是 `WesternStudio.identify`，
+                    // 而 identify 认不出厂牌时还有一条「像西文片名就给 42 分」的兜底
+                    // （looksWestern：拉丁字母 ≥6 就算）。115 上传者给文件名加的
+                    // `www.98T.la@`、`[XC]`、`2160p` 这些拉丁垃圾正好凑满 6 个字母，
+                    // 于是「最近接收」里的国产 TS 剧集（`01人鬼情`、`02不准吸烟`）
+                    // 全部被判成「认得出厂牌的欧美片」收了进来，还带着周更目录的标
+                    // 一路灌进「欧美TVB」区（用户截图那一整屏就是它们）。
+                    // 现在只认 brandOnly：别名必须在开头、或者别名本身够长（≥8 字符），
+                    // 或者干脆是她的片。认不出厂牌的杂物一条都不收。
                     if weeklyLoose,
-                       WesternStudio.identify(file.name) == nil,
+                       WesternStudio.brandOnly(file.name) == nil,
                        !CloudLibrary.isSophiaFolder(file.name),
                        !Self.nameLooksLikeSophia(file.name) {
                         continue
@@ -1712,11 +1773,16 @@ final class CloudLibrary {
                     // 那样「中字」判定（靠目录名认）就失效了，卡片上的中字标会掉。
                     // 周更目录同理：深扫到子文件夹时也把 folder 记成目录本名，
                     // 不然那条「是不是周更落地目录」的判定就对不上，标签会掉。
+                    //
+                    // 4.437 修的另一处：落地目录（云下载 / 最近接收）里的片，
+                    // 以前把 folder 记成「2026欧美TVB4K合集」这个**它根本不在的目录名**。
+                    // 记成周更目录的后果是 `isWeeklyFolder(folder)` 成立 → 打上周更标 →
+                    // 「欧美TVB」区第一道判断直接 return true，厂牌、画质两道门全绕过去了。
+                    // 现在照实记它真正的目录；真周更目录里的片（weeklyFolder）照旧记目录本名，
+                    // 它们要进「欧美TVB」靠的是真目录，不是编的。
                     let folderLabel = (kakaFolder || packFolder || eutvbPackFolder || weeklyFolder)
                         ? t.name
-                        : (weeklyLoose
-                            ? (weeklyNames.first ?? "2026欧美TVB4K合集")
-                            : (folderName.isEmpty ? t.name : folderName))
+                        : (folderName.isEmpty ? t.name : folderName)
                     // 欧美目录里混着一批日文名文件（`mywifeNo.499保坂芽衣…`），
                     // 它们跟着目录一起被归成欧美片的话，欧美区就废了 —— 逐条按片名再认一次
                     var src = t.src
@@ -2206,7 +2272,12 @@ final class CloudLibrary {
             }
             // 周更落地目录（「2026欧美TVB4K合集」）里的片：给一个来源标，
             // 「欧美TVB」区认它 —— 用户明确要求这一格要读到这个目录里的片。
-            if CloudLibrary.isWeeklyFolder(n.folder) {
+            //
+            // 4.437：老库里有批国产 TS 剧集（`01人鬼情` / `02不准吸烟`）的 folder
+            // 被记成了周更目录名（扫「最近接收」兜底时的老毛病），这里按片名再挡一道：
+            // 汉字为主、又认不出厂牌的，不给周更标 —— 不进「欧美TVB」区。
+            if CloudLibrary.isWeeklyFolder(n.folder),
+               !CloudLibrary.isChineseNativeName(n.title) {
                 if !tags.contains(VideoItem.weeklyTag) { tags.append(VideoItem.weeklyTag) }
                 if !tags.contains("欧美") { tags.append("欧美") }
             }

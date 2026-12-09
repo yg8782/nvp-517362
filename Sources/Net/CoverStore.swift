@@ -176,7 +176,7 @@ final class CoverStore: ObservableObject {
     /// 抓取规则版本：改一次，失败记录就作废一次
     /// 4.380/430：番号识别加了日期闸门、无番号那批的 key 改成整串参与。
     /// 以前判失败的那批（其实就是被假番号带偏、根本查不到的）要立刻重试一遍。
-    static let ruleVersion = "2026-12-01-date-gate"
+    static let ruleVersion = "2026-12-09-code-ocr-crops"
     /// 没有番号那批的 key 盐：站上换了封面就改一次
     static let euSalt = "|eu2"
 
