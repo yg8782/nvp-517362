@@ -53,6 +53,7 @@ targets:
       - path: Sources/Model/SophiaSpecial.swift
       - path: Sources/Model/SophiaVault.swift
       - path: Sources/Model/VideoItem.swift
+      - path: Sources/Model/ZoneDiag.swift
       - path: Sources/Model/ZoneMaskDisk.swift
       - path: Sources/Net/CloudFrameCover.swift
       - path: Sources/Net/CoverDemandGate.swift
@@ -146,6 +147,7 @@ targets:
       - path: Sources/UI/SiteVerifyView.swift
       - path: Sources/UI/NVSelfCheckView.swift
       - path: Sources/UI/SophiaSpecialView.swift
+      - path: Sources/UI/ZoneDiagView.swift
       - path: Resources/Assets.xcassets
       # 注意：Resources/115-jp.json（用户 115 盘里的文件名 / 大小 / 挑码）**不再打进包**。
       # 那是「用户盘里有什么」，随包发出去等于把私库目录公开。现在改成装好后自己扫网盘生成。
@@ -197,8 +199,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.408.0"
-        CURRENT_PROJECT_VERSION: "459"
+        MARKETING_VERSION: "4.409.0"
+        CURRENT_PROJECT_VERSION: "460"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

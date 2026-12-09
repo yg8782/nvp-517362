@@ -1,0 +1,124 @@
+import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// 每个专区一份「问题诊断」快照。
+///
+/// 为什么要有这个：用户说某一区不对时，手上只有一张截图 —— 卡片上能看到的
+/// 只有片名和一行灰字，判定依据（目录、标签、严格厂牌、查表结论）全在截图外，
+/// 每次都要来回猜三四轮。这个报告把「这一区到底装了哪些片、每一条凭什么进区、
+/// 库和位图表的版本号、几个一次性修复跑没跑」一次全写出来，
+/// 点一下就能发过来，不用再拍照。
+@MainActor
+enum ZoneDiag {
+
+    /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
+    private static let sampleLimit = 40
+    /// 「进了区但其实不该进」的那类，单独列在最前面
+    private static let wrongLimit = 20
+
+    static func report(category: VaultCategory,
+                       items: [VideoItem],
+                       favorites: Set<String>,
+                       shown: Int) -> String {
+        var out: [String] = []
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        #if canImport(UIKit)
+        let device = "\(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)"
+        #else
+        let device = "-"
+        #endif
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        df.locale = Locale(identifier: "zh_CN")
+
+        out.append("【NightVault 专区诊断】\(category.title)")
+        out.append("版本 \(version) (\(build)) · \(device) · \(df.string(from: Date()))")
+
+        // 库 / 位图表这一层：切区慢、区里多片少片，都先看这几行。
+        let stats = VideoItem.maskStats
+        out.append("库 \(items.count) 条 · 位图表 \(stats.rows) 行"
+                   + (stats.complete ? "（已建全）" : "（没建全，切区时逐条现算）")
+                   + " · 从磁盘读回：\(VideoItem.maskFromDisk ? "是" : "否")")
+        out.append("规则 schema \(ZoneMaskDisk.schema)"
+                   + " · 目录总账：\(stats.hasCatalog ? "就绪" : "没就绪")"
+                   + " · 厂牌预热：\(stats.studiosDone ? "跑完" : (stats.studiosSettled ? "有结论没跑完" : "没结论"))"
+                   + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
+
+        // 几个一次性修复的旗号：装上新版没变化，一半是这里没翻。
+        let d = UserDefaults.standard
+        out.append("一次性修复：周更目录纠正 v1=\(d.bool(forKey: "nv.115.weeklyLoose.v1"))"
+                   + " v2=\(d.bool(forKey: "nv.115.weeklyLoose.v2"))"
+                   + " · 分段清理 v1=\(d.bool(forKey: "nv.115.fragments.v1"))"
+                   + " v2=\(d.bool(forKey: "nv.115.fragments.v2"))"
+                   + " · 欧美去重 v2=\(d.bool(forKey: "nv.115.westMerge.v2"))")
+
+        let cl = CloudLibrary.shared
+        out.append("周更目录：\(cl.weeklyScanNote.isEmpty ? "这一轮还没扫过" : cl.weeklyScanNote)")
+
+        // 逐条过一遍：查表结论（界面就是这么筛的）和现判结论（规则本身）分开数。
+        var maskHit = 0, liveHit = 0
+        var wrong: [VideoItem] = []
+        var shownSamples: [VideoItem] = []
+        var weekly = 0, pack = 0, cn = 0, noStudio = 0
+        for it in items {
+            let live = category.matches(it, favorites: favorites)
+            let mask = it.inZone(category, favorites: favorites)
+            if live {
+                liveHit += 1
+                if it.tags.contains(VideoItem.weeklyTag) { weekly += 1 }
+                if it.tags.contains(VideoItem.eutvbPackTag) { pack += 1 }
+                if it.looksChineseNative { cn += 1 }
+                if it.strictStudio.isEmpty { noStudio += 1 }
+            }
+            if mask {
+                maskHit += 1
+                if !live, wrong.count < wrongLimit { wrong.append(it) }
+            }
+            if live, shownSamples.count < sampleLimit { shownSamples.append(it) }
+        }
+
+        out.append("这一区：界面 \(shown) 部 · 现判 \(liveHit) 部 · 查表 \(maskHit) 部"
+                   + (maskHit == liveHit ? "" : "（差 \(maskHit - liveHit)，界面按查表走）"))
+        out.append("命中构成：周更标 \(weekly) · 中文合集标 \(pack) · 中文原盘 \(cn)（该是 0）· 认不出厂牌 \(noStudio)")
+
+        if !wrong.isEmpty {
+            out.append("")
+            out.append("—— 查表说进、现判说不进（界面上那批错片就在这儿）——")
+            for it in wrong { out.append(detail(it, category: category, favorites: favorites)) }
+        }
+
+        if shownSamples.isEmpty {
+            out.append("")
+            out.append("—— 这一区一条都没命中 ——")
+        } else {
+            out.append("")
+            out.append("—— 前 \(shownSamples.count) 条 ——")
+            for it in shownSamples { out.append(detail(it, category: category, favorites: favorites)) }
+        }
+
+        out.append("")
+        out.append("（整份报告只含片名 / 目录 / 标签这类片单信息，不含账号、密钥、播放地址）")
+        return out.joined(separator: "\n")
+    }
+
+    private static func detail(_ it: VideoItem,
+                               category: VaultCategory,
+                               favorites: Set<String>) -> String {
+        var flags: [String] = []
+        if it.tags.contains(VideoItem.weeklyTag) { flags.append("周更标") }
+        if it.tags.contains(VideoItem.eutvbPackTag) { flags.append("中文合集标") }
+        if it.looksChineseNative { flags.append("中文原盘") }
+        if it.looksJapanese { flags.append("日本片") }
+        if it.is4KQuality { flags.append("4K") }
+        let live = category.matches(it, favorites: favorites)
+        let mask = it.inZone(category, favorites: favorites)
+        return "\(it.title)\n"
+            + "    目录=「\(it.folder)」 分类=\(it.cat) 番号=\(it.code.isEmpty ? "—" : it.code)"
+            + " 严格厂牌=\(it.strictStudio.isEmpty ? "—" : it.strictStudio)\n"
+            + "    标=[\(it.tags.joined(separator: ", "))] 特征=[\(flags.joined(separator: ", "))]\n"
+            + "    现判=\(live ? "进" : "不进") 查表=\(mask ? "进" : "不进")"
+    }
+}

@@ -71,6 +71,10 @@ struct RootView: View {
     @State private var packChecking = false
     /// 手动触发一次网盘全扫（周更目录那一行用）
     @State private var weeklyScanning = false
+    /// 专区诊断：这一区到底是什么、每条凭啥进区，一次写出来（省得用户拍照）
+    @State private var zoneDiagText = ""
+    @State private var zoneDiagShown = false
+    @State private var zoneDiagBusy = false
 
     var body: some View {
         GeometryReader { geo in
@@ -109,6 +113,9 @@ struct RootView: View {
                     if store.section == .home && store.category == .eutvbPack {
                         packCoverBar
                     }
+                    if store.section == .home {
+                        zoneDiagBar
+                    }
                     if store.section == .favorite && store.hasFavStore {
                         favoriteFixBar
                     }
@@ -140,6 +147,9 @@ struct RootView: View {
         .sheet(item: $selected) { item in
             DetailCover(item: item)
                 .environmentObject(store)
+        }
+        .sheet(isPresented: $zoneDiagShown) {
+            ZoneDiagSheet(title: store.category.title, text: zoneDiagText)
         }
         // 设置页走全屏，不再用 iPad 的那种卡片弹层：
         // 卡片弹层带拖拽手势，老机器上拖到一半卡住就整页点不动。
@@ -559,6 +569,52 @@ struct RootView: View {
                                      .melissa, .jessi, .sophia, .ltxLadaPack, .local,
                                      .cloud115]
         return list
+    }
+
+    /// 每个专区都有的那一行「诊断」。
+    ///
+    /// 用户报「这一区不对」时，截图里只有片名和一行灰字，判定依据（目录 / 标签 /
+    /// 严格厂牌 / 查表结论）全在截图外，来回要猜好几轮。点一下把这一区的明细
+    /// 一次写出来，走系统分享直接发过来，不用再拍照。
+    private var zoneDiagBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "stethoscope")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(Theme.dim.opacity(0.8))
+            Text("这一区不对劲？")
+                .font(.system(size: 10.5))
+                .foregroundColor(Theme.dim.opacity(0.85))
+            Spacer(minLength: 6)
+            Button {
+                runZoneDiag()
+            } label: {
+                Text(zoneDiagBusy ? "正在算…" : "诊断")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.gold)
+            }
+            .buttonStyle(.plain)
+            .disabled(zoneDiagBusy)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.03))
+    }
+
+    /// 整库过一遍要几百毫秒：先让「正在算…」上屏，再算。
+    private func runZoneDiag() {
+        guard !zoneDiagBusy else { return }
+        zoneDiagBusy = true
+        let cat = store.category
+        let items = store.items
+        let favs = store.favorites
+        let shown = store.count(for: cat)
+        Task { @MainActor in
+            await Task.yield()
+            zoneDiagText = ZoneDiag.report(category: cat, items: items,
+                                           favorites: favs, shown: shown)
+            zoneDiagBusy = false
+            zoneDiagShown = true
+        }
     }
 
     /// 周更落地目录（「2026欧美TVB4K合集」）这一轮的读取情况。
