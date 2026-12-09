@@ -443,9 +443,13 @@ struct VideoItem: Identifiable, Hashable {
             for it in list {
                 if let m = snap.masks[it.id] { kept[it.id] = m }
             }
-            // 复用率不到四分之三就别用了：半张旧表看着「有」，其实缺一半，
-            // 缺的那部分还是要现算，不如干脆整库重来一遍干净。
-            if !list.isEmpty, kept.count * 4 >= list.count * 3 {
+            // 4.415：**只要有一部分对得上就复用**（以前要求四分之三）。
+            //
+            // 老注释说「半张表看着有、其实缺一半，不如整库重来干净」—— 干净是干净，
+            // 代价是用户两万多条从头再算一遍，那就是「打开卡死」。
+            // 复用是安全的：已有的条目跳过，缺的那些照常算，算完照样落盘。
+            // 有四分之一的旧结论能省下来，就值。
+            if !list.isEmpty, kept.count * 4 >= list.count {
                 masks = kept
                 reused = kept.count
                 // 复用的这部分立刻进表：两个分块之间用户切区，不该再去现算它们

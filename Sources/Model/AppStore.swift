@@ -2647,7 +2647,10 @@ final class AppStore: ObservableObject {
     var actressesInLibrary: [String] {
         guard section == .home else { return [] }
         var cnt: [String: Int] = [:]
-        for it in items where category.matches(it, favorites: favorites) {
+        // 4.415：用位图表（`inZone`，查表就是一次位与），不再每条现算 `category.matches`。
+        // 欧美TVB 那格的 matches 里要算严格厂牌（对官网总账逐场比），
+        // 这个筛选条每次重绘都跑一遍全库，是「点开一区先僵一下」的来源之一。
+        for it in items where it.inZone(category, favorites: favorites) {
             for a in (it.actressAll.isEmpty ? [it.actress] : it.actressAll) where !a.isEmpty {
                 cnt[a, default: 0] += 1
             }
@@ -2662,11 +2665,17 @@ final class AppStore: ObservableObject {
         let only4K = section == .home && category == .eutvb
         // 欧美TVB 用 strictStudio：筛选条上出现的每一家，点进去必须真有片
         let strict = section == .home && category == .eutvb
-        return VideoItem.studios.filter { name in
-            items.contains { it in
-                (strict ? it.strictStudio : it.studio) == name && (!only4K || it.is4KQuality)
-            }
+        // 4.415：**一次遍历，别拿每个厂牌各扫一遍全库。**
+        // 老写法是 `studios.filter { items.contains { … } }` —— 厂牌二三十个，
+        // 就是二三十遍两万多条的 `strictStudio`（走缓存也要过锁），主线程上几百毫秒起。
+        // 现在先扫一遍把出现的厂牌收进集合，最后只做一次集合过滤。
+        var present = Set<String>()
+        for it in items {
+            if only4K, !it.is4KQuality { continue }
+            let s = strict ? it.strictStudio : it.studio
+            if !s.isEmpty { present.insert(s) }
         }
+        return VideoItem.studios.filter { present.contains($0) }
     }
 
     var sectionTitle: String {
