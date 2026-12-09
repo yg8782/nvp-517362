@@ -2490,12 +2490,16 @@ final class AppStore: ObservableObject {
         keys.reserveCapacity(list.count)
         for it in list where keys[it.id] == nil { keys[it.id] = dateKey(it.date) }
         return list.sorted { a, b in
-            let ka = keys[a.id] ?? 0
-            let kb = keys[b.id] ?? 0
-            if ka != kb { return ka > kb }
+            // 4.404：MissAV 区按「最近更新」排 —— 站点 feed 的先后就是它上新/改动的顺序，
+            // 排在最前的是刚上来的。以前这里是「发行日期优先」，于是站上刚更新的老片
+            // 仍旧按它的发行日期沉到中间去，用户看到的永远是同一批旧片在最上面。
+            // feed 里没有的（站内现搜出来的老片、翻页带回来的）排在后面，内部再按发行日。
             let ra = rank[FreeSource.norm(a.code)] ?? Int.max
             let rb = rank[FreeSource.norm(b.code)] ?? Int.max
             if ra != rb { return ra < rb }
+            let ka = keys[a.id] ?? 0
+            let kb = keys[b.id] ?? 0
+            if ka != kb { return ka > kb }
             return a.code < b.code
         }
     }
