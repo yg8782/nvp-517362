@@ -1564,6 +1564,18 @@ final class AppStore: ObservableObject {
         // 官图在本机就直接给，没有就交给占位卡，后面那些路一条都不许走。
         if CoverStore.prefersVendorPoster(item) {
             if let v = CoverStore.shared.officialCover(for: item) { return v }
+            // 4.395：本机还没有官图时，**先按番号取镜像那张**再决定要不要放弃。
+            //
+            // 4.386 那道「只认官网原图」是一刀切：本机没有就直接 return nil，
+            // 后面所有兜底（站上封面 / 115 封面 / 截帧）一条都走不到。
+            // 结果是 115 库扫出来的那批（Jasna / LTX / LTXDA / 115 库）**连封面地址
+            // 都算不出来** —— 模拟器自检量到 Jasna 0/32、LTX 0/16、115 库 0/60，
+            // 用户看到的整区「没封面」就是这一条。
+            //
+            // 镜像那批是服务端按片单记的原始出处取回、过完图像指纹核对才铺上去的
+            // 高清官方图，不是二手修复图，所以在这一档放行它。
+            let mcode = CoverStore.mirrorCode(for: item)
+            if !mcode.isEmpty, let u = CoverMirror.byCodeURLs(mcode).first { return u }
             if CoverStore.officialOnly { return nil }
         }
         // 115 扫进来的条目（115 库 / 欧美TVB 中文合集 / 卡卡 / Lada·LTX 合集）本身没封面：
@@ -1616,21 +1628,6 @@ final class AppStore: ObservableObject {
         if CoverStore.prefersVendorPoster(item),
            let vendor = CoverStore.shared.officialCover(for: item) {
             return vendor
-        }
-        // 4.391：日本带番号、但片单里**没给封面地址**的那批 —— 115 库扫出来的、
-        // 以及片墙上还没配图的新片，`coverPath` 是空的。
-        //
-        // 以前这批一路走到最后 `VaultAPI.absolute("")` 拿到 nil：不是取图失败，
-        // 是**连地址都没算出来**。模拟器自检量到的「Jasna 0/32、LTX 0/16、115 库 0/60」
-        // 就是这一批 —— 用户看到的整区「没封面 / 待出」根子在这儿。
-        //
-        // 现在直接按番号取自家镜像那张高清官方图（服务端按原始出处取回、过完图像指纹
-        // 核对才铺上去的那批），地址立刻就有，不用等后台补图队列。
-        if item.coverPath.isEmpty, CoverStore.prefersVendorPoster(item) {
-            let code = CoverStore.mirrorCode(for: item)
-            if !code.isEmpty, let u = CoverMirror.byCodeURLs(code).first {
-                return u
-            }
         }
         // 站上自带的封面优先，别拿外站图把 javdb 原图顶掉。
         // 自家站的相对路径（/eu/ /jdb/ /msv/ /cnph/）改从图床取：路径一模一样、只换域名。
