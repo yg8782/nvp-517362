@@ -66,6 +66,8 @@ struct SettingsView: View {
     @State private var coverSnap = CoverSnapshot()
     /// 日系区是不是只用官网原图（默认开）
     @AppStorage("nv.cover.officialOnly") private var onlyOfficialCover = true
+    /// 新片一进库就自动去补封面（默认开）
+    @AppStorage("nv.cover.autonew") private var autoNewCover = true
     @State private var showPinSheet = false
     @State private var showShield = false
     @State private var showSubtitleLib = false
@@ -876,6 +878,22 @@ struct SettingsView: View {
                                 Text("\(coverSnap.installed) 张")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(Theme.gold)
+                            }
+
+                            Toggle(isOn: $autoNewCover) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("新片封面自动补")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(Theme.text)
+                                    Text("片单里新放上来的片子，一进库就自动去找官方封面，取到直接存进客户端（存在应用数据里，不会被系统清理），以后断网打开也还在。关掉就只在每天那一轮补。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Theme.dim.opacity(0.7))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .onChange(of: autoNewCover) { v in
+                                UserDefaults.standard.set(v, forKey: "nv.cover.autonew")
+                                if v { CoverStore.shared.claimAll(store.items) }
                             }
 
                             Toggle(isOn: $onlyOfficialCover) {

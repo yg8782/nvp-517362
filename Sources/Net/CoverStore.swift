@@ -33,6 +33,8 @@ final class CoverStore: ObservableObject {
     @Published private(set) var installed = 0
     /// 这一轮里有多少张是直接从自家站上拿到的
     @Published private(set) var siteHitCount = 0
+    /// 这次启动以来，有多少张是「新片一进库就自动去补」的（设置页显示用）
+    @Published private(set) var newPicked = 0
     /// 最近一条没补成的原因（设置页里显示，方便排查是哪一步没通）
     @Published private(set) var lastFail = ""
     /// 这一轮里有多少张是从视频里抓帧来的
@@ -445,9 +447,37 @@ final class CoverStore: ObservableObject {
         }
     }
 
+    /// 新片封面自动补（默认开）。
+    ///
+    /// 用户要的是「每次新放进来片子，封面能自己更新、下载到本地」。
+    /// 片单每天都会有人往站上放新片，这些条目在客户端里是**从没见过**的：
+    /// 既不在 hits（装过的）里，也不在 miss（试过没成）里。所以这里不按
+    /// 「每天一轮」等，只要一发现这种全新的条目就当场排队去取，取到直接落到
+    /// Application Support 目录（不会被系统清），下次断网打开也还在。
+    static var autoNewEnabled: Bool {
+        (UserDefaults.standard.object(forKey: "nv.cover.autonew") as? Bool) ?? true
+    }
+
     /// 每天补一次缺的、每周整批刷一遍。片单每次重建都会走一下，够用不了几毫秒。
     func sweepIfNeeded(_ list: [VideoItem]) {
         guard !list.isEmpty else { return }
+
+        // ① 新片（hits / miss 里都没有的）立刻补，不等每天那一轮
+        if CoverStore.autoNewEnabled {
+            var fresh = 0
+            for it in list {
+                let k = CoverStore.key(code: it.code, title: it.displayTitle)
+                guard !k.isEmpty, hits[k] == nil, miss[k] == nil,
+                      !queued.contains(k) else { continue }
+                claim(it)
+                fresh += 1
+                // 一次别放太多：刚装好那会儿整库都是「新」的，
+                // 一股脑塞几千条会把补图队列堵住，第一屏反而更慢出来。
+                if fresh >= 600 { break }
+            }
+            if fresh > 0 { newPicked += fresh }
+        }
+
         let now = Date().timeIntervalSince1970
         let lastDaily = UserDefaults.standard.double(forKey: sweepKey)
         let lastFull = UserDefaults.standard.double(forKey: fullKey)
