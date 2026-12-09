@@ -2714,7 +2714,6 @@ final class AppStore: ObservableObject {
         // 欧美TVB 只收 4K 时，某一家厂只有 1080 的片就别在筛选条上占一格——
         // 否则点进去一片空白，看着像「这家没资源」。别的区（欧美大厂 / 4K）照旧按全库算。
         // 4.421：这一区不再只收 4K（网盘里归到欧美的 1080 也进），筛选条别再把它们藏掉。
-        let only4K = false
         // 欧美TVB 用 strictStudio：筛选条上出现的每一家，点进去必须真有片
         let strict = section == .home && category == .eutvb
         // 4.415：**一次遍历，别拿每个厂牌各扫一遍全库。**
@@ -2723,7 +2722,6 @@ final class AppStore: ObservableObject {
         // 现在先扫一遍把出现的厂牌收进集合，最后只做一次集合过滤。
         var present = Set<String>()
         for it in items {
-            if only4K, !it.is4KQuality { continue }
             // 4.421：网盘里那批靠标签厂牌（总账没就绪时 strictStudio 一定是空），
             // 所以先看标签，再退回严格口径 —— 两边都认，筛选条才不会空。
             let s = strict ? (it.studio.isEmpty ? it.strictStudio : it.studio) : it.studio
