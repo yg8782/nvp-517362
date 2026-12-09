@@ -673,7 +673,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— ① 115 库改成按「目录 → 分区」扫：只扫对得上分区的那几个文件夹，国产 / 云下载 / 字幕文件夹这些没有分区的目录一律不扫（以前它们整块被当成日本无码收进来，国产 3107 + 其它 14766 就是这么来的），「115 库」顶上那行会写清这轮扫了哪几个、各自喂给哪一格 ② LTXDA 合集里的片改成逐条判 LTX / Lada，Lada 那批也会进 Jasna 区 ③ 每个专区多一行「这一区不对劲？诊断」，点一下把这一区的明细生成出来，直接分享发过来")
+            Text("已更新到 \(AppBuildStamp.short) —— ① 115 库按「目录 → 分区」扫：只扫对得上分区的那几个文件夹，国产 / 云下载 / 字幕文件夹这些没有分区的目录一律不扫；顶上那行写清这轮扫了哪几个、各自喂给哪一格 ② LTXDA 合集逐条判 LTX / Lada，Lada 那批也会进 Jasna 区 ③ 每个专区多一行「这一区不对劲？诊断」，点一下把这一区明细生成出来，直接分享发我 ④ 这版再修开机预热：阶段二不再给日系和中文原盘白跑欧美总账，开机等的时间明显短了")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)
