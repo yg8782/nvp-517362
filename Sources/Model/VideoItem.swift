@@ -240,6 +240,12 @@ struct VideoItem: Identifiable, Hashable {
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
     func inZone(_ c: VaultCategory, favorites: Set<String>) -> Bool {
         if c == .favorite { return favorites.contains(id) }
+        // 4.397：中文合集永远不进「欧美TVB」区 —— 这一条**不看位图表**。
+        //
+        // 4.396 只改了 matches，可老用户盘上那份位图表是 4.3xx 建的，
+        // 「历年欧美TVB4K中文合集」里那几百条带着 eutvb 那一位，装上新版照样命中查表那条路
+        // → 用户看到的就是「改了，还是老样子」。判定规则和缓存对不上，就必须在消费这一位时兜住。
+        if c == .eutvb, tags.contains(VideoItem.eutvbPackTag) { return false }
         Self.maskLock.lock()
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
@@ -305,14 +311,17 @@ struct VideoItem: Identifiable, Hashable {
     /// 这一条属于哪些专区（位图）。缓存里有就直接给；没有就算一次全量并写回。
     /// 分类面板要的是**所有**专区的数量，一次算全量比「每个区各遍历一遍库」便宜得多。
     func zoneMask(_ favorites: Set<String>) -> UInt64 {
+        // 4.397：老位图表里中文合集还带着 eutvb 位，计数面板会多算 —— 这里跟着摘掉。
+        let pack = tags.contains(VideoItem.eutvbPackTag)
         Self.maskLock.lock()
         let cached = Self.maskCache[id]
         Self.maskLock.unlock()
         if let m = cached {
             // 表是总账就绪前建的那一轮：只缺「欧美TVB」这一位，补这一位就行，
             // 别为了它把 13 个区全重算（那是计数面板 2.2 秒的来源）。
-            if Self.maskHasCatalog || !VixenGroupCatalog.shared.ready { return m }
-            var v = m
+            let base = pack ? (m & ~VaultCategory.eutvb.bit) : m
+            if Self.maskHasCatalog || !VixenGroupCatalog.shared.ready { return base }
+            var v = base
             if VaultCategory.eutvb.matches(self, favorites: favorites) {
                 v |= VaultCategory.eutvb.bit
             }

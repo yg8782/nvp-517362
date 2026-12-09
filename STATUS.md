@@ -3925,3 +3925,10 @@ Jasna      框 1.487 · 图 1.487 · 平均裁 0% · 整张不裁 32/32
   不是用户片库里的真条目，所以不敢按它改判据。要在真机上看到这一格的真实条目再定。
 - 那 383 张封面仍然「封面待出」（数据源没有 / 图上不印番号认不出）。
   试过 r18.dev 按原番号反查：本机出口被限速（首个请求 200、之后 403/超时），这条没走通。
+
+## 4.396.0 (447) — 2026-12-09
+- 欧美TVB 区串「中文合集」根因：115 里「历年欧美TVB4K中文合集」目录名同时带 tvb+4k，被 isWeeklyFolder 宽判成周更落地目录 → 整块打上「欧美TVB·周更」标 → 全灌进欧美TVB 区。
+- 修：`CloudLibrary.isWeeklyFolder` 先排除 isEutvbPack / 含「中文」「中字」的目录；`buildVideoItems` 兜底：带 eutvbPackTag 的条目摘掉 weeklyTag；`VideoItem.matches(.eutvb)` 把合集排除放到 weeklyTag 之前。
+- 改名：网盘里改过名的条目，标题/番号/分辨率跟着盘上新名字走（`mergeZones` 里 renamed → 更新 title/code/res/size），并用新增的 `CoverStore.forget(code:title:)` 作废旧键的封面索引，卡上不再挂改名前那张图。
+- `Cloud115.findFolders` 名字比对加容错（压成只剩字母数字再比），周更存放目录带括号/空格/大小写不同也能认出来。
+- 出厂：Setup 无需，ipa 37MB（v4.396.0-447），模拟器自检通过。
