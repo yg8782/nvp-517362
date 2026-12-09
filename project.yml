@@ -154,7 +154,6 @@ targets:
       # 装机即有图，断网也在，不再靠任何外部站。
       - path: Resources/covers
         type: folder
-      - path: Resources/covers_low.json
       - path: Resources/vixen-group.json
       - path: Resources/fonts
         type: folder
