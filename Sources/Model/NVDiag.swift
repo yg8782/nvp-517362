@@ -129,6 +129,14 @@ enum NVLayoutProbe {
             // 平均 0.884（官网竖版主图那一档），2:3 框把它左右各切掉一截，
             // 421 报告里「平均裁掉 25% · 裁超 20% 的 15 张」就是这条。
             return VGScene.portraitAspect
+        case .sophia:
+            // 4.400：Sophia 那一格走的是独立视图（SophiaSpecialView.card），
+            // 卡框写死 16:9 横框 + tallFit —— 她的片封面就是 115 那条 16:9 的画面，
+            // 本来整张铺满、一个像素都不裁。
+            // 探针以前按 default 的 2:3 去比，于是 4.399 的自检报
+            // 「Sophia 框 0.667 · 图平均 1.486 · 平均裁掉 55%」——
+            // 那是拿尺子量错了地方，不是屏幕上真被裁。
+            return 16.0 / 9.0
         default:
             return 2.0 / 3.0
         }
