@@ -1060,6 +1060,16 @@ struct VideoItem: Identifiable, Hashable {
             // 并且「主线程已经卡过一次」时再多让 200ms —— 慢一点没关系，别让人觉得卡死。
             let chunk = 160
             var i = 0
+            // 4.418：这一轮有没有被「新的片单重建」顶掉。
+            //
+            // 顶掉这件事本身没错，错的是**顶掉的时机**：自检和真机上都出现过
+            // 「最后一块刚算完、片单正好又重建一次」——循环里的 current 检查一 false，
+            // 整轮 return，`maskComplete` 没置位。可表其实已经是一个字都不缺的全表。
+            // 后果有两个，正是最近几版报告里那两条红字：
+            //   · 自检永远判「位图表没建全」，界面每切一次区都走逐条现算的兜底（卡）
+            //   · 阶段二（厂牌）在 return 之后根本没被调用 → 「阶段一结束后没人接着跑」
+            // 现在把「跑完全部条目」和「这一轮还算不算数」分开：跑完了就照常收尾。
+            var superseded = false
             while i < list.count {
                 // 4.372/422：这一段**不再看 HeavyGuard.aborted**。
                 //
@@ -1068,7 +1078,7 @@ struct VideoItem: Identifiable, Hashable {
                 // 421 的 Jasna 4.9 秒、9341ms 卡顿，一半是这个死循环。
                 // 现在只有「这一轮被新一轮顶掉」才退出；GC 压力靠 .background + 每块歇
                 // 一口气来控制，不再整段自杀。
-                if !Self.warmIsCurrent(token) { return }
+                if !Self.warmIsCurrent(token) { superseded = true; break }
                 let end = min(i + chunk, list.count)
                 var part: [String: UInt64] = [:]
                 part.reserveCapacity(end - i)
@@ -1109,7 +1119,7 @@ struct VideoItem: Identifiable, Hashable {
                 if !stillCurrent { return }
                 i = end
                 // 4.415：定期落一份，别等整库跑完 —— 中途被收掉也能续。
-                if i % (chunk * 8) == 0 {
+                if i % (chunk * 4) == 0 {
                     // 4.416：这一轮没算「欧美TVB」那一位，落盘时一律记成「总账没就绪」，
                     // 否则下次开机读回来会被当成齐的，那一区永远空着。
                     Self.savePartial(list, catalogReady: false)
@@ -1117,10 +1127,12 @@ struct VideoItem: Identifiable, Hashable {
                 // 后台跑到哪了：卡顿探针醒来时报告里能写出「此时后台：预热·位图表 12000/24745」
                 NVStage.background("预热·位图表 \(i)/\(list.count)")
                 if i < list.count {
-                    Thread.sleep(forTimeInterval: HeavyGuard.aborted ? 0.2 : 0.035)
+                    Thread.sleep(forTimeInterval: HeavyGuard.aborted ? 0.2 : 0.045)
                 }
             }
-            guard Self.warmIsCurrent(token) else { return }
+            // 4.418：全部条目都算过了，就按「表是全的」收尾 —— 见循环上方 `superseded` 那段。
+            let finishedAll = i >= list.count
+            if superseded, !finishedAll { return }
             Self.factsWarmed = true
             // 4.416：这一轮**没有**算「欧美TVB」那一位，所以「已按总账补齐」这个旗子必须放下来，
             // 由 `patchEutvbInBackground` 补完再翻。不这么做的话，新片单进来一轮之后
@@ -1161,7 +1173,14 @@ struct VideoItem: Identifiable, Hashable {
             // 4.372/422：厂牌 / 欧美场景排在这儿 —— 它慢，但慢了只影响欧美区那一步去重，
             // 不影响「切区能不能查表」。以前它挤在阶段一里，位图表早建完了却迟迟不报完成，
             // 报告里就是「位图表 24740/24745 建全了、但预热没跑完」这种自相矛盾的行。
-            Self.warmStudios(list, token: token, catalogReady: catalogReady)
+            // 4.418：这一轮如果是「跑完了但片单刚好重建」，token 已经作废，阶段二要用
+            // 当前这一轮的 token 点火 —— 否则它一进循环就被判「被顶掉」、一步不跑，
+            // 报告里又变成「阶段二没起来」。新一轮已经在跑阶段二时就不重复点火。
+            if Self.warmIsCurrent(token) {
+                Self.warmStudios(list, token: token, catalogReady: catalogReady)
+            } else if !Self.warmStudiosRunning {
+                Self.warmStudios(list, token: Self.warmToken, catalogReady: catalogReady)
+            }
             // 4.416：这一轮故意没算「欧美TVB」那一位（它太贵，会把主线程饿死）。
             // 收尾后立刻排上补位任务 —— 注意要等 `warmInFlight` 这个 defer 跑完再叫。
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {

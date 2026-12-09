@@ -159,7 +159,16 @@ final class NVSelfCheck: ObservableObject {
             var sawWarm = false
             var idle = 0
             var waitNote = ""
-            while waited < 180 {            // 最多 45 秒
+            // 4.418：等多久跟着片单条数走。
+            //
+            // 以前固定 45 秒。脱敏样本 1432 条在模拟器上要 46 秒左右才建完，
+            // 于是**每一轮**都差那么一两秒、报告里永远写「等满 45 秒还没备齐」，
+            // 而位图表其实下一秒就全了 —— 这条红字把人往「预热有 bug」上带了好几版。
+            // 现在：起等 45 秒，条数多就按比例放宽（最多 120 秒）。
+            let waitTicks = min(480, max(180, store.items.count / 8))
+            var lastRows = 0
+            var grewTicks = 0
+            while waited < waitTicks {
                 if VideoItem.warmInFlight || VideoItem.warmStudiosRunning { sawWarm = true; idle = 0 }
                 // 4.377/427：判据从 `warmAllDone` 换成 `warmStudiosSettled`。
                 // 前者只有「阶段二正常跑完」才置 true；阶段二被顶掉 / 被拉闸就永远是 false，
@@ -178,10 +187,21 @@ final class NVSelfCheck: ObservableObject {
                         break
                     }
                 }
+                // 4.418：表还在长，就别判「停了」——判据是「有没有在推进」，不是「秒表到没到」。
+                let rowsNow = VideoItem.maskStats.rows
+                if rowsNow > lastRows { lastRows = rowsNow; grewTicks = waited }
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 waited += 1
             }
-            if waited >= 180 { waitNote = "等满 45 秒还没备齐" }
+            if waited >= waitTicks {
+                let secs = Int(Double(waitTicks) * 0.25)
+                let rows = VideoItem.maskStats.rows
+                if grewTicks >= waited - 8, rows > 0 {
+                    waitNote = "预热还在推进（\(rows)/\(store.items.count) 条，等满 \(secs) 秒）"
+                } else {
+                    waitNote = "等满 \(secs) 秒还没备齐（表停在 \(rows)/\(store.items.count) 条）"
+                }
+            }
             let tableMS = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000
             // 4.378/428：426 那次我是「永远顶着警告」，427 改成了「有结论就不警告」——
             // 两版都不对。427 里阶段二是被 HeavyGuard 拉闸停掉的，`settled` 是 true，
