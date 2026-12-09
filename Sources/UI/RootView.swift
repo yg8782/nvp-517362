@@ -673,7 +673,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— 这一版修的是「装了跟没装一样」：① 磁力库改成用本机自己抓当天的新帖（站上那份是机房抓的，那家论坛挡机房，所以它永远停在同一天；抓了几条、为什么没抓到，都写在磁力库头栏）② 点封面打不开的问题修了 —— 卡片那圈描边把整块封面的点击吃掉了，只有点标题才进得去 ③ 欧美演员那两格不再收日本片（115 是按文件夹名打的演员标，文件夹里混进日本片就会顶着她的名字出现在那一格）④ XXXClub 补片结果现在写在「欧美TVB」上面那行，跑没跑、卡在哪一步都看得见")
+            Text("已更新到 \(AppBuildStamp.short) —— ① 115 库改成按「目录 → 分区」扫：只扫对得上分区的那几个文件夹，国产 / 云下载 / 字幕文件夹这些没有分区的目录一律不扫（以前它们整块被当成日本无码收进来，国产 3107 + 其它 14766 就是这么来的），「115 库」顶上那行会写清这轮扫了哪几个、各自喂给哪一格 ② LTXDA 合集里的片改成逐条判 LTX / Lada，Lada 那批也会进 Jasna 区 ③ 每个专区多一行「这一区不对劲？诊断」，点一下把这一区的明细生成出来，直接分享发过来")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)

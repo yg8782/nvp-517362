@@ -3494,9 +3494,11 @@ private struct CloudLibraryLiveCounts: View {
     let mountText: String
     @State private var tick = 0
 
+    // 国产 / 其它无码破解这两格已经不显示了，4.410 起也不再扫（没有对应分区），
+    // 所以这一行只列真在用的几格 —— 数字多少就是主屏能看到的多少
     private static let zones = ["115·Lada", "115·LTX", "115·4K无码",
-                                "115·无码破解", "115·欧美",
-                                "115·卡卡中文字幕", "国产"]
+                                "115·欧美", "115·卡卡中文字幕",
+                                "115·LTX&LADA合集", "115·欧美TVB中文合集"]
 
     var body: some View {
         // 让 tick 成为本视图的依赖
@@ -3512,10 +3514,20 @@ private struct CloudLibraryLiveCounts: View {
                 .lineLimit(1)
             if !busy && libCount > 0 {
                 let z = CloudLibrary.shared.counts(for: Self.zones)
-                Text("Jasna \(z["115·Lada"] ?? 0) · LTX \(z["115·LTX"] ?? 0) · 4K \(z["115·4K无码"] ?? 0) · 欧美 \(z["115·欧美"] ?? 0) · 卡卡中字 \(z["115·卡卡中文字幕"] ?? 0) · 国产 \(z["国产"] ?? 0) · 其它 \(z["115·无码破解"] ?? 0) · \(mountText)")
+                Text("Jasna \(z["115·Lada"] ?? 0) · LTX \(z["115·LTX"] ?? 0) · 4K \(z["115·4K无码"] ?? 0) · 欧美 \(z["115·欧美"] ?? 0) · 卡卡中字 \(z["115·卡卡中文字幕"] ?? 0) · 合集 \(z["115·LTX&LADA合集"] ?? 0) · TVB中文合集 \(z["115·欧美TVB中文合集"] ?? 0) · \(mountText)")
                     .font(.system(size: 10))
                     .foregroundColor(Theme.gold.opacity(0.8))
                     .lineLimit(1)
+            }
+            // 扫描范围：这一轮扫了哪几个目录、各自喂给哪一格、哪几个没扫（没有对应分区）。
+            // 用户问「115 库怎么没有那个文件夹的片」时，这一行就是答案。
+            let scope = CloudLibrary.shared.scanScopeNote
+            if !busy && !scope.isEmpty {
+                Text(scope)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(Theme.dim.opacity(0.8))
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .task {

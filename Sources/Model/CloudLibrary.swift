@@ -645,24 +645,88 @@ final class CloudLibrary {
     ///
     /// 国产单独认一条路：以前这里把它当「不收」直接扔了，
     /// 国产专区永远拿不到任何条目（标签里根本没有「国产」这两个字）。
-    static func sourceOf(_ name: String) -> String? {
-        let s = name.lowercased()
+    /// 一个网盘目录 → 主屏上的一个分区。
+    ///
+    /// 4.410：用户的口径是「115 库扫的每个目录都得对应一个分区」。
+    /// 以前是「名字能认出什么就算什么，认不出的整块当日本无码」，
+    /// 于是「国产原版 TS」「G」「云下载」这些**没有分区**的目录也被整块扫进来
+    /// （他机器上是 国产 3107 + 其它 14766），115 库里一半是这些永远没地方显示的条目，
+    /// 顺带还多打几百次 115 接口、多占几十分钟扫描。
+    ///
+    /// 现在只有这张表里的目录会被扫；表里没有的目录一律不扫。
+    /// `src` 是给「按来源归区」用的；合集目录（LTX 与 LADA 混放）用 `mixSrc`，逐条判。
+    struct FolderPlan {
+        let cat: String     // 内部归类键（115·LTX / 115·LTX&LADA合集 …）
+        let src: String     // LTX / Lada / 欧美 / mixSrc
+        let zone: String    // 主屏那一格叫什么（给人看，诊断和状态行里用）
+    }
+
+    /// 合集目录（LTX 与 LADA 混放）：来源按每一条自己的名字判
+    static let mixSrc = "MIX"
+
+    /// 目录名 → 分区。顺序就是优先级，合集要排在 LTX 前面
+    /// （「LTXDA 合集」里带 ltx，先判 ltx 的话整块会被当成 LTX 区）。
+    static func plan(for folder: String) -> FolderPlan? {
+        let f = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !f.isEmpty else { return nil }
+        let s = f.lowercased()
+        // 卡卡 / 欧美TVB 中文合集 / LTXDA 合集：整块目录镜像成一格
+        if isKakaSeries(f) {
+            return FolderPlan(cat: kakaCat, src: "欧美", zone: "卡卡欧美中文字幕")
+        }
+        if isEutvbPack(f) {
+            return FolderPlan(cat: eutvbPackCat, src: "欧美", zone: "欧美TVB 中文合集")
+        }
+        if isLtxLadaPack(f) {
+            return FolderPlan(cat: packCat, src: mixSrc, zone: "LTXDA 合集")
+        }
+        // 周更落地目录（2026欧美TVB4K合集）：喂「欧美TVB」那一格
+        if isWeeklyFolder(f) {
+            return FolderPlan(cat: "115·欧美", src: "欧美", zone: "欧美TVB")
+        }
+        // 索菲娅本人的目录：她的片归欧美那一路，专区自己按名字认
+        if isSophiaFolder(f) {
+            return FolderPlan(cat: "115·欧美", src: "欧美", zone: "Sophia Locke")
+        }
         // 「有码破解合集」是 LTX 那批（原来有码、被破解成无码），不能当有码丢掉
-        if s.contains("有码破解") { return "LTX" }
-        // 国产要在「有码/无码」之前判：这类目录名常写成「国产无码」「国产原版」，
-        // 放后面会被当成别的来源或者被丢掉
-        if s.contains("国产") || s.contains("大陆") || s.contains("国内") { return "国产" }
-        if s.contains("有码") { return nil }
-        if s.contains("欧美") { return nil }
+        if s.contains("有码破解") {
+            return FolderPlan(cat: "115·LTX", src: "LTX", zone: "LTX 无码破解")
+        }
         // 只有一个 LTX：名字里带 ltx 的才是。以前把 jasna 也塞进 LTX，
         // 结果 Jasna 那批被算进了 LTX 专区。
-        if s.contains("ltx") { return "LTX" }
+        if s.contains("ltx") {
+            return FolderPlan(cat: "115·LTX", src: "LTX", zone: "LTX 无码破解")
+        }
         // Jasna / Lada 都是非 LTX 那一路的破解组，归同一个池子（主屏统一进 Jasna 区）
-        if s.contains("jasna") || s.contains("jansa") || s.contains("lada") { return "Lada" }
-        if s.contains("4k无码") || s.contains("4k 无码") || s.contains("4k破解") || s.contains("无码4k") { return "4K无码" }
-        // 只认 LTX / Jasna(Lada) 这两路破解。FC2、日本无码、无码流出这些不属于这两路，
-        // 有码的更不用说，一律不收——网盘里混进来的原档有码片就是靠这句挡在外面的。
+        if s.contains("jasna") || s.contains("jansa") || s.contains("lada") {
+            return FolderPlan(cat: "115·Lada", src: "Lada", zone: "Jasna 无码破解")
+        }
+        if s.contains("4k无码") || s.contains("4k 无码") || s.contains("4k破解") || s.contains("无码4k") {
+            return FolderPlan(cat: "115·4K无码", src: "日本无码", zone: "4K 无码")
+        }
+        // 欧美目录（`欧美系列4K…` / `欧美4K中文`）：喂「欧美TVB」那一格
+        if WesternScene.westernFolder(f) {
+            return FolderPlan(cat: "115·欧美", src: "欧美", zone: "欧美TVB")
+        }
+        // 名字里带「国产 / 大陆 / 国内」的目录：首页早把国产那一格撤了，
+        // 扫进来没有任何地方显示（以前就是这一条，让他 115 库里堆了三千多条国产）。
+        // 和「认不出的目录」一样处理：不扫。
         return nil
+    }
+
+    static func sourceOf(_ name: String) -> String? {
+        // 以 plan 为准：那张表是「目录 → 分区」的唯一口径
+        return plan(for: name)?.src
+    }
+
+    /// 合集目录里**这一条**是哪一路：文件名和它所在的子目录一起看。
+    /// lada / jasna → Lada（主屏 Jasna 区）；ltx → LTX；两个都没有就按 LTX
+    /// （那个目录本身叫「LTX与LADA…」，排在前面的是 LTX）。
+    static func packItemSrc(fileName: String, folder: String) -> String {
+        let s = (fileName + " " + folder).lowercased()
+        if s.contains("lada") || s.contains("jasna") || s.contains("jansa") { return "Lada" }
+        if s.contains("ltx") { return "LTX" }
+        return "LTX"
     }
 
     /// 「电报卡卡欧美中文字幕视频」这一类目录：115 里那一格专区专属的来源。
@@ -859,6 +923,39 @@ final class CloudLibrary {
 
     var weeklyScanNote: String {
         UserDefaults.standard.string(forKey: CloudLibrary.weeklyNoteKey) ?? ""
+    }
+
+    // MARK: - 扫描范围（目录 → 分区）
+
+    /// 上一轮到底扫了哪几个目录、各自喂给哪一格、哪些目录没扫（没有对应分区）。
+    /// 用户问「为什么 115 库里没有那个文件夹的片」时，这一行直接给答案。
+    static let scanScopeKey = "nv.115.scanScope.v1"
+
+    /// 上一轮清掉多少条「不属于任何分区」的老条目
+    static let prunedKey = "nv.115.pruned.v1"
+
+    var scanScopeNote: String {
+        UserDefaults.standard.string(forKey: CloudLibrary.scanScopeKey) ?? ""
+    }
+
+    /// 记下这一轮的扫描范围。`scanned` 是（目录名, 分区名），`skipped` 是没有对应分区的目录名。
+    static func saveScanScope(scanned: [(String, String)], skipped: [String]) {
+        var parts: [String] = []
+        if scanned.isEmpty {
+            parts.append("这一轮没有可扫的目录")
+        } else {
+            let list = scanned.prefix(8).map { pair -> String in
+                pair.1.isEmpty ? pair.0 : "\(pair.0) → \(pair.1)"
+            }
+            parts.append("扫了 \(scanned.count) 个目录：" + list.joined(separator: " · ")
+                         + (scanned.count > 8 ? " …" : ""))
+        }
+        if !skipped.isEmpty {
+            parts.append("没扫 \(skipped.count) 个（没有对应分区）："
+                         + skipped.prefix(6).joined(separator: "、")
+                         + (skipped.count > 6 ? " …" : ""))
+        }
+        UserDefaults.standard.set(parts.joined(separator: " ｜ "), forKey: scanScopeKey)
     }
 
     var packScanNote: String {
@@ -1354,17 +1451,43 @@ final class CloudLibrary {
         // 注意不能用 collected —— 那是「库里已有的 + 新扫到的」，网盘里删了的也还在里面。
         var seenIDs = Set<String>()
         var hadFailure = false
+        // 这一轮有没有被「批活闸」中途掐掉：掐掉的那轮不能拿来清老库
+        var aborted = false
 
-        // 扫哪些目录：你在 App 里挂了哪些就扫哪些；
-        // 一个都没挂的时候，才按库里常见的目录名自动认（Lada / LTX / 4K无码…）。
+        // 扫哪些目录（4.410 重写）：**只扫「目录 → 分区」表里认得出的目录**。
+        //
+        // 用户的口径：115 库扫描的文件夹应该对应各分区的文件夹名下的资源。
+        // 以前是「认得出名字的算一类，认不出的整块当日本无码」——
+        // 于是「国产原版 TS」「G」「云下载」这些没有分区的目录也被整块扫进来
+        // （他机器上：国产 3107 + 其它 14766），115 库里一半是永远没地方显示的条目，
+        // 还白打了几百次 115 接口。现在表里没有的目录一律不扫，只记一笔「跳过了」。
         var targets: [(cid: String, name: String, src: String)] = []
+        // 这一轮没扫的目录（没有对应分区），状态行里照实写出来，不闷着
+        var skippedFolders: [String] = []
         if !mounts.isEmpty {
             for m in mounts {
-                let src = m.src.isEmpty
-                    ? (CloudLibrary.sourceOf(m.name)
-                        ?? (WesternScene.westernFolder(m.name) ? "欧美" : "日本无码"))
-                    : m.src
-                targets.append((m.cid, m.name, src))
+                if let p = CloudLibrary.plan(for: m.name) {
+                    targets.append((m.cid, m.name, p.src))
+                    continue
+                }
+                // 挂的是一个「大类」目录（名字对不上任何分区）：只看它下面一层，
+                // 子目录里对得上分区的才扫。以前这里整块当日本无码收 ——
+                // 那 14766 条「其它」就是这么来的。
+                if let listed = try? await Cloud115.shared.listFolder(cid: m.cid) {
+                    var hits = 0
+                    for sub in listed.folders {
+                        guard let p = CloudLibrary.plan(for: sub.name) else { continue }
+                        if !targets.contains(where: { $0.cid == sub.pickcode }) {
+                            targets.append((sub.pickcode, sub.name, p.src))
+                        }
+                        hits += 1
+                    }
+                    if hits == 0 { skippedFolders.append(m.name) }
+                } else {
+                    // 列不出来 ≠ 这个目录不存在：这一轮不能拿去对账
+                    hadFailure = true
+                    skippedFolders.append(m.name)
+                }
             }
         }
 
@@ -1374,7 +1497,7 @@ final class CloudLibrary {
         // 超时或被挡 ——「卡卡」「LTXDA 合集」这两个最后的探测就静默失败，
         // 界面上却写成「没找到那个文件夹（可能改名或挪了位置）」。
         // 用户看到的是假消息，真正的毛病是自己把自己限流了。
-        // 声明放在 do 外面：后面那两条自查记录要拿它区分「根目录没列出来」和「真没这个名字」。
+        // 声明放在 do 外面：后面那几条自查记录要拿它区分「根目录没列出来」和「真没这个名字」。
         var rootFolders: [CloudFile]? = nil
         var rootFail = ""
         // 周更目录真的找不到时，退回「下载落地目录」兜底扫的那几个 cid。
@@ -1400,84 +1523,31 @@ final class CloudLibrary {
                 // 诊断日志里留一份根目录清单：万一哪天真改名了，能直接看出现在叫什么
                 NVTrace.note("root-list · 115 根目录 \(rootFolders.count) 个文件夹："
                              + rootFolders.map(\.name).joined(separator: " / "))
+                // 根目录里每个目录按表认：认得出就扫（对到它那一格），认不出的不扫
+                for f in rootFolders {
+                    if let p = CloudLibrary.plan(for: f.name) {
+                        if !targets.contains(where: { $0.cid == f.pickcode }) {
+                            targets.append((f.pickcode, f.name, p.src))
+                        }
+                    } else {
+                        skippedFolders.append(f.name)
+                    }
+                }
             } else {
                 // 根目录没列出来：不能说「文件夹没了」，这一轮也不能拿去对账
                 hadFailure = true
                 NVTrace.note("root-list-fail · 115 根目录没列出来：\(rootFail)")
-            }
-
-            if targets.isEmpty {
-                guard let rootFolders else {
+                if mounts.isEmpty {
                     progressText = "115 根目录这次没列出来（网络或被挡），稍后会自动再试"
                     save()
                     return 0
                 }
-                for f in rootFolders {
-                    if let src = CloudLibrary.sourceOf(f.name) {
-                        targets.append((f.pickcode, f.name, src))
-                    } else if WesternScene.westernFolder(f.name) {
-                        // 根目录里的欧美文件夹（`欧美系列4K …` / `欧美4K中文`）也收：
-                        // 欧美区要装下 115 里这批片，不扫就等于没有
-                        targets.append((f.pickcode, f.name, "欧美"))
-                    }
-                }
-                if targets.isEmpty {
-                    progressText = "115 根目录里没认出常见分类，去「挂载目录」自己挑要扫的文件夹"
-                    save()
-                    return 0
-                }
-            } else if !targets.contains(where: { $0.src == "国产" }) {
-                // 挂了别的目录、没挂国产的：根目录里要是有国产文件夹，顺手补扫一遍，
-                // 不然国产专区永远空着，还得你自己想到去挂它
-                if let rootList = rootFolders {
-                    for f in rootList where CloudLibrary.sourceOf(f.name) == "国产" {
-                        if !targets.contains(where: { $0.cid == f.pickcode }) {
-                            targets.append((f.pickcode, f.name, "国产"))
-                        }
-                    }
-                }
-            }
-            // 欧美文件夹同样补一遍：挂在别的目录上的人，欧美区也不该是空的
-            if !targets.contains(where: { $0.src == "欧美" }),
-               let rootList = rootFolders {
-                for f in rootList where WesternScene.westernFolder(f.name) {
-                    if !targets.contains(where: { $0.cid == f.pickcode }) {
-                        targets.append((f.pickcode, f.name, "欧美"))
-                    }
-                }
-            }
-            // 「电报卡卡欧美中文字幕视频」那个文件夹：根目录里有就必须扫，
-            // 不管上面挂没挂别的欧美目录——这一格的片只从它来
-            if let rootList = rootFolders {
-                for f in rootList where CloudLibrary.isKakaSeries(f.name) {
-                    if !targets.contains(where: { $0.cid == f.pickcode }) {
-                        targets.append((f.pickcode, f.name, "欧美"))
-                    }
-                }
             }
 
-            // 「历年欧美TVB 4K 中文合集」那个文件夹：跟卡卡一样，网盘里有就必须扫，
-            // 不管上面挂了哪些目录——这一格的片只从它来。
-            if let rootList = rootFolders {
-                for f in rootList where CloudLibrary.isEutvbPack(f.name) {
-                    if !targets.contains(where: { $0.cid == f.pickcode }) {
-                        targets.append((f.pickcode, f.name, "欧美"))
-                    }
-                }
-            }
+            // 卡卡 / 欧美TVB 中文合集 / LTXDA 合集这几个「整块镜像成一格」的目录，
+            // 4.410 起不再单独补：它们都在 plan(for:) 那张表里，
+            // 根目录和挂载目录的子层都已经按表认过一遍，认到就扫，重复一次只是白打接口。
 
-            // 「LTXDA 合集 / LTX&LADA 合集」那个文件夹：同理，根目录里有就必须扫。
-            // 以前只在「挂了目录」的时候才碰得到它；一个目录都没挂时会走
-            // `sourceOf(名字)` 那一条，而 "LTXDA" 会被认成 LTX —— 目录扫进来了，
-            // 片却全归到「LTX 无码破解」，「LTXDA 合集」那一格一直是空的。
-            if let rootList = rootFolders {
-                for f in rootList where CloudLibrary.isLtxLadaPack(f.name) {
-                    if !targets.contains(where: { $0.cid == f.pickcode }) {
-                        targets.append((f.pickcode, f.name,
-                                        CloudLibrary.sourceOf(f.name) ?? "LTX"))
-                    }
-                }
-            }
             // 「2026欧美TVB4K合集」这类**周更落地下载目录**：按用户要求必须读到。
             //
             // 以前只靠 `westernFolder(名字)` 顺带认出来（名字里带「欧美」就算），
@@ -1620,12 +1690,27 @@ final class CloudLibrary {
                 }
             }
 
+            // 一个能扫的目录都没有：别装作扫过了，照实说清楚没扫的是哪几个
+            if targets.isEmpty {
+                CloudLibrary.saveScanScope(scanned: [], skipped: skippedFolders)
+                progressText = "115 里没有对应分区的目录，这一轮没扫"
+                    + (skippedFolders.isEmpty ? ""
+                       : "（没扫：" + skippedFolders.prefix(6).joined(separator: "、") + "）")
+                save()
+                return 0
+            }
+            // 这一轮扫了哪些目录、各自喂给哪一格，记下来给「115 库」顶上那行用
+            CloudLibrary.saveScanScope(
+                scanned: targets.map { ($0.name, CloudLibrary.plan(for: $0.name)?.zone ?? "") },
+                skipped: skippedFolders)
+
             for t in targets {
                 // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
                 // 这个类是 @MainActor 的，扫的时候每一部片的标题清洗 / 认番号都占着主线程；
                 // 停下来最多是这一轮少发现几部新片，下次进「115 库」手动同步一样能补上。
                 if HeavyGuard.aborted {
                     NVTrace.note("scan-abort · 批活闸已拉，这一轮不再扫「\(t.name)」")
+                    aborted = true
                     break
                 }
                 progressText = "正在扫「\(t.name)」…"
@@ -1729,6 +1814,19 @@ final class CloudLibrary {
                             collected[file.pickcode] = v
                             touched += 1
                         }
+                        // 合集里每一条的 LTX / Lada 归属也要跟着重算：
+                        // 4.410 以前整块目录记成 LTX，老的 Lada 那批不重算就永远进不了 Jasna 区
+                        if packFolder {
+                            let want = CloudLibrary.packItemSrc(fileName: file.name, folder: folderName)
+                            if let cur = collected[file.pickcode], cur.src != want {
+                                var v = cur
+                                v.src = want
+                                v.cat = CloudLibrary.packCat
+                                v.folder = t.name
+                                collected[file.pickcode] = v
+                                touched += 1
+                            }
+                        }
                         // 4.396：网盘里改了文件名，这里必须跟着改。
                         //
                         // 以前老条目一律 `continue`：pickcode 没变，片名就被永久冻在
@@ -1789,6 +1887,12 @@ final class CloudLibrary {
                     // 欧美目录里混着一批日文名文件（`mywifeNo.499保坂芽衣…`），
                     // 它们跟着目录一起被归成欧美片的话，欧美区就废了 —— 逐条按片名再认一次
                     var src = t.src
+                    // 合集目录（LTX 与 LADA 混放）：来源**逐条**判。
+                    // 以前整块目录记成 LTX（目录名里带 ltx，sourceOf 先命中它），
+                    // 里面 Lada 那批于是全被打成 LTX 标，Jasna 区永远看不到它们。
+                    if packFolder {
+                        src = CloudLibrary.packItemSrc(fileName: file.name, folder: folderName)
+                    }
                     if src == "欧美", !kakaFolder, !eutvbPackFolder,
                        !code.isEmpty || !WesternScene.isWestern(title, folder: folderLabel) {
                         src = "日本无码"
@@ -1919,6 +2023,21 @@ final class CloudLibrary {
                 }
                 nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
                 save()
+            }
+        }
+
+        // 4.410 老库清理：以前「认不出的目录整块当日本无码」扫进来的那批
+        // （他机器上 国产 3107 + 其它 14766）现在一个分区都不显示它们了，
+        // 留着只会在「115 库」里堆一大截数字、还拖慢每次全库重算。
+        // 只清本机片单，网盘文件一个字节不动；以后真要显示，重新扫一遍就回来。
+        if !quick && !hadFailure && !aborted {
+            let staleCats: Set<String> = ["国产", "115·无码破解"]
+            let before = collected.count
+            collected = collected.filter { !staleCats.contains($0.value.cat) }
+            let dropped = before - collected.count
+            if dropped > 0 {
+                NVTrace.note("prune · 清掉 \(dropped) 条不属于任何分区的老条目（国产 / 其它无码破解）")
+                UserDefaults.standard.set(dropped, forKey: CloudLibrary.prunedKey)
             }
         }
 
