@@ -180,6 +180,9 @@ final class NVSelfCheck: ObservableObject {
                 // 别把「下一拍才起来的预热」当成跑完了。
                 if VideoItem.maskComplete, !VideoItem.warmStudiosRunning, !VideoItem.warmInFlight {
                     idle += 1
+                    // 4.419：表已经全了、阶段二又没人跑 —— 先补点一次火，别急着判红字。
+                    // 几轮预热互相顶掉之后会留下这种悬空状态，`ensureStage2` 就是为它准备的。
+                    if idle == 6 { VideoItem.ensureStage2(store.items) }
                     if idle >= 12 {
                         waitNote = VideoItem.warmStudiosNote.isEmpty
                             ? "阶段二没起来（阶段一结束后没人接着跑）"

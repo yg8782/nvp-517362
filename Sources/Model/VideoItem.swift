@@ -799,6 +799,29 @@ struct VideoItem: Identifiable, Hashable {
         }
     }
 
+    /// 表已经全了、阶段二却一个人都没在跑 —— 补点一次火（4.419）。
+    ///
+    /// 为什么需要：预热是「一轮顶掉一轮」的。片单连着重建几轮时，每一轮都可能在
+    /// 阶段一中途被判 superseded 退出，而其中某一轮又把 `maskComplete` 收成了 true。
+    /// 最后的状态就是「位图 1432/1432 建全了，阶段二没有结论、也没有人在跑」——
+    /// 自检看到的就是 4.418b 报告里那句「阶段一结束后没人接着跑」，
+    /// 真机上对应的则是欧美区去重一直冷缓存（`去重·解析` 每开一次都重新算）。
+    static func ensureStage2(_ list: [VideoItem]) {
+        guard !list.isEmpty else { return }
+        maskLock.lock()
+        let complete = maskComplete
+        let token = warmToken
+        maskLock.unlock()
+        guard complete, !warmStudiosRunning, !warmStudiosSettled else { return }
+        guard stage2Kicks < 3 else { return }
+        stage2Kicks += 1
+        NVStage.background("预热·补点阶段二 \(stage2Kicks)")
+        warmStudios(list, token: token, catalogReady: VixenGroupCatalog.shared.ready)
+    }
+
+    /// 阶段二补点的次数（防止在病态循环里反复点火）。
+    private static var stage2Kicks = 0
+
     /// 阶段二：把「厂牌 / 严格厂牌 / 欧美场景」这些去重时要用的解析结果备进缓存。
     ///
     /// 4.372/422：从 `warmFacts` 里拆出来的。它们在阶段一里每条约要几百微秒
@@ -995,6 +1018,8 @@ struct VideoItem: Identifiable, Hashable {
         // 不重置的话，自检会拿上一轮的「跑完了」当这一轮的，量到冷缓存还以为备齐了。
         Self.warmStudiosSettled = false
         Self.warmStudiosNote = ""
+        // 4.419：补点阶段二的次数也跟着新一轮归零（见 `ensureStage2`）。
+        Self.stage2Kicks = 0
         // 4.329/378：降到 .background —— 这台机器两个核，主线程要留给手指。
         // 以前 .utility + 每块只歇 6ms，等于跟主线程抢一半 CPU，
         // 「能点但每次点都慢半拍」有一份是它。
@@ -1139,7 +1164,15 @@ struct VideoItem: Identifiable, Hashable {
             }
             // 4.418：全部条目都算过了，就按「表是全的」收尾 —— 见循环上方 `superseded` 那段。
             let finishedAll = i >= list.count
-            if superseded, !finishedAll { return }
+            if superseded, !finishedAll {
+                // 4.419：这一轮被新片单顶掉、表还没建全，该由新的那一轮接手。
+                // 但片单连着重建几轮时（扫盘分几次并进来），每一轮都被下一轮顶掉，
+                // 最后可能停在「表全了（前一轮收的尾）+ 阶段二一个人都没跑」——
+                // 自检写「阶段一结束后没人接着跑」，真机上则是欧美区去重永远冷缓存。
+                // 这里留一条自愈：表已经全了、阶段二又没在跑，就着这一轮把它点起来。
+                Self.ensureStage2(list)
+                return
+            }
             Self.factsWarmed = true
             // 4.416：这一轮**没有**算「欧美TVB」那一位，所以「已按总账补齐」这个旗子必须放下来，
             // 由 `patchEutvbInBackground` 补完再翻。不这么做的话，新片单进来一轮之后
