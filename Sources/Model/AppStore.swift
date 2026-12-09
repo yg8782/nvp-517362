@@ -323,6 +323,10 @@ final class AppStore: ObservableObject {
     private var vgSub: AnyCancellable?
     /// 每条的 facts 预热完了（冷启动降级去重要换成完整版）
     private var warmSub: AnyCancellable?
+    /// 位表里「欧美TVB」那一位需要按官网总账补一遍（4.416）
+    private var eutvbSub: AnyCancellable?
+    /// 后台把当前区的位图补了一批（4.416）
+    private var zoneFillSub: AnyCancellable?
     /// 主库最近一次重算完的片单快照。
     ///
     /// 主库这个对象是 NightVaultApp 里 `@StateObject` 建出来的那一份，**没有单例**；
@@ -417,6 +421,30 @@ final class AppStore: ObservableObject {
                 self.coverURLCache.removeAll(keepingCapacity: true)
                 self.coverURLNil.removeAll(keepingCapacity: true)
                 self.scheduleRebuild(0.2)
+                // 4.416：总账一就绪就单独补「欧美TVB」那一位。
+                // 以前这一步只在「预热开始时总账就已经就绪」才跑，而总账是异步加载的
+                // （0.4 秒起），预热在合并片单那一刻就起了 —— 真机上这个条件几乎永远是 false，
+                // 那一格就一直走「每条现算 3926 场总账」那条路，主线程被按死几分钟。
+                VideoItem.patchEutvbInBackground(self.items)
+                self.objectWillChange.send()
+            }
+
+        // 4.416：主线程发现「欧美TVB 那一位不可用」时叫一声（节流两秒），这里带片单去后台补。
+        eutvbSub = NotificationCenter.default.publisher(for: VideoItem.needEutvbPatchNote)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                VideoItem.patchEutvbInBackground(self.items)
+            }
+
+        // 4.416：后台把当前区补了一批位图 —— 只作废筛选缓存，让列表把新补的条目铺出来。
+        // 不动 catCountCache，别让分类条那排数字跟着抖。
+        zoneFillSub = NotificationCenter.default.publisher(for: VideoItem.zoneFilledNote)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.filterDirty = true
+                self.filterCacheDict.removeAll(keepingCapacity: true)
                 self.objectWillChange.send()
             }
 
@@ -434,6 +462,8 @@ final class AppStore: ObservableObject {
                 // `zoneMask` 一律返回 0（不再在主线程现算十四条判定），
                 // 不在这里清掉的话，那一排数字会一直停在 0 直到下次片单变化。
                 self.catCountCache = [:]
+                // 4.416：预热建完 / 被中断都顺手确认一次「欧美TVB」那一位补了没有。
+                VideoItem.patchEutvbInBackground(self.items)
                 self.objectWillChange.send()
             }
 
@@ -1978,8 +2008,26 @@ final class AppStore: ObservableObject {
 
         switch section {
         case .home:
-            // 归属预先算成位图（后台预热），这里只做一次位与
-            list = pool.filter { $0.inZone(category, favorites: favorites) }
+            // 归属预先算成位图（后台预热），这里只做一次位与。
+            //
+            // 4.416：整张表**快照一次**再循环。以前每条都要 NSLock 加解锁，
+            // 两万四千条光锁就几十毫秒；而且在主线程上。
+            // 表里还没有的条目（预热没轮到）**不在主线程现算**：先跳过，
+            // 交给 `fillZoneInBackground` 在后台补，补一批刷一次。
+            let snap = VideoItem.maskSnapshot()
+            var out: [VideoItem] = []
+            out.reserveCapacity(pool.count)
+            var missing = 0
+            for it in pool {
+                if snap[it.id] == nil { missing += 1 }
+                if it.inZone(category, favorites: favorites, snapshot: snap) {
+                    out.append(it)
+                }
+            }
+            list = out
+            if missing > 0 {
+                VideoItem.fillZoneInBackground(category, list: pool, missing: missing)
+            }
         case .favorite:
             list = favoriteItems()
         case .history:
@@ -2726,9 +2774,15 @@ final class AppStore: ObservableObject {
         }
         var counts: [String: Int] = [:]
         for c in VaultCategory.allCases { counts[c.rawValue] = 0 }
+        // 4.416：整张位表**快照一次**，循环里只查字典。
+        // 以前每条都要 zoneMask → 内部加解锁，而且欧美那一位没补的时候
+        // 还会在**主线程**上现算一次官网总账比对（一条二三十毫秒，两万四千条就是几分钟）。
+        // 用户点一下分类条 / 点一下「切换」，界面就僵住 —— 就是这儿。
+        let snap = VideoItem.maskSnapshot()
+        let favs = favorites
         for it in items {
-            let m = it.zoneMask(favorites)
-            if favorites.contains(it.id) {
+            let m = it.zoneMask(favs, snapshot: snap)
+            if favs.contains(it.id) {
                 counts[VaultCategory.favorite.rawValue, default: 0] += 1
             }
             for c in VaultCategory.allCases where c != .favorite {

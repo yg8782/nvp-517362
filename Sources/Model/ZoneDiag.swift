@@ -44,6 +44,7 @@ enum ZoneDiag {
                    + " · 从磁盘读回：\(VideoItem.maskFromDisk ? "是" : "否")")
         out.append("规则 schema \(ZoneMaskDisk.schema)"
                    + " · 目录总账：\(stats.hasCatalog ? "就绪" : "没就绪")"
+                   + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
                    + " · 厂牌预热：\(stats.studiosDone ? "跑完" : (stats.studiosSettled ? "有结论没跑完" : "没结论"))"
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
 
@@ -59,13 +60,23 @@ enum ZoneDiag {
         out.append("周更目录：\(cl.weeklyScanNote.isEmpty ? "这一轮还没扫过" : cl.weeklyScanNote)")
 
         // 逐条过一遍：查表结论（界面就是这么筛的）和现判结论（规则本身）分开数。
+        //
+        // 4.416：**现判改成抽样。**
+        // 以前这里对整库每一条都跑一遍 `category.matches` —— 而「欧美TVB」那一道
+        // 要拿片名去官网总账 3926 场逐场比，一条二三十毫秒，两万四千条就是几分钟。
+        // 也就是说：用户点一下「诊断」，界面就僵死几分钟（和切区卡死是同一坨活）。
+        // 现在全库只查表（便宜），现判最多抽样 600 条，结论照样看得懂。
+        let snap = VideoItem.maskSnapshot()
+        let liveCap = items.count <= 1500 ? items.count : 600
+        var liveChecked = 0
         var maskHit = 0, liveHit = 0
         var wrong: [VideoItem] = []
         var shownSamples: [VideoItem] = []
         var weekly = 0, pack = 0, cn = 0, noStudio = 0
         for it in items {
-            let live = category.matches(it, favorites: favorites)
-            let mask = it.inZone(category, favorites: favorites)
+            let live = liveChecked < liveCap ? category.matches(it, favorites: favorites) : false
+            if liveChecked < liveCap { liveChecked += 1 }
+            let mask = it.inZone(category, favorites: favorites, snapshot: snap)
             if live {
                 liveHit += 1
                 if it.tags.contains(VideoItem.weeklyTag) { weekly += 1 }
@@ -75,13 +86,14 @@ enum ZoneDiag {
             }
             if mask {
                 maskHit += 1
-                if !live, wrong.count < wrongLimit { wrong.append(it) }
+                if !live, liveChecked < liveCap, wrong.count < wrongLimit { wrong.append(it) }
             }
             if live, shownSamples.count < sampleLimit { shownSamples.append(it) }
         }
 
-        out.append("这一区：界面 \(shown) 部 · 现判 \(liveHit) 部 · 查表 \(maskHit) 部"
-                   + (maskHit == liveHit ? "" : "（差 \(maskHit - liveHit)，界面按查表走）"))
+        out.append("这一区：界面 \(shown) 部 · 查表 \(maskHit) 部"
+                   + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
+                   + (liveChecked < items.count ? "（整库太大，现判只抽前 \(liveCap) 条）" : ""))
         out.append("命中构成：周更标 \(weekly) · 中文合集标 \(pack) · 中文原盘 \(cn)（该是 0）· 认不出厂牌 \(noStudio)")
 
         // 封面这一层：用户报「黑卡 / 封面待出」时，截图里只有片名，
@@ -90,7 +102,9 @@ enum ZoneDiag {
         var noBundle: [String] = []
         var noURL: [String] = []
         var scanned = 0
-        for it in items where category.matches(it, favorites: favorites) {
+        // 4.416：这里以前也是 `category.matches`（整库再跑一遍最贵的那一道）。
+        // 现在只按查表结果取本区的片，扫 600 条封面对账。
+        for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
             if scanned >= 600 { break }
             scanned += 1
             let label = it.code.isEmpty ? it.displayTitle : it.code

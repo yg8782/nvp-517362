@@ -116,7 +116,7 @@ struct VideoItem: Identifiable, Hashable {
     private static var factsCache: [String: (stamp: Int, facts: Facts)] = [:]
 
     /// 影响上面那几样结果的字段变了，缓存才作废（标题/文件名改了、画质字段变了）。
-    private var factsStamp: Int {
+    var factsStamp: Int {
         var h = Hasher()
         h.combine(title)
         h.combine(fileName)
@@ -245,44 +245,118 @@ struct VideoItem: Identifiable, Hashable {
         // 4.396 只改了 matches，可老用户盘上那份位图表是 4.3xx 建的，
         // 「历年欧美TVB4K中文合集」里那几百条带着 eutvb 那一位，装上新版照样命中查表那条路
         // → 用户看到的就是「改了，还是老样子」。判定规则和缓存对不上，就必须在消费这一位时兜住。
-        if c == .eutvb, tags.contains(VideoItem.eutvbPackTag) { return false }
-        // 4.408：位图表是「规则改了、用户却还是老样子」的老坑。这一位在建表那一刻是什么，
-        // 之后就一直是什么；库里的标又是跟着目录名走的，目录名错了就一路错下来。
-        // 所以「中文原盘不进欧美TVB」这一条必须**不看表**，每次现判（纯字符串，几微秒）。
-        if c == .eutvb, ChineseNative.quick(title, code: code) { return false }
+        if c == .eutvb {
+            let pre = Self.preFlag(self)
+            // 「历年中文合集」永不进这一区（4.396 的口径，不看表）
+            if pre.pack { return false }
+            // 中文原盘不进这一区（4.408 的口径，不看表）
+            if pre.cn { return false }
+        }
         Self.maskLock.lock()
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
         if let mask {
-            // 4.370/420：预热是在官网总账就绪前跑的那一轮里，「欧美TVB」这一位是空的。
-            // 这一格单独现算，别的格照旧查表（只有这一格依赖总账）。
+            // 4.416：表是总账就绪前建的那一轮，「欧美TVB」这一位是空的。
+            //
+            // 老写法在这里 `return c.matches(...)`，而 `matches(.eutvb)` 里那道
+            // `strictStudio` 要拿片名去官网总账 3926 场里逐场比 —— 一条二三十毫秒。
+            // 这个函数在**主线程**上被整库过滤调用（欧美TVB 一万三千多条），
+            // 一次就是几分钟。用户嘴里的「点几下就卡死」「每次进这个区都卡」，
+            // 十几版都没消掉，根子就是这一行。
+            //
+            // 现在：先给一个便宜近似（只看标签里的厂牌 + 4K 标记，全是查缓存），
+            // 用户眼前不会空区；同时叫后台把这一位按总账精确补齐。
             if c == .eutvb, !Self.maskHasCatalog {
-                return c.matches(self, favorites: favorites)
+                Self.requestEutvbPatch()
+                return Self.cheapEutvb(self)
             }
             return mask & c.bit != 0
         }
 
-        // 预热还没建全（刚启动、片单刚落地那一瞬）：**只算当前这一个区**就返回。
+        // 表里没有这一条（预热还没轮到它、或者是刚并进来的新片）。
         //
-        // 以前这里不分场合，一口气把 14 个区全算一遍再写回。首屏一屏三千张卡，
-        // 那就是四万次 matches（里面还要认厂牌、查官网总账），老 iPad 上
-        // 直接按死几秒 —— 「打开就点不动、滑不动」有它一大份。
-        // 预热是分块边跑边写回的，等多跑几块，这里就自然全是查表了。
-        //
-        // 4.372/422：判断从 `warmFinished` 换成 `maskComplete`。前者被掐断时
-        // 永远是 false，于是「还没建全」被当成「表是全的」，每条 miss 都算 14 遍。
-        if !Self.maskComplete {
-            return c.matches(self, favorites: favorites)
-        }
+        // 4.416：**主线程一律不现算。** 老写法是 `return c.matches(...)`，
+        // 上面那段注释说的代价一样存在：一条就是二三十毫秒。
+        // 现在交给后台补位，界面先按「暂时不在这一区 / 用便宜近似」处理；
+        // 补完会发 `.nvWarmDone`，界面自己重算一遍。
+        Self.noteMaskMiss()
+        if c == .eutvb { return Self.cheapEutvb(self) }
+        return false
+    }
 
-        // 预热已经跑完，说明这是后来才并进来的那一条（MissAV 现搜、115 刚扫完、
-        // 片墙刚下完）。
-        //
-        // 4.415：**只算当前这一个区，不再顺便把十四个区全算一遍。**
-        // 这条兜底是在主线程上跑的（首屏画卡），以前每来一条新片就把
-        // 厂牌 / 官网总账 / 中字 / 4K 全过一遍 —— 新片一次并进来几百条就是几千次匹配，
-        // 用户感觉就是「刚下完，一滑就卡」。预热会把它补进位图表，这里不值得现算。
-        return c.matches(self, favorites: favorites)
+    /// 一次取整张表来过滤，别在循环里一条一条加锁。
+    ///
+    /// 4.416：整库两万四千条 × 每条的 NSLock 加解锁，本身就要几十毫秒；
+    /// 快照一次（字典拷贝，两三毫秒）之后循环里只做字典查找。
+    static func maskSnapshot() -> [String: UInt64] {
+        maskLock.lock()
+        let m = maskCache
+        maskLock.unlock()
+        return m
+    }
+
+    /// 带快照的 `inZone`：整库过滤用这个。
+    func inZone(_ c: VaultCategory, favorites: Set<String>,
+                snapshot: [String: UInt64]) -> Bool {
+        if c == .favorite { return favorites.contains(id) }
+        if c == .eutvb {
+            let pre = Self.preFlag(self)
+            if pre.pack || pre.cn { return false }
+        }
+        guard let m = snapshot[id] else {
+            if c == .eutvb { return Self.cheapEutvb(self) }
+            return false
+        }
+        if c == .eutvb, !Self.maskHasCatalog {
+            Self.requestEutvbPatch()
+            return Self.cheapEutvb(self)
+        }
+        return m & c.bit != 0
+    }
+
+    /// 「欧美TVB」这一位的便宜近似。
+    ///
+    /// 只用已经缓存好的字段（`looksJapanese` / 4K / 厂牌标签），**绝不去碰官网总账**。
+    /// 用途只有一个：位图还没按总账补齐的那几十秒里，这个区不是空的。
+    /// 精确结论由后台补丁写回位表，补完这个函数就不再被走到。
+    static func cheapEutvb(_ it: VideoItem) -> Bool {
+        let pre = preFlag(it)
+        if pre.pack || pre.cn || pre.jp { return false }
+        let weekly = it.tags.contains(VideoItem.weeklyTag)
+        if !weekly, it.surelyNot4K { return false }
+        if it.studio.isEmpty { return false }
+        return weekly ? true : it.is4KQuality
+    }
+
+    /// 「这条片名是不是日系 / 中文原盘 / 中文合集」——缓存起来。
+    ///
+    /// 以前 `inZone` 对每一条都现算 `ChineseNative.quick`（整串扫一遍、还 lowercased），
+    /// 一屏几百条就是几十毫秒。这几个结论跟条目内容绑死，算一次就够。
+    struct PreFlag {
+        let pack: Bool   // 历年中文合集
+        let cn: Bool     // 中文原盘
+        let jp: Bool     // 日系番号 / 假名
+    }
+
+    private static let preLock = NSLock()
+    private static var preCache: [String: (stamp: Int, flag: PreFlag)] = [:]
+
+    static func preFlag(_ it: VideoItem) -> PreFlag {
+        let stamp = it.factsStamp
+        preLock.lock()
+        if let hit = preCache[it.id], hit.stamp == stamp {
+            preLock.unlock()
+            return hit.flag
+        }
+        preLock.unlock()
+        let f = PreFlag(pack: it.tags.contains(VideoItem.eutvbPackTag),
+                        cn: ChineseNative.quick(it.title, code: it.code),
+                        jp: it.looksJapanese)
+        preLock.lock()
+        if preCache.count > 60_000 { preCache.removeAll(keepingCapacity: true) }
+        preCache[it.id] = (stamp, f)
+        preLock.unlock()
+        return f
     }
 
     /// 把一条的专区位图收进缓存。
@@ -345,41 +419,235 @@ struct VideoItem: Identifiable, Hashable {
         let cached = Self.maskCache[id]
         Self.maskLock.unlock()
         if let m = cached {
-            // 表是总账就绪前建的那一轮：只缺「欧美TVB」这一位，补这一位就行，
-            // 别为了它把 13 个区全重算（那是计数面板 2.2 秒的来源）。
+            // 表是总账就绪前建的那一轮：只缺「欧美TVB」这一位。
+            //
+            // 4.416：这里**不再现算**。以前每一条都要问一遍官网总账（二三十毫秒），
+            // 而这个函数被 `fillCatCounts` 在主线程上整库调用 —— 两万四千条就是几分钟。
+            // 用户点一下分类面板 / 点一下「切换」，界面就僵在那儿。
+            // 现在照旧给旧位（「中文合集不进这一区」照摘），后台补丁把这一位补齐。
             let base = pack ? (m & ~VaultCategory.eutvb.bit) : m
-            if Self.maskHasCatalog || !VixenGroupCatalog.shared.ready { return base }
-            var v = base
-            if VaultCategory.eutvb.matches(self, favorites: favorites) {
-                v |= VaultCategory.eutvb.bit
+            if !Self.maskHasCatalog {
+                Self.requestEutvbPatch()
+                if Self.cheapEutvb(self) { return base | VaultCategory.eutvb.bit }
             }
-            return v
+            return base
         }
-        let ready = VixenGroupCatalog.shared.ready
-        // 4.415：表还没建完 / 这条不在表里，都**不在调用方现算**。
-        //
-        // 这个函数的调用方是「分类条上每个专区多少部」—— 它在主线程上遍历整库。
-        // 以前这里对每一条把十四个专区全判一遍（里面还有官网总账比对），
-        // 两万四千条就是几分钟，用户看到的就是「打开直接卡死」。
-        // 现在：表没建全时返回 0；表建全了但这条是新片，也返回 0（预热会补）。
-        // 数字会晚一拍，但界面始终能点能滑。预热跑完会发 `.nvWarmDone` 触发重算。
-        if !Self.maskComplete { return 0 }
-        Self.maskLock.lock()
-        let cachedNow = Self.maskCache[id]
-        Self.maskLock.unlock()
-        if let m0 = cachedNow { return m0 }
 
-        var v: UInt64 = 0
-        for c in VaultCategory.allCases where c != .favorite {
-            if c == .eutvb && !ready { continue }
-            if c.matches(self, favorites: favorites) { v |= c.bit }
+        // 表里没有这一条 —— 4.416：**主线程一律不现算**，连「十四个区全判一遍」也不行。
+        //
+        // 这个函数的调用方是「分类条上每个专区多少部」，它在主线程上遍历整库。
+        // 以前对每条把十四个区各判一遍（里面还有官网总账比对），两万四千条就是几分钟。
+        // 现在返回「便宜近似」（只有欧美TVB这一位能便宜地近似出来），精确值等后台补。
+        Self.noteMaskMiss()
+        return Self.cheapEutvb(self) ? VaultCategory.eutvb.bit : 0
+    }
+
+    /// 带快照的 `zoneMask`：分类条计数用这个（整库一遍，别一条一加锁）。
+    func zoneMask(_ favorites: Set<String>, snapshot: [String: UInt64]) -> UInt64 {
+        var m = snapshot[id] ?? 0
+        if tags.contains(VideoItem.eutvbPackTag) {
+            m &= ~VaultCategory.eutvb.bit
+        } else if !Self.maskHasCatalog, Self.cheapEutvb(self) {
+            // 总账那一位还没补：先用便宜近似，数字不至于一直显示 0
+            m |= VaultCategory.eutvb.bit
         }
-        // 总账还没就绪：这一格单独补一位，计数面板才不会显示 0。
-        if !ready, VaultCategory.eutvb.matches(self, favorites: favorites) {
-            v |= VaultCategory.eutvb.bit
+        return m
+    }
+
+    // MARK: - 后台补「欧美TVB」那一位
+
+    /// 主线程发现「这一位不可用」时叫一声，AppStore 收到就带片单去后台补。
+    static let needEutvbPatchNote = Notification.Name("nv.eutvbPatchNeeded")
+
+    private static var lastPatchAsk: CFAbsoluteTime = 0
+    private static var eutvbPatchRunning = false
+    private static var eutvbPatchGen: UInt64 = 0
+    private static var maskMissSeen = false
+
+    /// 有条目在位表里查不到（新片 / 预热还没轮到）——记一笔就够，别每次都通知。
+    static func noteMaskMiss() {
+        maskLock.lock()
+        maskMissSeen = true
+        maskLock.unlock()
+    }
+
+    static var hasMaskMiss: Bool {
+        maskLock.lock(); defer { maskLock.unlock() }
+        return maskMissSeen
+    }
+
+    /// 「欧美TVB」那一位是不是已经按官网总账补齐（4.416）
+    static var maskCatalogReady: Bool {
+        maskLock.lock(); defer { maskLock.unlock() }
+        return maskHasCatalog
+    }
+
+    static func clearMaskMiss() {
+        maskLock.lock(); maskMissSeen = false; maskLock.unlock()
+    }
+
+    /// 叫后台补「欧美TVB」那一位（节流：两秒内只叫一次）。
+    static func requestEutvbPatch() {
+        guard VixenGroupCatalog.shared.ready else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        maskLock.lock()
+        let need = !maskHasCatalog && !eutvbPatchRunning && (now - lastPatchAsk > 2.0)
+        if need { lastPatchAsk = now }
+        maskLock.unlock()
+        guard need else { return }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: needEutvbPatchNote, object: nil)
         }
-        Self.stashMask(id, v)
-        return v
+    }
+
+    // MARK: - 切区时按需补当前这一个区
+
+    /// 用户切到某个区，而位表里还有条目没算过 —— 在**后台**把这一个区补上。
+    ///
+    /// 4.416：界面先显示「已经算好的那一批」，剩下的这里慢慢补进来（补一批就通知刷新一次）。
+    /// 以前是主线程逐条现算，一条几百微秒到二三十毫秒，一万多条就是几分钟的僵死。
+    static let zoneFilledNote = Notification.Name("nv.zoneFilled")
+
+    private static var zoneFillRunning: Set<String> = []
+
+    static func fillZoneInBackground(_ c: VaultCategory, list: [VideoItem], missing: Int) {
+        guard missing > 0, !list.isEmpty else { return }
+        // 这三格不吃主片单（各有自己的数据源），补了也是空的
+        if c == .magnet || c == .xxxclub || c == .sophia { return }
+        let key = c.rawValue
+        maskLock.lock()
+        if zoneFillRunning.contains(key) { maskLock.unlock(); return }
+        zoneFillRunning.insert(key)
+        maskLock.unlock()
+
+        DispatchQueue.global(qos: .utility).async {
+            let base = maskSnapshot()
+            var add: [String: UInt64] = [:]
+            add.reserveCapacity(1024)
+            var guardCount = 0
+            var lastPost = CFAbsoluteTimeGetCurrent()
+            for it in list {
+                if base[it.id] != nil { continue }
+                guardCount += 1
+                if c == .eutvb {
+                    if cheapEutvb(it) { add[it.id] = (base[it.id] ?? 0) | c.bit }
+                } else if c.matches(it, favorites: []) {
+                    add[it.id] = c.bit
+                }
+                if add.count >= 256 {
+                    mergeMasks(add)
+                    add.removeAll(keepingCapacity: true)
+                    Thread.sleep(forTimeInterval: 0.008)
+                    // 4.416：刷新**按时间节流**。
+                    // 以前每 256 条就通知一次，界面每次都要把整库重新筛一遍（两万四千条），
+                    // 补两万条就是八十次全库重算 —— 比不补还卡。一秒最多刷一次。
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastPost > 1.0 {
+                        lastPost = now
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: zoneFilledNote, object: nil)
+                        }
+                    }
+                }
+                // 一轮最多补六千条，剩下的下一轮接着来（别一口气占满后台）
+                if guardCount >= 6000 { break }
+            }
+            mergeMasks(add)
+            maskLock.lock(); zoneFillRunning.remove(key); maskLock.unlock()
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: zoneFilledNote, object: nil)
+            }
+        }
+    }
+
+    private static func warmIsFull() -> Bool {
+        maskLock.lock(); defer { maskLock.unlock() }
+        return maskComplete
+    }
+
+    /// 在**后台**把「欧美TVB」这一位按官网总账精确补一遍，然后落盘。
+    ///
+    /// 这一段不能省：`patchEutvb` 以前只在「预热开始时总账就已经就绪」才跑，
+    /// 可总账是异步加载的（0.4 秒起），而预热在合并片单那一刻就起了 ——
+    /// 于是这个条件在真机上**几乎永远是 false**，那一格就永远走主线程现算。
+    /// 现在改成：不管预热什么时候起的，总账一就绪就单独补这一位。
+    static func patchEutvbInBackground(_ list: [VideoItem]) {
+        guard VixenGroupCatalog.shared.ready, !list.isEmpty else { return }
+        // 预热正在整表重写的时候别插进来：它的收尾是整张表覆盖，
+        // 这里补好的位会被冲掉，而且「补齐」旗子已经亮了 —— 那一区就永远空着。
+        // 预热收尾会发 .nvWarmDone，AppStore 收到后会再叫一次这里；万一没叫到，2 秒后自己再来。
+        if warmInFlight {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                Self.patchEutvbInBackground(list)
+            }
+            return
+        }
+        maskLock.lock()
+        if maskHasCatalog || eutvbPatchRunning { maskLock.unlock(); return }
+        eutvbPatchRunning = true
+        eutvbPatchGen &+= 1
+        let gen = eutvbPatchGen
+        let base = maskCache
+        maskLock.unlock()
+
+        DispatchQueue.global(qos: .utility).async {
+            var add: [String: UInt64] = [:]
+            add.reserveCapacity(1024)
+            var i = 0
+            let chunk = 160
+            var lastPost = CFAbsoluteTimeGetCurrent()
+            while i < list.count {
+                maskLock.lock()
+                let alive = (gen == eutvbPatchGen)
+                maskLock.unlock()
+                if !alive { break }
+                let end = min(i + chunk, list.count)
+                for it in list[i..<end] {
+                    let pre = preFlag(it)
+                    var m = base[it.id] ?? 0
+                    if pre.pack || pre.cn || pre.jp {
+                        m &= ~VaultCategory.eutvb.bit
+                    } else if VaultCategory.eutvb.matches(it, favorites: []) {
+                        m |= VaultCategory.eutvb.bit
+                    } else {
+                        m &= ~VaultCategory.eutvb.bit
+                    }
+                    add[it.id] = m
+                    if add.count >= 512 {
+                        mergeMasks(add)
+                        add.removeAll(keepingCapacity: true)
+                    }
+                }
+                i = end
+                Thread.sleep(forTimeInterval: 0.01)
+                // 补一批就让正在看的那一区把新条目铺出来（一秒最多一次）
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastPost > 1.0 {
+                    lastPost = now
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: zoneFilledNote, object: nil)
+                    }
+                }
+            }
+            mergeMasks(add)
+
+            maskLock.lock()
+            let done = (gen == eutvbPatchGen)
+            if done { maskHasCatalog = true }
+            let final = maskCache
+            eutvbPatchRunning = false
+            maskLock.unlock()
+            guard done else { return }
+
+            let ids = list.map { $0.id }
+            DispatchQueue.global(qos: .utility).async {
+                ZoneMaskDisk.save(masks: final, ids: ids, catalogReady: true)
+            }
+            // 精确位补好了：让界面把这一区、以及分类条上的数字重算一遍。
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .nvWarmDone, object: nil)
+            }
+        }
     }
 
     /// 后台预热：把重活提前在后台算完，主线程切区时就只剩查表。
@@ -464,22 +732,36 @@ struct VideoItem: Identifiable, Hashable {
             // 卡在预热里要知道走到第几条了：两万多条，卡在开头和卡在末尾是两种病
             warmIdx += 1
             if warmIdx % 512 == 0 { NVStage.tick("预热·位图表 \(warmIdx)/\(list.count)") }
-            if warmIdx % 2048 == 0, !warmIsCurrent(token) { return }
+            if warmIdx % 512 == 0, !warmIsCurrent(token) { return }
             // 旧表已经算过的直接跳过（片单只多了几部的时候，这一步几乎整库都跳过）
             if reused > 0, masks[it.id] != nil { continue }
             _ = it.facts
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
-                if c == .eutvb && !catalogReady { continue }
+                // 4.416：**「欧美TVB」这一位不在这里算。**
+                //
+                // 它里面的 `strictStudio` 要拿片名去官网总账 3926 场逐场比，一条二三十毫秒。
+                // 而这段是「整库 14 个区全判一遍」——两万四千条光这一位就是八分钟的满负荷。
+                // A10X 只有两个核，主线程抢不到 CPU，用户看到的就是「打开就卡死、点几下就卡死」。
+                //
+                // 现在这一位交给 `patchEutvbInBackground`：单独一条后台任务、按块让路，
+                // 补完再落盘。在那之前这一区用便宜近似（标签厂牌 + 4K），不会空着。
+                if c == .eutvb { continue }
                 if c.matches(it, favorites: []) { m |= c.bit }
             }
+            // 中文合集永远不占欧美TVB那一位（4.396 的口径，跟着写进位表）
+            if it.tags.contains(VideoItem.eutvbPackTag) { m &= ~VaultCategory.eutvb.bit }
             masks[it.id] = m
             fresh[it.id] = m
-            if fresh.count >= 2048 {
+            if fresh.count >= 1024 {
                 Self.mergeMasks(fresh)
                 fresh.removeAll(keepingCapacity: true)
             }
-            if warmIdx % 2048 == 0, !warmIsCurrent(token) { return }
+            // 4.416：**必须让出 CPU。**
+            // 以前这段是满速死循环，两个核被它吃掉一个半，主线程画卡、响应点击只能饿着等。
+            // 每 128 条睡 8 毫秒，整库多花不到两秒，换来的是界面全程能点能滑。
+            if warmIdx % 128 == 0 { Thread.sleep(forTimeInterval: 0.008) }
+            if warmIdx % 512 == 0, !warmIsCurrent(token) { return }
         }
         Self.mergeMasks(fresh)
         Self.maskLock.lock()
@@ -735,6 +1017,11 @@ struct VideoItem: Identifiable, Hashable {
                     Self.refillDirty(snap.dirtyBits, list: list, token: token,
                                      catalogReady: VixenGroupCatalog.shared.ready)
                 }
+                // 4.416：这张表当初是「总账没就绪」建的那一轮，欧美TVB那一位是空的。
+                // 读回来就立刻安排补一次，别等用户切进那一区才发现是空的。
+                if !snap.catalogReady {
+                    Self.patchEutvbInBackground(list)
+                }
                 _ = SophiaVault.pickCached(from: list)
                 Self.warmStudios(list, token: token, catalogReady: VixenGroupCatalog.shared.ready)
                 return
@@ -766,12 +1053,20 @@ struct VideoItem: Identifiable, Hashable {
                     _ = it.facts
                     var m: UInt64 = 0
                     for c in VaultCategory.allCases where c != .favorite {
-                        // 4.370/420：总账没就绪时不再整块跳过，只空出「欧美TVB」这一位。
-                        // 以前这里 `guard catalogReady else { continue }`，结果是
-                        // 预热跑完了表里依然是空的，切区全靠现算。
-                        if c == .eutvb && !catalogReady { continue }
+                        // 4.416：**「欧美TVB」这一位不在这里算。**
+                        //
+                        // 它里面的 `strictStudio` 要拿片名去官网总账 3926 场逐场比，
+                        // 一条二三十毫秒。整库两万四千条光这一位就是八分钟的满负荷，
+                        // 而 A10X 只有两个核 —— 主线程抢不到 CPU，用户看到的就是
+                        // 「打开就卡死、点几下就卡死」，十几版没消掉就是因为它。
+                        //
+                        // 现在这一位交给 `patchEutvbInBackground`：单独一条后台任务、
+                        // 按块让路、补完落盘。在那之前这一区用便宜近似（标签厂牌 + 4K），
+                        // 不会空着。用户 12-09 的诊断里「位图表 2560 行 / 没建全」就是这段在硬扛。
+                        if c == .eutvb { continue }
                         if c.matches(it, favorites: []) { m |= c.bit }
                     }
+                    if it.tags.contains(VideoItem.eutvbPackTag) { m &= ~VaultCategory.eutvb.bit }
                     part[it.id] = m
                 }
                 let stillCurrent: Bool = {
@@ -789,7 +1084,9 @@ struct VideoItem: Identifiable, Hashable {
                 i = end
                 // 4.415：定期落一份，别等整库跑完 —— 中途被收掉也能续。
                 if i % (chunk * 8) == 0 {
-                    Self.savePartial(list, catalogReady: catalogReady)
+                    // 4.416：这一轮没算「欧美TVB」那一位，落盘时一律记成「总账没就绪」，
+                    // 否则下次开机读回来会被当成齐的，那一区永远空着。
+                    Self.savePartial(list, catalogReady: false)
                 }
                 // 后台跑到哪了：卡顿探针醒来时报告里能写出「此时后台：预热·位图表 12000/24745」
                 NVStage.background("预热·位图表 \(i)/\(list.count)")
@@ -799,8 +1096,11 @@ struct VideoItem: Identifiable, Hashable {
             }
             guard Self.warmIsCurrent(token) else { return }
             Self.factsWarmed = true
+            // 4.416：这一轮**没有**算「欧美TVB」那一位，所以「已按总账补齐」这个旗子必须放下来，
+            // 由 `patchEutvbInBackground` 补完再翻。不这么做的话，新片单进来一轮之后
+            // 那一位就静默变成全 0，整区空掉 —— 用户看到的就是「这区怎么又空了」。
             Self.maskLock.lock()
-            if catalogReady { Self.maskHasCatalog = true }
+            Self.maskHasCatalog = false
             Self.maskLock.unlock()
             // 4.370/420：总账没就绪也把「预热完成」放出去 —— 13 个区的位图已经齐了，
             // 只差「欧美TVB」那一位，那个由 readyNote 后的重建补。
@@ -825,7 +1125,7 @@ struct VideoItem: Identifiable, Hashable {
             Self.maskCache = finalMasks
             Self.maskLock.unlock()
             DispatchQueue.global(qos: .utility).async {
-                ZoneMaskDisk.save(masks: finalMasks, ids: finalIds, catalogReady: catalogReady)
+                ZoneMaskDisk.save(masks: finalMasks, ids: finalIds, catalogReady: false)
             }
             // 去重那个降级版本（AppStore.dedupeByIdentity 冷启动用便宜钥匙）
             // 靠这条信号换成完整版；此刻 identity 全在缓存里，重算只有几十毫秒。
@@ -836,6 +1136,11 @@ struct VideoItem: Identifiable, Hashable {
             // 不影响「切区能不能查表」。以前它挤在阶段一里，位图表早建完了却迟迟不报完成，
             // 报告里就是「位图表 24740/24745 建全了、但预热没跑完」这种自相矛盾的行。
             Self.warmStudios(list, token: token, catalogReady: catalogReady)
+            // 4.416：这一轮故意没算「欧美TVB」那一位（它太贵，会把主线程饿死）。
+            // 收尾后立刻排上补位任务 —— 注意要等 `warmInFlight` 这个 defer 跑完再叫。
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                Self.patchEutvbInBackground(list)
+            }
         }
     }
 

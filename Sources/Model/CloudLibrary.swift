@@ -820,6 +820,23 @@ final class CloudLibrary {
         return out
     }
 
+    /// 扫盘的先后顺序：越小的越先扫。
+    ///
+    /// 4.416：以前 targets 是按「根目录遍历顺序 + 后补的 append 在末尾」排的，
+    /// 周更落地目录（2026欧美TVB4K合集）永远排在最后。而这一轮扫盘随时可能被掐断
+    /// （`HeavyGuard` 一拉闸就 break），于是它永远轮不到 —— 界面还写「根目录里没找到
+    /// 周更目录」，可那个文件夹就在根目录里列着（用户 12-09 的诊断报告里两句话自相矛盾）。
+    /// 结果就是「欧美TVB」这一区一条都不多。
+    /// 现在把「用户最在意的那几个专区目录」排到队首：掐也先掐没分区的杂物。
+    nonisolated static func scanPriority(_ name: String) -> Int {
+        if isWeeklyFolder(name) { return 0 }
+        if isKakaSeries(name) { return 1 }
+        if isLtxLadaPack(name) { return 2 }
+        if isEutvbPack(name) { return 3 }
+        if isSophiaFolder(name) { return 4 }
+        return 5
+    }
+
     /// 这个目录名是不是周更落地目录（2026欧美TVB4K合集）。
     ///
     /// 以前只做「一模一样的名字」比对，用户把目录名多写一个 [4K]、
@@ -1455,6 +1472,10 @@ final class CloudLibrary {
         var hadFailure = false
         // 这一轮有没有被「批活闸」中途掐掉：掐掉的那轮不能拿来清老库
         var aborted = false
+        // 4.416：这一轮扫盘是「跑到一半被中断」还是「真的扫完了但没认出周更目录」。
+        // 以前两种都写成「根目录里没找到周更目录」，文件夹明明在根目录里列着 ——
+        // 用户看着两句话自相矛盾，也查不出到底哪错了。
+        var scanInterrupted = false
 
         // 扫哪些目录（4.410 重写）：**只扫「目录 → 分区」表里认得出的目录**。
         //
@@ -1692,6 +1713,18 @@ final class CloudLibrary {
                 }
             }
 
+            // 4.416：**扫盘顺序按分区优先级排。**
+            // 周更落地目录（2026欧美TVB4K合集）以前永远排在队尾，而这一轮随时可能被掐断
+            // （`HeavyGuard` 一拉闸就 break），于是它永远轮不到 —— 界面还写「根目录里没找到
+            // 周更目录」，可它就在根目录里列着（用户诊断报告里那两句话自相矛盾）。
+            // 现在用户最在意的那几个专区目录排最前，掐也先掐没分区的杂物。
+            targets = targets.enumerated().sorted { l, r in
+                let lp = CloudLibrary.scanPriority(l.element.name)
+                let rp = CloudLibrary.scanPriority(r.element.name)
+                if lp != rp { return lp < rp }
+                return l.offset < r.offset
+            }.map { $0.element }
+
             // 一个能扫的目录都没有：别装作扫过了，照实说清楚没扫的是哪几个
             if targets.isEmpty {
                 CloudLibrary.saveScanScope(scanned: [], skipped: skippedFolders)
@@ -1713,6 +1746,7 @@ final class CloudLibrary {
                 if HeavyGuard.aborted {
                     NVTrace.note("scan-abort · 批活闸已拉，这一轮不再扫「\(t.name)」")
                     aborted = true
+                    scanInterrupted = true
                     break
                 }
                 progressText = "正在扫「\(t.name)」…"
@@ -2120,7 +2154,12 @@ final class CloudLibrary {
                 forKey: CloudLibrary.weeklyNoteKey)
         } else if nodes.contains(where: { $0.cat == "115·欧美" }) {
             let note: String
-            if rootFolders == nil {
+            if scanInterrupted {
+                // 4.416：这一轮是**跑到一半被中断**，不是目录不在。
+                // 以前这两种都写成「根目录里没找到周更目录」，用户报告里两句话自相矛盾。
+                note = "这一轮扫盘没跑完（设备忙，扫到一半先停了），周更目录「\(StudioWeekly.folderName)」还没轮到"
+                    + " · 进「115 库」手动同步一次就会补上"
+            } else if rootFolders == nil {
                 note = "这轮没扫到周更目录：115 根目录没列出来（网络或被挡），稍后会自动再试"
             } else {
                 let names = (rootFolders ?? []).map(\.name).prefix(12).joined(separator: "、")
