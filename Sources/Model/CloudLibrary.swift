@@ -1697,7 +1697,7 @@ final class CloudLibrary {
                             touched += 1
                             // 改了名的这条，本机按番号/片名存过的封面索引就作废了：
                             // 老的「按名字借图」结果留着的话，卡上会继续挂别人的图。
-                            if renamed { CoverStore.shared.forget(itemID: file.pickcode) }
+                            if renamed { CoverStore.shared.forget(code: old.code, title: old.title) }
                         }
                         continue
                     }

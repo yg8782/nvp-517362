@@ -211,6 +211,19 @@ final class CoverStore: ObservableObject {
         saveHits()
     }
 
+    /// 4.396：这部片在网盘里改了名（或者番号被重新认出来）。
+    /// 按老番号 / 老片名存下来的那几条索引全部作废：
+    /// 不摘掉的话，卡片会一直挂着改名前那张图，或者借到别人按旧名字存的图。
+    func forget(code: String, title: String) {
+        let k = CoverStore.key(code: code, title: title)
+        guard !k.isEmpty else { return }
+        vendorOfficial.remove(k)
+        if let name = hits[k] ?? soft[k] { forget(name, key: k); return }
+        hits.removeValue(forKey: k)
+        soft.removeValue(forKey: k)
+        saveHits()
+    }
+
     /// 这条的封面（本地文件）。没有就返回 nil，界面显示占位、由 claim 去补。
     func cover(for item: VideoItem) -> URL? {
         let key = CoverStore.key(code: item.code, title: item.displayTitle)
