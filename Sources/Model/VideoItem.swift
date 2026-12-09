@@ -190,6 +190,11 @@ struct VideoItem: Identifiable, Hashable {
     ///
     /// 4.375/425：这一位只为了自检能自证 —— 「切区卡不卡」的修复有没有生效，
     /// 看这一行就够了，不用再去读二十行耗时数字。
+    ///
+    /// 4.421/473：**改成「一旦读回来过就一直算读回来」**（不再每轮预热开头归零）。
+    /// 用户那台机器上片单隔几分钟就重建一次，每重建一次就起一轮预热、把这一位打回 false，
+    /// 于是诊断里永远写「从磁盘读回：否」—— 哪怕表和缓存明明都是从盘上接过来的。
+    /// 这个标志要回答的是「这张表有没有从盘上继承过来」，不是「此刻这一轮是不是纯读盘」。
     private(set) static var maskFromDisk = false
     /// 每条的 facts（身份 / 4K / 中字）算完没有。
     ///
@@ -214,6 +219,12 @@ struct VideoItem: Identifiable, Hashable {
     private(set) static var warmStudiosSettled = false
     /// 阶段二没跑完时的原因（给报告说人话用）。
     private(set) static var warmStudiosNote = ""
+    /// 阶段二已经算过的条目 id。
+    ///
+    /// 4.421/473：片单反复重建时，每一轮阶段二都从头再算一遍是最亏的 ——
+    /// 两万多条、光「跳过日系和中文字幕片」这一遍也要几十毫秒，而真正贵的是
+    /// 那批带「欧美」标 / 4K 的片（每条二三十毫秒）。记下来只补新片就够了。
+    private static var studiosDoneIDs = Set<String>()
     /// 阶段一是不是正在跑。
     ///
     /// 4.374/424：自检等位图表时要用它做闸门。模拟器里主片单会被后台重建冲成空的，
@@ -689,7 +700,6 @@ struct VideoItem: Identifiable, Hashable {
         let token = nextWarmToken()
         Self.warmFinished = false
         Self.maskComplete = false
-        Self.maskFromDisk = false
         Self.factsWarmed = false
         Self.warmAllDone = false
         // 4.370/420：这里以前是 `guard VixenGroupCatalog.shared.ready else { return }`。
@@ -855,6 +865,8 @@ struct VideoItem: Identifiable, Hashable {
     /// 位图表早就建完了，`warmFinished` 却要等它们，报告里就永远「预热没跑完」。
     static func warmStudios(_ list: [VideoItem], token: UInt64, catalogReady: Bool) {
         Self.warmStudiosRunning = true
+        // 记的 id 只为省重算，别让它无限长（片单换过几轮会长出几万个）。
+        if Self.studiosDoneIDs.count > 80_000 { Self.studiosDoneIDs.removeAll(keepingCapacity: true) }
         Self.warmStudiosSettled = false
         Self.warmStudiosNote = ""
         DispatchQueue.global(qos: .background).async {
@@ -897,6 +909,14 @@ struct VideoItem: Identifiable, Hashable {
                 }
                 let end = min(i + chunk, list.count)
                 for it in list[i..<end] {
+                    // 4.421/473：**这一轮只算没算过的。**
+                    //
+                    // 片单在这台机器上隔几分钟就重建一次（扫盘分几批并进来、封面刷新也会触发），
+                    // 每重建一次就起一轮阶段二。以前每一轮都从第一条重算，于是「厂牌预热」
+                    // 在诊断里永远是「没结论」—— 不是因为慢，是每一轮都跑到一半被下一轮顶掉，
+                    // 永远走不到收尾那一行。现在记着谁算过了，新一轮只补新片，
+                    // 两万多条的重复轮次几毫秒就收尾，旗子也就能正常翻过去。
+                    if Self.studiosDoneIDs.contains(it.id) { continue }
                     // 4.411：日系番号 / 中文原盘在阶段二里是纯白跑。
                     //
                     // 「欧美TVB」那道门（`VaultCategory.eutvb.matches`）里，
@@ -908,7 +928,10 @@ struct VideoItem: Identifiable, Hashable {
                     // 跳过的代价：这两类日后切区时要现算一次 —— 但那一步本身就是
                     // 几十个字符的扫描（`looksJapanese` 是 unicode scalar 扫，
                     // `looksChineseNative` 是去噪后数汉字），比一次总账比对便宜两个数量级。
-                    if it.looksJapanese || it.looksChineseNative { continue }
+                    if it.looksJapanese || it.looksChineseNative {
+                        Self.studiosDoneIDs.insert(it.id)
+                        continue
+                    }
                     // 4.421：**跟欧美无关的杂物不再往下解析。**
                     //
                     // 厂牌 / 官网场景解析（`strictStudio`、`WesternScene.info`）只服务两件事：
@@ -918,11 +941,17 @@ struct VideoItem: Identifiable, Hashable {
                     // 两个核就这么被吃干净，界面跟着卡（自检里 1432 条要 45 秒就是这么来的）。
                     // 只给「带欧美标」或「真 4K」的片子解析，其余直接跳过。
                     let western = it.tags.contains("欧美")
-                    if !western, !it.is4KQuality { continue }
+                    if !western, !it.is4KQuality {
+                        Self.studiosDoneIDs.insert(it.id)
+                        continue
+                    }
                     _ = WesternScene.info(it.displayTitle)
+                    // 总账没就绪时 `strictStudio` 算的是空结论，这一条不能记成「算过了」，
+                    // 否则总账就绪之后也不会再补，欧美区去重就一直用冷缓存。
                     if catalogReady {
                         _ = it.studio
                         _ = it.strictStudio
+                        Self.studiosDoneIDs.insert(it.id)
                     }
                 }
                 i = end
@@ -1051,7 +1080,6 @@ struct VideoItem: Identifiable, Hashable {
         let token = nextWarmToken()
         Self.warmFinished = false
         Self.maskComplete = false
-        Self.maskFromDisk = false
         Self.factsWarmed = false
         Self.warmAllDone = false
         // 4.377/427：新一轮一起来，阶段二上一次的结论就不作数了。

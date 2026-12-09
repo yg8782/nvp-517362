@@ -5,15 +5,17 @@ import Foundation
 /// 为什么要这一层：
 /// 这张表以前只活在内存里，App 一重启就全没了。两万四千条要重新过一遍 `facts`，
 /// 再逐条对 14 个专区判一遍 —— 那几秒里用户切任何一个区，都是在主线程上现算。
-/// 423 报告里 Jasna「分区筛选 2589ms」（同一段代码 422 量到 83ms）就是这么来的：
-/// 表还没建全，`inZone` 走的是「逐条现算」那条兜底路。
-///
-/// 424 的办法是「自检先等预热建完再量」—— 数字好看了，但用户装上去照样卡。
-/// 等它算完不等于问题解决，只是把秒表按住了。
-///
-/// 这一层是真正的解：按「片单指纹」把表存成一份文件。
 ///   · 片单没变（绝大多数时候）：开机直接读回来，切区从第一秒就是查表；
 ///   · 片单变了：只算新增的那些，旧的原样保留，不用整库重来。
+///
+/// 4.421/473 这一版换了**存储格式**，原因是「从磁盘读回：否」一直报：
+/// 老格式用 `PropertyListEncoder` 把 `hash: UInt64` 存进 plist。plist 的整数只有
+/// 有符号 64 位那一路，哈希有一半的概率超过 `Int64.max` —— `try?` 又把错误吞了，
+/// 于是「写盘失败」这件事**一次都没露过面**，表现就是每次开机都在整库重算。
+/// 现在改成自己写一段二进制（magic + 定长头 + 逐条记录）：
+///   · 不经过 plist / Codable，`UInt64` 原样按位写；
+///   · 两万多条解开是纯内存拷贝，比解码字典快一个量级；
+///   · 写完立刻回读校验，成功与否都记在 `lastSaveNote` 里，诊断报告直接能看到。
 enum ZoneMaskDisk {
 
     /// 判定规则（`VaultCategory.matches` / `VideoItem.facts`）改了就把这里 +1，旧表自动作废。
@@ -21,59 +23,41 @@ enum ZoneMaskDisk {
     /// 这一条很重要：缓存不是越久越好。规则变了还在用旧表，用户看到的就是「明明改了却没变」，
     /// 那种问题查起来最费劲 —— 报告里哪儿都对不上。
     static let schema = 6
-    // 4.421：**从 5 提到 6。** 这一版改了 `matches(.eutvb)` 的两道门：
-    // 网盘里归到「115·欧美」的片直接进这一区（不再要求 8 厂牌 + 4K）。
-    // 老表里那些条目的这一位必须重算 —— 不然用户装上看到的还是空区，
-    // 又是那句「改了跟没改一样」。
-    // 4.413：**从 4 提到 5。** 这一版改了 `matches(.eutvb)` 的周更那一道
-    // （周更目录不再无条件进区，必须说出自己是 8 家之一）。用户机器上那张表里
-    // `01 + 02` / `06魔.mkv` / `11号.mkv` 那批仍旧带着 eutvb 位，不抬号就会原样读回来，
-    // 装上还是那一屏 —— 前面几轮「改了跟没改一样」全是这个原因。
-    //
-    // 4.408：**从 3 提到 4。**
-    //
-    // 4.408 又改了 `matches(.eutvb)`：中文原盘按片名硬挡（去噪后判汉字），
-    // 而且 `inZone` 那一道不再看这张表。位图也跟着作废重算，别留旧账。
-    //
-    // 4.437：**从 2 提到 3。**
-    //
-    // 4.437 改了 `matches(.eutvb)` 的周更那一道（中文原盘不再无条件进区），
-    // 老表里那批条目的 eutvb 位必须作废重算 —— 不然用户装上新手看到的还是一整屏中文剧集。
-    //
-    // 4.397：**从 1 提到 2。**
-    //
-    // 4.396 改了 `matches(.eutvb)` 的规则（中文合集不再进这一区），却没动这个号，
-    // 于是老用户盘上那张「片单指纹完全对得上」的表被原样读回来 —— 表里那几百条合集
-    // 还带着 eutvb 那位，查表命中就直接显示。用户装上新版看到的一模一样，
-    // 就是「明明改了却没变」。规则一改，这个号必须跟着 +1。
+    // 4.421：从 5 提到 6 —— 改了 `matches(.eutvb)` 的两道门（「115·欧美」标签直接进区）。
+    // 4.413：从 4 提到 5 —— 周更目录不再无条件进区，必须说出自己是 8 家之一。
+    // 4.408：从 3 提到 4 —— 中文原盘按片名硬挡。
+    // 4.397：从 1 提到 2 —— 中文合集不再进「欧美TVB」。
+    // 规则一改，这个号必须跟着 +1；旧表里那一位得重算，否则装上还是老样子。
 
-    struct Payload: Codable {
-        var schema: Int
-        var count: Int
-        var hash: UInt64
-        var catalogReady: Bool
-        /// 4.420：这份表里**真正带专区位**的条数。
-        ///
-        /// 为什么要单存一个数：4.419 云端自检读到过一张「1432 条、每条 8 字节全是 0」的表，
-        /// 行数、指纹全对，于是被当成有效表整张读回来 —— 用户开机看到的就是**所有专区全空**。
-        /// 行数对不代表表有用，这个数才是「表有没有内容」的唯一凭据。
-        var nonZero: Int = 0
-        var masks: [String: UInt64]
+    /// 二进制格式版本。跟 `schema` 不是一回事：
+    /// `schema` 管「判定规则变没变」（变了要重算位），这里管「文件怎么读」（变了只是换编码）。
+    private static let formatVersion: UInt8 = 2
+    private static let magic: [UInt8] = [0x4E, 0x56, 0x4D, 0x4B, 0x32, 0x00]   // "NVMK2\0"
+
+    /// 读盘 / 存盘的结果，给诊断报告用。
+    ///
+    /// 以前这两个动作失败得悄无声息：`try?` 吞掉一切，报告里只剩一句
+    /// 「从磁盘读回：否」，谁也说不清是没存上、还是存上了读不回来。
+    private(set) static var lastLoadNote = "还没读过"
+    private(set) static var lastSaveNote = "还没存过"
+    private(set) static var lastSavedCount = 0
+
+    struct Loaded {
+        /// 磁盘上那份表（可能只覆盖片单的一部分）
+        let masks: [String: UInt64]
+        let catalogReady: Bool
+        /// 片单指纹完全对得上、并且每一条 id 都在表里 —— 这份表可以直接整张用
+        let exact: Bool
+        /// 从旧 schema 迁过来时，有哪些位被清掉了、还需要重算。
+        var dirtyBits: UInt64 = 0
     }
 
-    /// 片单指纹：所有 id 过一遍 FNV-1a。
+    /// 片单指纹：每条 id 各自算一个散列再累加。
     ///
-    /// 只比条数不够 —— 片单换了内容但条数一样的时候（删一部、加一部）会误判成没变，
-    /// 于是拿着一张错位的老表去切区，卡片会落到错的专区里。
+    /// **与顺序无关。** 以前逐条串联算 FNV：id 的顺序一变指纹就变，
+    /// 而片单每次开机都是重新扫出来的（115 目录遍历顺序、并进来的新片位置都不固定），
+    /// 顺序一变 → 指纹对不上 → 这张表永远用不上。
     static func hash(_ ids: [String]) -> UInt64 {
-        // 4.420：**指纹与顺序无关。**
-        //
-        // 以前逐条「串联」算 FNV：id 的**顺序**一变，指纹就变。
-        // 而片单每次开机都是重新扫出来的（115 目录遍历顺序、并进来的新片位置都不固定），
-        // 顺序一变 → 指纹对不上 → 这张表永远用不上 → 每次开机整库重算两万多条。
-        // 用户那台真机上「从磁盘读回：否」连报几版，根子就是这里：不是没存，是每次都判「片单变了」。
-        //
-        // 现在每条各自算个散列再累加（加法与顺序无关），内容一样就一定对得上。
         var h: UInt64 = 0
         for s in ids {
             var x: UInt64 = 0xcbf2_9ce4_8422_2325
@@ -90,32 +74,65 @@ enum ZoneMaskDisk {
         return h
     }
 
-    private static var fileURL: URL? {
+    // MARK: - 文件位置
+
+    /// 主位置：Application Support。
+    private static var primaryURL: URL? {
         guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
                                                  in: .userDomainMask).first else { return nil }
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        return dir.appendingPathComponent("nv-zone-masks.bin")
+    }
+
+    /// 备用位置：Documents。主位置写不进去（沙盒权限、目录被清）时退到这儿。
+    private static var fallbackURL: URL? {
+        guard let dir = FileManager.default.urls(for: .documentDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        return dir.appendingPathComponent("nv-zone-masks.bin")
+    }
+
+    /// 老格式（plist）的位置，只用来做一次性迁移。
+    private static var legacyURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                 in: .userDomainMask).first else { return nil }
         return dir.appendingPathComponent("nv-zone-masks.plist")
     }
 
-    struct Loaded {
-        /// 磁盘上那份表（可能只覆盖片单的一部分）
-        let masks: [String: UInt64]
-        let catalogReady: Bool
-        /// 片单指纹完全对得上 —— 这份表可以直接整张用
-        let exact: Bool
-        /// 从旧 schema 迁过来时，有哪些位被清掉了、还需要重算。
-        ///
-        /// 4.415：以前 schema 一变就 `removeItem` —— 规则改一位，两万多条要整库重算，
-        /// 用户装上新版就是「打开直接卡死」。现在只作废真变了的那几位，其余原样留着。
-        var dirtyBits: UInt64 = 0
+    // MARK: - 旧的 plist 结构（只为迁移）
+
+    private struct LegacyPayload: Codable {
+        var schema: Int
+        var count: Int
+        var hash: UInt64
+        var catalogReady: Bool
+        var nonZero: Int?
+        var masks: [String: UInt64]
+
+        // 4.421：老文件里可能没有 `nonZero`、甚至 hash 存成了浮点。
+        // 手写 init 宽容一点，能救的表就救回来，别整份丢掉。
+        enum CodingKeys: String, CodingKey {
+            case schema, count, hash, catalogReady, nonZero, masks
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            schema = (try? c.decode(Int.self, forKey: .schema)) ?? 0
+            count = (try? c.decode(Int.self, forKey: .count)) ?? 0
+            hash = (try? c.decode(UInt64.self, forKey: .hash)) ?? 0
+            catalogReady = (try? c.decode(Bool.self, forKey: .catalogReady)) ?? false
+            nonZero = try? c.decode(Int.self, forKey: .nonZero)
+            masks = (try? c.decode([String: UInt64].self, forKey: .masks)) ?? [:]
+        }
+
+        func encode(to encoder: Encoder) throws {}
     }
 
-    /// 旧 schema 迁到这一版，只需要作废哪些位。
-    ///
-    /// 2 / 3 / 4 → 5 这几版改动全在 `matches(.eutvb)` 那道门上（中文合集、中文原盘、
-    /// 周更必须认出厂牌），别的区一个字没动。返回 nil 表示「不知道差异，别复用」。
+    // MARK: - 旧 schema 迁移
+
+    /// 2 / 3 / 4 / 5 → 6：改动全在 `matches(.eutvb)` 那道门上，别的区一个字没动。
+    /// 返回 nil 表示「不知道差异，别复用」。
     static func dirtyBitsForMigration(from old: Int) -> UInt64? {
         switch old {
         case 2, 3, 4, 5:
@@ -125,85 +142,205 @@ enum ZoneMaskDisk {
         }
     }
 
-    /// 读回来。
-    ///
-    /// 指纹对不上**不删文件**：片单只是多了几部新片的时候，旧表里那两万多条还全是对的，
-    /// 扔掉等于整库重算一遍（那就是两秒多的卡顿）。交给调用方按 id 挑能复用的。
-    /// 只有 schema（判定规则）变了才删 —— 那种情况旧表每一条都可能是错的。
+    // MARK: - 读
+
     static func load(ids: [String]) -> Loaded? {
-        guard let url = fileURL,
-              let data = try? Data(contentsOf: url),
-              let p = try? PropertyListDecoder().decode(Payload.self, from: data)
-        else { return nil }
-
-        // 4.420：**全 0 位的表不许用。**
-        //
-        // 4.419 自检里那张表就是这样：1432 条、指纹对得上、却一条专区位都没有，
-        // 被当成「片单没变，整张读回来」——开机各专区全空，比不缓存还糟。
-        // 这种表一律当坏的：删掉、重算。
-        let live = p.nonZero > 0 ? p.nonZero : p.masks.values.reduce(0) { $0 + ($1 == 0 ? 0 : 1) }
-        if !p.masks.isEmpty, live == 0 {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-        // 半张表（只存了一部分 id）不能当「整张对得上」用：
-        // 以前只看条数 + 指纹，可指纹是**当前片单**算的，跟表里到底写了几条没关系。
-        // 缺的那些条目读不回来就永远查不到 —— 界面上就是「这区少了一半」。
-        var coversAll = p.masks.count >= ids.count
-        if coversAll {
-            // 条数够不代表每条都在：旧表里可能混着已经删掉的条目。
-            for id in ids where p.masks[id] == nil { coversAll = false; break }
-        }
-
-        guard p.schema == schema else {
-            // 4.415：**不再整份删掉。**
-            //
-            // 4.414 及以前：规则一改 schema 就删表 → 用户两万四千条开机重算，
-            // 位图、facts、厂牌、官网总账全来一遍 —— 真机上就是「打开直接卡死」。
-            // 现在只有「片单指纹对得上 + 知道这次改的是哪几位」才复用：
-            // 旧表原样用，只把那几位清掉，交给调用方在后台补（`dirtyBits`）。
-            let hashOK = (p.count == ids.count && p.hash == hash(ids))
-            guard hashOK, let dirty = dirtyBitsForMigration(from: p.schema) else {
-                try? FileManager.default.removeItem(at: url)
-                return nil
+        let started = CFAbsoluteTimeGetCurrent()
+        if let raw = readBinary(from: primaryURL) ?? readBinary(from: fallbackURL) {
+            let p = raw
+            // 半张表（只存了一部分 id）不能当「整张对得上」用。
+            var coversAll = p.masks.count >= ids.count
+            if coversAll {
+                for id in ids where p.masks[id] == nil { coversAll = false; break }
             }
-            var reused = p.masks
-            if dirty != 0 { reused = reused.mapValues { $0 & ~dirty } }
-            return Loaded(masks: reused, catalogReady: p.catalogReady,
-                          exact: coversAll, dirtyBits: dirty)
+            let hashOK = (p.count == ids.count && p.hash == hash(ids))
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            if p.schema != schema {
+                guard hashOK, let dirty = dirtyBitsForMigration(from: p.schema) else {
+                    lastLoadNote = "格式 \(p.schema) 比这一版(\(schema)) 老，整份作废"
+                    drop()
+                    return nil
+                }
+                var reused = p.masks
+                if dirty != 0 { reused = reused.mapValues { $0 & ~dirty } }
+                lastLoadNote = "旧规则表迁过来（\(reused.count) 行 · 作废 1 位 · \(ms)ms）"
+                return Loaded(masks: reused, catalogReady: p.catalogReady,
+                              exact: coversAll, dirtyBits: dirty)
+            }
+            let exact = hashOK && coversAll
+            lastLoadNote = "读到 \(p.masks.count) 行 / 片单 \(ids.count) 条"
+                + (exact ? " · 指纹对得上" : (hashOK ? " · 片单多了几条" : " · 片单变过，按 id 复用"))
+                + " · \(ms)ms"
+            return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
         }
-        // 4.420：`exact` = 指纹对得上 **并且** 每一条 id 都在表里。
-        let exact = (p.count == ids.count && p.hash == hash(ids) && coversAll)
-        return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
+        // 老 plist 还在（从 4.420 及以前升上来的）：试着迁一份，迁不动就算了。
+        if let legacy = readLegacy(ids: ids) { return legacy }
+        if lastLoadNote == "还没读过" { lastLoadNote = "盘上没有这份表" }
+        return nil
     }
 
-    /// 存一份。调用方**必须在后台线程**调 —— 两万多条的编码不便宜。
+    private struct Raw {
+        let schema: Int
+        let count: Int
+        let hash: UInt64
+        let catalogReady: Bool
+        let masks: [String: UInt64]
+    }
+
+    private static func readBinary(from url: URL?, quiet: Bool = false) -> Raw? {
+        func note(_ s: String) { if !quiet { lastLoadNote = s } }
+        guard let url, let d = try? Data(contentsOf: url) else { return nil }
+        guard d.count > 24 else { note("文件太短（\(d.count) 字节）"); return nil }
+        let b = [UInt8](d)
+        for (i, m) in magic.enumerated() where b[i] != m {
+            note("文件头不对（第 \(i) 字节）")
+            return nil
+        }
+        var p = magic.count
+        guard b[p] == formatVersion else {
+            note("编码版本 \(b[p]) 不是 \(formatVersion)")
+            return nil
+        }
+        p += 1
+        func u32() -> UInt32 {
+            let v = UInt32(b[p]) | (UInt32(b[p + 1]) << 8)
+                | (UInt32(b[p + 2]) << 16) | (UInt32(b[p + 3]) << 24)
+            p += 4
+            return v
+        }
+        func i32() -> Int { Int(Int32(bitPattern: u32())) }
+        func u64() -> UInt64 {
+            defer { p += 8 }
+            var v: UInt64 = 0
+            for k in 0..<8 { v |= UInt64(b[p + k]) << (8 * UInt64(k)) }
+            return v
+        }
+        guard p + 18 <= b.count else { note("头部不完整"); return nil }
+        let sch = i32()
+        let count = i32()
+        let h = u64()
+        guard p < b.count else { note("头部不完整"); return nil }
+        let ready = b[p] != 0
+        p += 1
+        guard p + 4 <= b.count else { note("头部不完整"); return nil }
+        let rows = i32()
+        guard rows >= 0, rows < 400_000 else { note("行数异常 \(rows)"); return nil }
+        var masks = [String: UInt64](minimumCapacity: rows)
+        for _ in 0..<rows {
+            guard p + 2 <= b.count else { note("记录被截断"); return nil }
+            let n = Int(b[p]) | (Int(b[p + 1]) << 8)
+            p += 2
+            guard p + n + 8 <= b.count else { note("记录被截断"); return nil }
+            let s = String(decoding: b[p..<(p + n)], as: UTF8.self)
+            p += n
+            var m: UInt64 = 0
+            for k in 0..<8 { m |= UInt64(b[p + k]) << (8 * UInt64(k)) }
+            p += 8
+            masks[s] = m
+        }
+        // 全 0 位的表不许用：行数、指纹全对，可一条专区位都没有 —— 开机各专区全空。
+        if !masks.isEmpty, masks.values.allSatisfy({ $0 == 0 }) {
+            note("表里全是 0 位（坏表），作废")
+            drop()
+            return nil
+        }
+        return Raw(schema: sch, count: count, hash: h, catalogReady: ready, masks: masks)
+    }
+
+    private static func readLegacy(ids: [String]) -> Loaded? {
+        guard let url = legacyURL, let data = try? Data(contentsOf: url) else { return nil }
+        guard let p = try? PropertyListDecoder().decode(LegacyPayload.self, from: data),
+              !p.masks.isEmpty else {
+            lastLoadNote = "旧表读不出来"
+            return nil
+        }
+        if p.masks.values.allSatisfy({ $0 == 0 }) {
+            try? FileManager.default.removeItem(at: url)
+            lastLoadNote = "旧表全是 0 位，作废"
+            return nil
+        }
+        let dirty = p.schema == schema ? UInt64(0) : (dirtyBitsForMigration(from: p.schema) ?? ~UInt64(0))
+        if dirty == ~UInt64(0) {
+            try? FileManager.default.removeItem(at: url)
+            lastLoadNote = "旧表规则太老，作废"
+            return nil
+        }
+        var reused = p.masks
+        if dirty != 0 { reused = reused.mapValues { $0 & ~dirty } }
+        var coversAll = reused.count >= ids.count
+        if coversAll { for id in ids where reused[id] == nil { coversAll = false; break } }
+        lastLoadNote = "旧格式迁过来 \(reused.count) 行"
+        // 迁完立刻按新格式存一份，下次就不用再走这条老路。
+        saveAsync(masks: reused, ids: ids, catalogReady: p.catalogReady)
+        return Loaded(masks: reused, catalogReady: p.catalogReady, exact: coversAll, dirtyBits: dirty)
+    }
+
+    // MARK: - 写
+
     static func save(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
-        guard let url = fileURL else { return }
-        // 4.420：**不许用一张全 0 位的表盖掉盘上那份好的。**
-        //
-        // 片单拿到手但条目还没喂全（扫盘中间态、刚重建的空壳）时算出来的位就是全 0；
-        // 照旧写下去，下一次开机读回来的就是「1432 条、条条没有专区」——
-        // 各专区全空，用户以为片子全丢了。
-        if !ids.isEmpty, !masks.isEmpty, masks.values.allSatisfy({ $0 == 0 }) { return }
-        var live = 0
-        for (_, m) in masks where m != 0 { live += 1 }
-        let p = Payload(schema: schema, count: ids.count, hash: hash(ids),
-                        catalogReady: catalogReady, nonZero: live, masks: masks)
-        let enc = PropertyListEncoder()
-        enc.outputFormat = .binary
-        guard let data = try? enc.encode(p) else { return }
-        // `write(options: .atomic)` 自己就是「先写临时文件再换上去」，
-        // 写到一半被杀掉不会留下半截文件。
-        //
-        // 以前这里用 replaceItemAt，而它要求目标文件**已经存在** ——
-        // 第一次保存时文件还不存在，那一下就抛错、被 catch 吞掉，
-        // 结果是这份缓存永远存不上：每次开机都在重算，看上去就像「改了没生效」。
-        try? data.write(to: url, options: .atomic)
+        // 空表不写：这一轮还没算，写下去只会把好的那份盖掉。
+        if masks.isEmpty { lastSaveNote = "这一轮没有可写的位"; return }
+        // 不许用一张全 0 位的表盖掉盘上那份好的：片单拿到手但条目还没喂全时算出来的就是全 0。
+        if !ids.isEmpty, masks.values.allSatisfy({ $0 == 0 }) {
+            lastSaveNote = "全 0 位的表，不写"
+            return
+        }
+        var d = Data()
+        d.append(contentsOf: magic)
+        d.append(formatVersion)
+        appendI32(&d, schema)
+        appendI32(&d, ids.count)
+        appendU64(&d, hash(ids))
+        d.append(catalogReady ? 1 : 0)
+        appendI32(&d, masks.count)
+        for (k, v) in masks {
+            let bytes = Array(k.utf8)
+            let n = min(bytes.count, 255)
+            d.append(UInt8(n & 0xFF))
+            d.append(UInt8((n >> 8) & 0xFF))
+            d.append(contentsOf: bytes[0..<n])
+            appendU64(&d, v)
+        }
+        var wrote: URL?
+        for target in [primaryURL, fallbackURL].compactMap({ $0 }) {
+            if (try? d.write(to: target, options: .atomic)) != nil { wrote = target; break }
+        }
+        guard let url = wrote else {
+            lastSaveNote = "两个位置都写不进去"
+            return
+        }
+        // 写完立刻回读校验 —— 「存上了但读不回来」以前是隐形的，现在当场就能看见。
+        if let back = readBinary(from: url, quiet: true), back.masks.count == masks.count, back.schema == schema {
+            lastSaveNote = "已存 \(masks.count) 行（回读校验通过）"
+            lastSavedCount = masks.count
+        } else {
+            lastSaveNote = "存了但回读校验没过（\(masks.count) 行）"
+        }
+    }
+
+    /// 后台存一份 —— 两万多条的编码不便宜，别占着调用方的线程。
+    static func saveAsync(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
+        DispatchQueue.global(qos: .utility).async {
+            save(masks: masks, ids: ids, catalogReady: catalogReady)
+        }
+    }
+
+    private static func appendI32(_ d: inout Data, _ v: Int) {
+        let x = UInt32(bitPattern: Int32(clamping: v))
+        d.append(UInt8(x & 0xFF))
+        d.append(UInt8((x >> 8) & 0xFF))
+        d.append(UInt8((x >> 16) & 0xFF))
+        d.append(UInt8((x >> 24) & 0xFF))
+    }
+
+    private static func appendU64(_ d: inout Data, _ v: UInt64) {
+        for k in 0..<8 { d.append(UInt8((v >> (8 * UInt64(k))) & 0xFF)) }
     }
 
     static func drop() {
-        guard let url = fileURL else { return }
-        try? FileManager.default.removeItem(at: url)
+        for u in [primaryURL, fallbackURL].compactMap({ $0 }) {
+            try? FileManager.default.removeItem(at: u)
+        }
+        if let l = legacyURL { try? FileManager.default.removeItem(at: l) }
     }
 }

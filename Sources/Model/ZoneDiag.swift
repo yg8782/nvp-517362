@@ -47,6 +47,11 @@ enum ZoneDiag {
                    + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
                    + " · 厂牌预热：\(stats.studiosDone ? "跑完" : (stats.studiosSettled ? "有结论没跑完" : "没结论"))"
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
+        // 4.421/473：落盘这一层以前只有「是/否」两种结果，出了事查不下去。
+        // 现在把存/读各自的原话抄进报告：是没存上、存上了读不回来，还是片单变了只复用了一部分，
+        // 一眼就能分出来（用户那份报告连报几版「从磁盘读回：否」，根子就在这儿）。
+        out.append("位图表落盘：这次读 \(ZoneMaskDisk.lastLoadNote)"
+                   + " · 上次存 \(ZoneMaskDisk.lastSaveNote)")
 
         // 几个一次性修复的旗号：装上新版没变化，一半是这里没翻。
         let d = UserDefaults.standard
@@ -112,6 +117,7 @@ enum ZoneDiag {
         var noCode: [String] = []
         var noBundle: [String] = []
         var noURL: [String] = []
+        var bundleHit = 0
         var scanned = 0
         // 4.416：这里以前也是 `category.matches`（整库再跑一遍最贵的那一道）。
         // 现在只按查表结果取本区的片，扫 600 条封面对账。
@@ -121,15 +127,26 @@ enum ZoneDiag {
             let label = it.code.isEmpty
                 ? "（无番号）" + String(it.displayTitle.prefix(40))
                 : it.code
+            // 4.421/473：**这一栏以前在说谎。**
+            //
+            // 它只问 `CoverStore.cover`（联网缓存那张表），而屏幕上真正铺的图
+            // 有很大一部分是**随包离线封面**（`CoverBundle`）—— 那条路根本不经过这里。
+            // 于是用户每一份报告都是「本机一张都没取到 504 部」，人以为整区全黑，
+            // 我们照着这句话去补图、去改取图链，全是在追一个不存在的缺口。
+            // 现在按**界面真正用的顺序**判：本机缓存的官图 → 随包离线图 → 条目自带图。
+            let bundled = CoverBundle.url(for: it) != nil
+            if bundled { bundleHit += 1 }
             if it.code.isEmpty {
                 noCode.append(label)
-            } else if !CoverBundle.isBundled(it.code) {
+            } else if !bundled {
                 noBundle.append(label)
             }
-            if CoverStore.shared.cover(for: it) == nil { noURL.append(label) }
+            let cached = CoverStore.shared.cover(for: it) != nil
+            let own = !it.coverPath.isEmpty
+            if !bundled, !cached, !own { noURL.append(label) }
         }
-        out.append("封面：番号没认出来 \(noCode.count) 部 · 随包离线图没有 \(noBundle.count) 部"
-                   + " · 本机一张都没取到 \(noURL.count) 部"
+        out.append("封面：番号没认出来 \(noCode.count) 部 · 随包有图 \(bundleHit) 部"
+                   + " · 随包缺 \(noBundle.count) 部 · 两样都没有（会显示占位）\(noURL.count) 部"
                    + "（扫了本区 \(scanned) 部）")
         if !noCode.isEmpty {
             out.append("—— 番号没认出来（没番号就查不到封面，黑卡主因）——")
@@ -140,7 +157,7 @@ enum ZoneDiag {
             out.append(noBundle.joined(separator: " "))
         }
         if !noURL.isEmpty {
-            out.append("—— 本机没图（黑卡就是这批）——")
+            out.append("—— 随包和本机缓存都没有（黑卡就是这批）——")
             out.append(noURL.prefix(200).joined(separator: " "))
         }
 
