@@ -333,7 +333,7 @@ enum NVLayoutProbe {
 /// 卡顿卡在哪个阶段、有多少卡根本拿不到封面地址。
 enum NVVerdict {
 
-    static func lines(maskRows: Int, maskTotal: Int, warmFinished: Bool, maskComplete: Bool,
+    static func lines(maskRows: Int, maskNonZero: Int = -1, maskTotal: Int, warmFinished: Bool, maskComplete: Bool,
                       catalogReady: Bool,
                       stalls: [NVStallHit],
                       zoneTops: [(title: String, seg: String, ms: Double, total: Double)],
@@ -355,6 +355,14 @@ enum NVVerdict {
             // 被拉闸停掉、缓存一样是空的。现在按「有没有真跑完」判，原因照实写。
             add("阶段二（厂牌/欧美解析）没跑完（\(coldNote.isEmpty ? "原因没记下来" : coldNote)）"
                 + " ——「去重 / 去重·解析」这两行是冷缓存，别拿它们判界面快慢；列表和切区照旧可参考")
+        }
+
+        // 0.5 4.420：表**行数对、位全是 0** —— 这一条必须最先喊。
+        //    4.419 的报告就是「1432/1432 建全了」，可各专区清一色 0 条：
+        //    行数只说明字典里有几个键，说明不了每条到底带没带专区。
+        if maskRows > 0, maskNonZero == 0 {
+            add("位图表 \(maskRows) 条**全是 0 位** —— 表在、内容空（读回了一张坏表）"
+                + "；这一版的读盘校验会把它判成坏表重算，看到这句说明校验没生效")
         }
 
         // 1. 位图表：这一条是切区慢的总开关。表没建全，每个区都在逐条现算，

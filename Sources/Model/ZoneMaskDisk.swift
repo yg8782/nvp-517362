@@ -48,6 +48,12 @@ enum ZoneMaskDisk {
         var count: Int
         var hash: UInt64
         var catalogReady: Bool
+        /// 4.420：这份表里**真正带专区位**的条数。
+        ///
+        /// 为什么要单存一个数：4.419 云端自检读到过一张「1432 条、每条 8 字节全是 0」的表，
+        /// 行数、指纹全对，于是被当成有效表整张读回来 —— 用户开机看到的就是**所有专区全空**。
+        /// 行数对不代表表有用，这个数才是「表有没有内容」的唯一凭据。
+        var nonZero: Int = 0
         var masks: [String: UInt64]
     }
 
@@ -56,15 +62,26 @@ enum ZoneMaskDisk {
     /// 只比条数不够 —— 片单换了内容但条数一样的时候（删一部、加一部）会误判成没变，
     /// 于是拿着一张错位的老表去切区，卡片会落到错的专区里。
     static func hash(_ ids: [String]) -> UInt64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        // 4.420：**指纹与顺序无关。**
+        //
+        // 以前逐条「串联」算 FNV：id 的**顺序**一变，指纹就变。
+        // 而片单每次开机都是重新扫出来的（115 目录遍历顺序、并进来的新片位置都不固定），
+        // 顺序一变 → 指纹对不上 → 这张表永远用不上 → 每次开机整库重算两万多条。
+        // 用户那台真机上「从磁盘读回：否」连报几版，根子就是这里：不是没存，是每次都判「片单变了」。
+        //
+        // 现在每条各自算个散列再累加（加法与顺序无关），内容一样就一定对得上。
+        var h: UInt64 = 0
         for s in ids {
+            var x: UInt64 = 0xcbf2_9ce4_8422_2325
             for b in s.utf8 {
-                h ^= UInt64(b)
-                h = h &* 0x0000_0100_0000_01b3
+                x ^= UInt64(b)
+                x = x &* 0x0000_0100_0000_01b3
             }
-            // 每条之间插一个分隔位，免得 ["ab","c"] 和 ["a","bc"] 撞上
-            h ^= 0xff
-            h = h &* 0x0000_0100_0000_01b3
+            // 搅一下，避免「两条 id 换位相加抵掉」这类弱碰撞
+            x ^= x >> 33
+            x = x &* 0xff51_afd7_ed55_8ccd
+            x ^= x >> 29
+            h = h &+ x
         }
         return h
     }
@@ -115,6 +132,25 @@ enum ZoneMaskDisk {
               let p = try? PropertyListDecoder().decode(Payload.self, from: data)
         else { return nil }
 
+        // 4.420：**全 0 位的表不许用。**
+        //
+        // 4.419 自检里那张表就是这样：1432 条、指纹对得上、却一条专区位都没有，
+        // 被当成「片单没变，整张读回来」——开机各专区全空，比不缓存还糟。
+        // 这种表一律当坏的：删掉、重算。
+        let live = p.nonZero > 0 ? p.nonZero : p.masks.values.reduce(0) { $0 + ($1 == 0 ? 0 : 1) }
+        if !p.masks.isEmpty, live == 0 {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        // 半张表（只存了一部分 id）不能当「整张对得上」用：
+        // 以前只看条数 + 指纹，可指纹是**当前片单**算的，跟表里到底写了几条没关系。
+        // 缺的那些条目读不回来就永远查不到 —— 界面上就是「这区少了一半」。
+        var coversAll = p.masks.count >= ids.count
+        if coversAll {
+            // 条数够不代表每条都在：旧表里可能混着已经删掉的条目。
+            for id in ids where p.masks[id] == nil { coversAll = false; break }
+        }
+
         guard p.schema == schema else {
             // 4.415：**不再整份删掉。**
             //
@@ -130,17 +166,26 @@ enum ZoneMaskDisk {
             var reused = p.masks
             if dirty != 0 { reused = reused.mapValues { $0 & ~dirty } }
             return Loaded(masks: reused, catalogReady: p.catalogReady,
-                          exact: true, dirtyBits: dirty)
+                          exact: coversAll, dirtyBits: dirty)
         }
-        let exact = (p.count == ids.count && p.hash == hash(ids))
+        // 4.420：`exact` = 指纹对得上 **并且** 每一条 id 都在表里。
+        let exact = (p.count == ids.count && p.hash == hash(ids) && coversAll)
         return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
     }
 
     /// 存一份。调用方**必须在后台线程**调 —— 两万多条的编码不便宜。
     static func save(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
         guard let url = fileURL else { return }
+        // 4.420：**不许用一张全 0 位的表盖掉盘上那份好的。**
+        //
+        // 片单拿到手但条目还没喂全（扫盘中间态、刚重建的空壳）时算出来的位就是全 0；
+        // 照旧写下去，下一次开机读回来的就是「1432 条、条条没有专区」——
+        // 各专区全空，用户以为片子全丢了。
+        if !ids.isEmpty, !masks.isEmpty, masks.values.allSatisfy({ $0 == 0 }) { return }
+        var live = 0
+        for (_, m) in masks where m != 0 { live += 1 }
         let p = Payload(schema: schema, count: ids.count, hash: hash(ids),
-                        catalogReady: catalogReady, masks: masks)
+                        catalogReady: catalogReady, nonZero: live, masks: masks)
         let enc = PropertyListEncoder()
         enc.outputFormat = .binary
         guard let data = try? enc.encode(p) else { return }

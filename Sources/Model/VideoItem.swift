@@ -225,15 +225,21 @@ struct VideoItem: Identifiable, Hashable {
     /// 自检用：位图表建了多少条 / 建的时候总账就绪没有。
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
     /// 报告里没这一行，就只能看着各区毫秒数干猜。
-    static var maskStats: (rows: Int, finished: Bool, hasCatalog: Bool, complete: Bool,
+    static var maskStats: (rows: Int, nonZero: Int, finished: Bool, hasCatalog: Bool, complete: Bool,
                            studiosSettled: Bool, studiosNote: String, studiosDone: Bool) {
         maskLock.lock()
         let n = maskCache.count
+        // 4.420：**「有几条真的带专区位」必须单独报出来。**
+        //
+        // 4.419 云端自检出了一份「位图表 1432/1432 条建全了、各专区却全是 0 条」的报告：
+        // 行数对得上，可每一行的位是 0 —— 只看行数根本发现不了，得看这个数。
+        var live = 0
+        for (_, m) in maskCache where m != 0 { live += 1 }
         maskLock.unlock()
         // 4.378/428：`settled` 只说明「阶段二有结论」，不代表它跑完了 ——
         // 被 HeavyGuard 拉闸、被新一轮顶掉，都算「有结论」，但那时厂牌/欧美解析的缓存是空的。
         // 报告要区分这两件事：一个是「这一轮就这么结束了」，一个是「缓存热的」。
-        return (n, warmFinished, maskHasCatalog, maskComplete,
+        return (n, live, warmFinished, maskHasCatalog, maskComplete,
                 warmStudiosSettled, warmStudiosNote, warmAllDone)
     }
 

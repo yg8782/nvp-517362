@@ -558,7 +558,7 @@ final class NVSelfCheck: ObservableObject {
         // 拿数组条数当分母，报告就会永远说「差几条」。这里按唯一 id 算，重复的条数单独写出来。
         let uniqueIDs = Set(store.items.map { $0.id }).count
         let dupCount = store.items.count - uniqueIDs
-        let verdict = NVVerdict.lines(maskRows: mask.rows,
+        let verdict = NVVerdict.lines(maskRows: mask.rows, maskNonZero: mask.nonZero,
                                       maskTotal: max(uniqueIDs, 1),
                                       warmFinished: mask.finished,
                                       maskComplete: mask.complete,
@@ -577,7 +577,7 @@ final class NVSelfCheck: ObservableObject {
             out += geoLines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         }
         out += "\n【内部状态】\n"
-        out += "  位图表 \(mask.rows) 条 / 片单唯一 id \(uniqueIDs) 条"
+        out += "  位图表 \(mask.rows) 条（其中 \(mask.nonZero) 条带专区位，0 条 = 各专区全空） / 片单唯一 id \(uniqueIDs) 条"
         out += dupCount > 0 ? "（片单 \(store.items.count) 条里有 \(dupCount) 条重复 id）" : ""
         out += " · "
         out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · "

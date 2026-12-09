@@ -354,6 +354,16 @@ jobs:
           print("专区条目合计:", total)
           if total <= 0:
               raise SystemExit("FAILED: 所有专区都是 0 条，界面没吃到片库")
+          # 4.420：只看「合计 > 0」放过了 4.419 那版 —— 当时只有磁力库 15 条 +
+          # 索菲娅 6 条撑住了合计，日系各区清一色 0 条，包照样被判通过。
+          # 现在按「固定样本里一定有的那几区」逐区断言。
+          must = {"jasna", "ltx", "cloud115"}
+          got = {z["id"]: z.get("items", 0) for z in zones}
+          bad = {k: got.get(k, 0) for k in must if got.get(k, 0) <= 0}
+          print("关键分区:", {k: got.get(k, 0) for k in sorted(must)})
+          if bad:
+              raise SystemExit("FAILED: 这几区在固定样本上是空的 " + str(bad)
+                               + " —— 位图表可能读回了一张全 0 位的表，或者分类判定被改坏了")
           stalls = d.get("stalls", [])
           worst = max([s["ms"] for s in stalls], default=0)
           print("主线程最大卡顿:", worst, "ms · 次数", len(stalls))
