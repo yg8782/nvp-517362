@@ -130,13 +130,12 @@ enum NVLayoutProbe {
             // 421 报告里「平均裁掉 25% · 裁超 20% 的 15 张」就是这条。
             return VGScene.portraitAspect
         case .sophia:
-            // 4.400：Sophia 那一格走的是独立视图（SophiaSpecialView.card），
-            // 卡框写死 16:9 横框 + tallFit —— 她的片封面就是 115 那条 16:9 的画面，
-            // 本来整张铺满、一个像素都不裁。
-            // 探针以前按 default 的 2:3 去比，于是 4.399 的自检报
-            // 「Sophia 框 0.667 · 图平均 1.486 · 平均裁掉 55%」——
-            // 那是拿尺子量错了地方，不是屏幕上真被裁。
-            return 16.0 / 9.0
+            // 4.418：Sophia 那一格的卡框在 4.404 就改成官网那一档了
+            // （`SophiaSpecialView.card` 用的是 `CoverStore.officialWideAspect` = 800×538），
+            // 可这把尺子还停在老值 16:9 上 —— 于是 4.418 的自检又报
+            // 「框 1.778 · 图平均 1.486 · 平均裁 16%」，屏幕上其实一个像素没裁。
+            // 尺子跟视图对齐，别再让假告警带着人去改本来对的东西。
+            return CoverStore.officialWideAspect
         default:
             return 2.0 / 3.0
         }

@@ -700,8 +700,15 @@ struct VideoItem: Identifiable, Hashable {
                 // 读盘只备了位图。切区命中位图时压根不碰 facts，不置真没有任何代价；
                 // 置真了反而会让别处以为 facts 能用，读到没算过的条目。
                 NVStage.tick("预热·读盘 \(snap.masks.count)/\(list.count)")
-                _ = SophiaVault.pickCached(from: list)
+                // 4.418：**这一句必须先点**（跟建表那条分支同一个道理）。
+                // 读盘这条分支上，它前面一直夹着 `SophiaVault.pickCached`——
+                // 整库逐条认她的名字，一千多条也要几秒。自检看到「表建全 + 阶段二没在跑」
+                // 满 3 秒就判「阶段二没起来」，于是 4.418 那轮报告仍然挂着这条红字，
+                // 而屏幕上是好的。现在先把阶段二点着，索菲娅那一步丢到后面去。
                 warmStudios(list, token: token, catalogReady: catalogReady)
+                DispatchQueue.global(qos: .utility).async {
+                    _ = SophiaVault.pickCached(from: list)
+                }
                 return
             }
             // 片单变了（多几部 / 少几部）：旧表里对得上的原样留着，只算新来的那些。
