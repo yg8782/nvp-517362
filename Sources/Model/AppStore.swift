@@ -2101,7 +2101,7 @@ final class AppStore: ObservableObject {
                 // 不然筛选条点进去会蹦出「区里有、但这条不算这家」的片。
                 // 中文合集那一格是整块目录收的，片名写法不统一，按宽松的厂牌认。
                 if category == .eutvb {
-                    list = list.filter { $0.strictStudio == studio }
+                    list = list.filter { ($0.studio.isEmpty ? $0.strictStudio : $0.studio) == studio }
                 } else {
                     list = list.filter { $0.studio == studio }
                 }
@@ -2687,7 +2687,10 @@ final class AppStore: ObservableObject {
     /// 用来区分「这一类真没片」和「片在、只是被筛选/搜索滤掉了」——两种情况提示不能一样。
     var hasItemsInCategory: Bool {
         guard section == .home else { return false }
-        return items.contains { category.matches($0, favorites: favorites) }
+        // 4.421：这里以前对整库逐条跑 `category.matches` —— 而「欧美TVB」那一道
+        // 要拿片名去官网总账里比，主线程上就是几百毫秒到几秒。改成查表快照。
+        let snap = VideoItem.maskSnapshot()
+        return items.contains { $0.inZone(category, favorites: favorites, snapshot: snap) }
     }
 
     /// 筛选条里的大厂：固定七家，顺序跟网页一样
@@ -2710,7 +2713,8 @@ final class AppStore: ObservableObject {
     var studiosInLibrary: [String] {
         // 欧美TVB 只收 4K 时，某一家厂只有 1080 的片就别在筛选条上占一格——
         // 否则点进去一片空白，看着像「这家没资源」。别的区（欧美大厂 / 4K）照旧按全库算。
-        let only4K = section == .home && category == .eutvb
+        // 4.421：这一区不再只收 4K（网盘里归到欧美的 1080 也进），筛选条别再把它们藏掉。
+        let only4K = false
         // 欧美TVB 用 strictStudio：筛选条上出现的每一家，点进去必须真有片
         let strict = section == .home && category == .eutvb
         // 4.415：**一次遍历，别拿每个厂牌各扫一遍全库。**
@@ -2720,7 +2724,9 @@ final class AppStore: ObservableObject {
         var present = Set<String>()
         for it in items {
             if only4K, !it.is4KQuality { continue }
-            let s = strict ? it.strictStudio : it.studio
+            // 4.421：网盘里那批靠标签厂牌（总账没就绪时 strictStudio 一定是空），
+            // 所以先看标签，再退回严格口径 —— 两边都认，筛选条才不会空。
+            let s = strict ? (it.studio.isEmpty ? it.strictStudio : it.studio) : it.studio
             if !s.isEmpty { present.insert(s) }
         }
         return VideoItem.studios.filter { present.contains($0) }

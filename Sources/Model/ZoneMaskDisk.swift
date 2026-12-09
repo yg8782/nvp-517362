@@ -20,7 +20,11 @@ enum ZoneMaskDisk {
     ///
     /// 这一条很重要：缓存不是越久越好。规则变了还在用旧表，用户看到的就是「明明改了却没变」，
     /// 那种问题查起来最费劲 —— 报告里哪儿都对不上。
-    static let schema = 5
+    static let schema = 6
+    // 4.421：**从 5 提到 6。** 这一版改了 `matches(.eutvb)` 的两道门：
+    // 网盘里归到「115·欧美」的片直接进这一区（不再要求 8 厂牌 + 4K）。
+    // 老表里那些条目的这一位必须重算 —— 不然用户装上看到的还是空区，
+    // 又是那句「改了跟没改一样」。
     // 4.413：**从 4 提到 5。** 这一版改了 `matches(.eutvb)` 的周更那一道
     // （周更目录不再无条件进区，必须说出自己是 8 家之一）。用户机器上那张表里
     // `01 + 02` / `06魔.mkv` / `11号.mkv` 那批仍旧带着 eutvb 位，不抬号就会原样读回来，
@@ -114,7 +118,7 @@ enum ZoneMaskDisk {
     /// 周更必须认出厂牌），别的区一个字没动。返回 nil 表示「不知道差异，别复用」。
     static func dirtyBitsForMigration(from old: Int) -> UInt64? {
         switch old {
-        case 2, 3, 4:
+        case 2, 3, 4, 5:
             return VaultCategory.eutvb.bit
         default:
             return nil

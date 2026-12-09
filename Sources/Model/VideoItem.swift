@@ -325,10 +325,31 @@ struct VideoItem: Identifiable, Hashable {
     /// 只用已经缓存好的字段（`looksJapanese` / 4K / 厂牌标签），**绝不去碰官网总账**。
     /// 用途只有一个：位图还没按总账补齐的那几十秒里，这个区不是空的。
     /// 精确结论由后台补丁写回位表，补完这个函数就不再被走到。
+    /// 目录名是不是「周更落地目录」那一类（`2026欧美TVB4K合集`）—— 纯字符串判断。
+    ///
+    /// 4.421：`matches` 是在后台核上跑的，而 `CloudLibrary` 整个类在主线程隔离上，
+    /// 从预热里直接调它会被编译器拦住（也会把主线程拖进来）。这里只做字符串判断，
+    /// 口径跟 `CloudLibrary.isWeeklyFolder` 的最宽那一条一致：带 tvb、带 4k 或「合集」，
+    /// 但「中文 / 中字 / 历年 / 精选」那几类合集不算。
+    static func folderLooksWeekly(_ folder: String) -> Bool {
+        let f = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !f.isEmpty else { return false }
+        let low = f.lowercased()
+        if low.contains("中文") || low.contains("中字") { return false }
+        if low.contains("历年") || low.contains("精选") { return false }
+        guard low.contains("tvb") else { return false }
+        return low.contains("4k") || f.contains("合集")
+    }
+
     static func cheapEutvb(_ it: VideoItem) -> Bool {
         let pre = preFlag(it)
         if pre.pack || pre.cn || pre.jp { return false }
+        if it.tags.contains(VideoItem.eutvbPackTag) { return false }
+        if it.tags.contains(VideoItem.kakaTag) || it.tags.contains(VideoItem.packTag) { return false }
+        // 4.421：跟 `matches(.eutvb)` 保持同一套口径 —— 网盘里归到欧美的直接算。
+        if it.tags.contains("115·欧美") { return true }
         let weekly = it.tags.contains(VideoItem.weeklyTag)
+            || VideoItem.folderLooksWeekly(it.folder)
         if !weekly, it.surelyNot4K { return false }
         if it.studio.isEmpty { return false }
         return weekly ? true : it.is4KQuality
@@ -903,7 +924,11 @@ struct VideoItem: Identifiable, Hashable {
                 // 阶段二把 strictStudio 全算过一遍了，借这一刻把「欧美TVB」那一位补齐。
                 // 不补的话：磁盘上那张表永远记着「建表时总账没就绪」，eutvb 区
                 // 每次切过去都要逐条现算 —— 而且这个状态会跟着表一起落盘，再也补不上。
-                if catalogReady { Self.patchEutvb(list, token: token) }
+                //
+                // 4.421：**总账没就绪也要补。** 这一区现在主要看「115·欧美」标签，
+                // 不再依赖官网总账；以前卡在 `if catalogReady` 上，总账一直没就绪，
+                // 这一位就永远不补、整区永远是 0（用户 12-10 的报告就是这样）。
+                Self.patchEutvb(list, token: token)
                 Self.warmAllDone = true
             } else {
                 stop = "被新一轮预热顶掉"
@@ -1089,6 +1114,26 @@ struct VideoItem: Identifiable, Hashable {
             already.reserveCapacity(list.count)
             if !inMem.isEmpty {
                 for it in list where inMem[it.id] != nil { already.insert(it.id) }
+            }
+            // 4.421：**盘上那张表就算「不是整张」，也要接过来用。**
+            //
+            // 12-10 的诊断是决定性证据：位图表 24735 行 / 主片单 24740 条 —— 只差 5 条，
+            // 可就因为 `exact` 要求「每一条都在表里」，整张表被丢掉，
+            // 两万多条从头再算一遍：facts、14 个区判定全来一遍，真机上就是开机后几分钟的满负荷
+            // （用户反复说的「卡顿」），而报告里只写一句「从磁盘读回：否」。
+            //
+            // 现在：非整张也先接过来 —— 已有的条目一律跳过，只算缺的那几条。
+            // 缺的通常是刚扫进来的新片（几条），几毫秒就补完。
+            if let snap = loaded, !snap.masks.isEmpty {
+                Self.maskLock.lock()
+                for (k, v) in snap.masks where Self.maskCache[k] == nil {
+                    Self.maskCache[k] = v
+                }
+                Self.maskHasCatalog = snap.catalogReady
+                Self.maskLock.unlock()
+                for it in list where snap.masks[it.id] != nil { already.insert(it.id) }
+                Self.maskFromDisk = true
+                NVStage.tick("预热·读盘续算 \(already.count)/\(list.count)")
             }
             if !already.isEmpty {
                 NVStage.tick("预热·内存续算 \(already.count)/\(list.count)")
@@ -2085,6 +2130,9 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 老版本只挡了带周更标的那些，可库里那批条目的标是跟着目录名来的 ——
             // 目录名一旦被记错，这道门就形同虚设。这里按片名本身判，绕不过去。
             if item.looksChineseNative { return false }
+            // 4.421：卡卡中字那格、LTX&LADA 合集那格都有自己的区，别往这儿串。
+            if item.tags.contains(VideoItem.kakaTag) { return false }
+            if item.tags.contains(VideoItem.packTag) { return false }
             // 目录名本身已经写明是 4K 合集，这一道就不再当门用。
             //
             // 4.437：**但不是无条件的。** 老版本扫「最近接收 / 云下载」兜底时，
@@ -2104,16 +2152,26 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 判定结果和原来**完全一致**（原来那两道 guard 本来也要求 4K / 非日系），
             // 只是把最贵的总账比对留给了真有可能是 8 厂新片的那几百条。
             if item.looksJapanese { return false }
+            // 4.421：**115 网盘里归到「欧美」的那批，就是这个区的正主。**
+            //
+            // 12-10 两份诊断摆在一起看：网盘里「欧美 1984 部」，这一区 0 部；
+            // 同一份报告里还写着「目录总账：没就绪」「欧美TVB位：还没补齐」。
+            // 也就是说旧口径的两道门同时失效了：
+            //   ① `strictStudio` 要拿片名去官网总账（3926 场）里比，总账没就绪 → 一律算空；
+            //   ② 就算总账就绪，115 里那批片多数没报分辨率 → 过不了「必须 4K」。
+            // 结果就是「用户自己的欧美库一部都进不来，这区永远空的」。
+            //
+            // 现在：网盘里已经归到 115·欧美 的片直接算这一区的；
+            // 站上片单来的那些（没有 115 标）仍旧按厂牌 + 4K 收，免得杂片涌进来。
+            if item.tags.contains("115·欧美") { return true }
             let isWeekly = item.tags.contains(VideoItem.weeklyTag)
+                || VideoItem.folderLooksWeekly(item.folder)
             if !isWeekly, item.surelyNot4K { return false }
-            // 周更目录里的片也必须**说出自己是 8 家之一**（4.413 的规则）：
-            // 认不出厂牌的一律不进；认得出就放（115 常不报分辨率，不卡 4K）。
-            if isWeekly { return !item.strictStudio.isEmpty }
-            guard !item.strictStudio.isEmpty else { return false }
-            // 这个区的定义就是「8 系列的 4K 新片」，只看 4K，不再挂开关。
-            // 以前挂了个 `eutvbOnly4K` 的偏好：只要那个开关被关过一次（老版本默认 false），
-            // 这一区就会连 1080 一起铺出来，卡片上明写着 1080P 还躺在 4K 区里。
-            return item.is4KQuality
+            // 站上来源：仍要说出自己是 8 家之一（4.413）。
+            // 总账没就绪时 strictStudio 一定是空，这里退回标签厂牌，别让整区跟着总账一起空。
+            let brand = item.strictStudio.isEmpty ? item.studio : item.strictStudio
+            guard !brand.isEmpty else { return false }
+            return isWeekly || item.is4KQuality
         case .eutvbPack:
             // 115 里「历年欧美TVB 4K 中文合集」那个文件夹：整块镜像成一格。
             // 只认扫盘时按目录打的那个标 —— 以后往文件夹里丢什么，这一格就多什么，
