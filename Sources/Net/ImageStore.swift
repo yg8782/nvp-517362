@@ -455,7 +455,12 @@ final class ImageStore {
             await self.gate.acquire()
             let got = await self.fetch(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
             await self.gate.release()
-            guard let (data, img) = got else { return nil }
+            guard let (data, img) = got else {
+                // 4.403：镜像站上没有这个番号（回的是首页 HTML），这一张就别再指着它了。
+                // 记一笔，上层下回直接走 115 自己的画面，不再拿别的站的线路硬顶。
+                CoverMirror.markMiss(url: url)
+                return nil
+            }
             self.memory.setObject(img, forKey: key as NSString, cost: Self.cost(of: img))
             let file = self.dir.appendingPathComponent(self.hashKey(url.absoluteString) + ".img")
             try? data.write(to: file, options: .atomic)

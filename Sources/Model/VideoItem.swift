@@ -1069,7 +1069,29 @@ struct VideoItem: Identifiable, Hashable {
                 break
             }
         }
-        return t.trimmingCharacters(in: CharacterSet(charactersIn: " -_·|[]()【】"))
+        // 4.403：剩下的那一截常常是文件名里的水印/时间戳，不是片名 ——
+        // 「DLDSS-504 .」「DLDSS-500 2026-05-02 19-07-05.」「CJOD-205 ltx wm」就是这么来的。
+        // 这些整段都是噪音，剥干净；剥空了卡片上就只留番号，看着才像一张正经卡。
+        t = Self.dropFileNoise(t)
+        return t.trimmingCharacters(in: CharacterSet(charactersIn: " -_·|[]()【】.,:;"))
+    }
+
+    /// 把文件名剩下的那截噪音剥掉：日期时间、纯数字、压制组标记、扩展名。
+    static func dropFileNoise(_ raw: String) -> String {
+        var t = raw
+        // 日期 / 时间：2026-05-02 19-07-05 / 20260502
+        for re in [#"\d{4}[-_.]\d{1,2}[-_.]\d{1,2}([-_. ]\d{1,2}[-_.:]\d{1,2}([-_.:]\d{1,2})?)?"#,
+                   #"\b20\d{6}\b"#,
+                   #"(?i)\b(\d{3,4}p|4k|2160p|uncensored|leak(ed)?|wm|ltx|bvpp|iris|prob|restored|98t|ch|中字|无码|破解|合集)\b"#] {
+            guard let re = try? NSRegularExpression(pattern: re) else { continue }
+            let ns = t as NSString
+            t = re.stringByReplacingMatches(in: t, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        }
+        // 只剩标点 / 纯数字 / 太短 —— 当没片名
+        let keep = t.filter { $0.isLetter }
+        if keep.count < 2 { return "" }
+        return t.replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespaces)
     }
 
     var coverURLString: String {

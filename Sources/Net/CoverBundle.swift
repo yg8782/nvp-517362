@@ -30,14 +30,51 @@ enum CoverBundle {
         return n
     }()
 
+    /// 番号的各种写法：`ADN-147` / `ADN-0147` / `ADN-00147` 是同一条片。
+    ///
+    /// 为什么要管：包里的文件名来自不同批次——站上片单那批写成 `ADN-663`，
+    /// 115 那批扫出来的原始文件名有 `ADN-00147` 这种五位的。客户端解出来的
+    /// 番号是哪种写法都有可能，只认一种就会出现「图明明在包里却查不到」，
+    /// 然后白跑一趟网络。这里一次建表、两种写法都登记（第二个参数是实际文件名）。
+    private static func forms(_ code: String) -> [String] {
+        var out = [code]
+        guard let r = code.range(of: "-", options: .backwards) else { return out }
+        let head = String(code[code.startIndex..<r.lowerBound])
+        let tail = String(code[r.upperBound...])
+        guard !head.isEmpty, !tail.isEmpty, tail.allSatisfy({ $0.isNumber }),
+              let n = Int(tail) else { return out }
+        let plain = String(n)
+        var seen: Set<String> = [tail]
+        if plain != tail { out.append(head + "-" + plain); seen.insert(plain) }
+        for w in [3, 4, 5] where w > plain.count {
+            let pad = String(repeating: "0", count: w - plain.count) + plain
+            if seen.insert(pad).inserted { out.append(head + "-" + pad) }
+        }
+        return out
+    }
+
+    /// 番号 → 包内实际文件名。一次枚举建表，之后纯内存查 ——
+    /// 卡片渲染每帧都要问，走 fileExists 就是每帧上千次系统调用。
+    private static let index: [String: String] = {
+        guard let root else { return [:] }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        var m: [String: String] = [:]
+        for n in names where n.lowercased().hasSuffix(".jpg") {
+            let base = String(n.dropLast(4)).uppercased()
+            if m[base] == nil { m[base] = n }
+        }
+        // 别名：补零 / 去零 的写法都指到同一张
+        for (key, name) in m {
+            for v in forms(key) where m[v] == nil { m[v] = name }
+        }
+        return m
+    }()
+
     static func url(forCode raw: String) -> URL? {
         let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !code.isEmpty, let root else { return nil }
-        let f = root.appendingPathComponent(code + ".jpg")
-        // 这里用 fileExists 而不是直接返回：有 40 张压根没有任何来源，
-        // 返回一个不存在的地址等于把卡片变成「一直加载中」。
-        guard FileManager.default.fileExists(atPath: f.path) else { return nil }
-        return f
+        guard let name = index[code] else { return nil }
+        return root.appendingPathComponent(name)
     }
 
     /// 按条目取：番号可能是空的（115 库扫进来的那批要靠标题解），

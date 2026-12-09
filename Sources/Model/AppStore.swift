@@ -1407,6 +1407,8 @@ final class AppStore: ObservableObject {
     private var coverURLBase = ""
     /// 上次算封面地址时片墙预热到了第几轮（见 XxxClub.borrowRev）。
     private var coverURLBorrowRev = -1
+    /// 镜像「这台没有」的名单变过就抬一号（4.403）
+    private var coverURLMissRev = -1
 
     /// 站上片单里「pickcode → 封面路径」的索引。
     ///
@@ -1516,6 +1518,13 @@ final class AppStore: ObservableObject {
             coverURLBorrowRev = brev
             coverURLNil.removeAll(keepingCapacity: true)
         }
+        // 4.403：镜像上确认没图的番号被记下来了，已经算过「用镜像那张」的地址要重算，
+        // 让它改走 115 自己那条路。
+        if CoverMirror.missRev != coverURLMissRev {
+            coverURLMissRev = CoverMirror.missRev
+            coverURLCache.removeAll(keepingCapacity: true)
+            coverURLNil.removeAll(keepingCapacity: true)
+        }
         let key = thumb ? "s|" + item.id : item.id
         if let hit = coverURLCache[key] { return hit }
         if coverURLNil.contains(key) { return nil }
@@ -1614,8 +1623,16 @@ final class AppStore: ObservableObject {
             // 镜像那批是服务端按片单记的原始出处取回、过完图像指纹核对才铺上去的
             // 高清官方图，不是二手修复图，所以在这一档放行它。
             let mcode = CoverStore.mirrorCode(for: item)
-            if !mcode.isEmpty, let u = CoverMirror.byCodeURLs(mcode).first { return u }
-            if CoverStore.officialOnly { return nil }
+            // 4.403：这一版镜像上**确认没有**这个番号（取回来是首页 HTML）就跳过它。
+            // 以前不管有没有都把它当封面交出去，卡片就一直指着镜像站要那张不存在的图，
+            // 115 里这部片自己的画面反而永远轮不到 —— 用户问的「为什么走别的网站线路」就是它。
+            if !mcode.isEmpty, !CoverMirror.isKnownMiss(mcode),
+               let u = CoverMirror.byCodeURLs(mcode).first { return u }
+            // 4.403：官方口径管「站上那批片」，不管用户自己 115 里的文件。
+            // 网盘条目（fileName 非空）官图、镜像都没有时，允许往下走它自己那几条路：
+            // 按 pickcode 对片单 → 按番号借 → 115 文件自己的画面。
+            // 以前这里一律 return nil，115 那几个区整片空白就是这么来的。
+            if CoverStore.officialOnly && item.fileName.isEmpty { return nil }
         }
         // 115 扫进来的条目（115 库 / 欧美TVB 中文合集 / 卡卡 / Lada·LTX 合集）本身没封面：
         // 先在站上片单里按 **pickcode** 对同一部那张 —— 对上了当场就有图，
@@ -1696,7 +1713,7 @@ final class AppStore: ObservableObject {
         // 现在只给**认不出番号**的条目用：有番号的日本片，宁可显示整齐的占位卡，
         // 也不把一张带压制组水印的画面当封面（那种图还带着 "489155"、"St698bs Com@..." 这类字）。
         if item.coverPath.isEmpty,
-           !CoverStore.prefersVendorPoster(item),
+           (!CoverStore.prefersVendorPoster(item) || !item.fileName.isEmpty),
            let f = CloudFrameCover.existing(item.id) {
             return f
         }

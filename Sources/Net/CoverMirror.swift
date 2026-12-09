@@ -119,6 +119,44 @@ enum CoverMirror {
     /// 旧的那批脏缓存直接绕开。镜像内容整批换过一次就抬一次这个号。
     static let mirrorRev = "20261127a"
 
+    // MARK: - 「这台镜像上没有」的黑名单
+
+    /// 4.403：镜像站是静态站，没有这个番号就回一段首页 HTML（客户端解不出图）。
+    /// 以前不管有没有，只要算出地址就**当成封面交出去** —— 卡片指着镜像站要图，
+    /// 拿回来是 HTML，于是整张卡空白，而 115 里那部片自己的画面（截帧那条路）
+    /// 排在后面永远轮不到。用户问的就是这个：明明是 115 自己的片，为什么要去问别的站。
+    ///
+    /// 现在取图失败一次就记一笔，下一轮直接跳过镜像、往 115 自己的画面走；
+    /// 记的是「这一版镜像没有」，镜像补图后抬 `mirrorRev` 就整批作废重来。
+    private static let missKey = "nv.cover.miss.dmm"
+
+    static var missCodes: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: missKey) ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: missKey) }
+    }
+
+    /// 名单变过就换一个号，让上层把「已算好的封面地址」重算一遍。
+    private(set) static var missRev = 0
+
+    static func isKnownMiss(_ code: String) -> Bool {
+        guard !code.isEmpty else { return false }
+        return missCodes.contains(code.uppercased())
+    }
+
+    /// 一张镜像图取回来是空的 / 不是图 —— 记下来，别再拿它当封面。
+    static func markMiss(url: URL) {
+        guard url.absoluteString.hasPrefix(dmmBase) else { return }
+        let name = url.lastPathComponent.replacingOccurrences(of: ".jpg", with: "").uppercased()
+        guard name.count >= 4 else { return }
+        var s = missCodes
+        guard !s.contains(name) else { return }
+        s.insert(name)
+        // 名单只留最近一批，别无限长
+        if s.count > 4000 { s = Set(Array(s.suffix(3000))) }
+        missCodes = s
+        missRev &+= 1
+    }
+
     /// 「官方包装图」那一批自己的缓存版本（跟上面分开，各换各的）。
     static let packageRev = "20261208a"
 
