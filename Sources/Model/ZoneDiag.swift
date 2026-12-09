@@ -125,7 +125,9 @@ enum ZoneDiag {
         let maskText = mask ? "进" : "不进"
         var lines: [String] = []
         lines.append(it.title)
-        lines.append("    目录=「\(it.folder)」 分类=\(it.cat) 番号=\(codeText) 严格厂牌=\(studioText)")
+        // VideoItem 上没有 folder / cat 字段（那两样在 CloudLibrary.Node 上），
+        // 这里给出来的是这条片自己的身份：真实文件名、番号、严格厂牌、画质
+        lines.append("    文件=「\(it.fileName)」 番号=\(codeText) 严格厂牌=\(studioText) 画质=\(it.res.isEmpty ? "—" : it.res)")
         lines.append("    标=[\(tagText)] 特征=[\(flagText)]")
         lines.append("    现判=\(liveText) 查表=\(maskText)")
         return lines.joined(separator: "\n")
