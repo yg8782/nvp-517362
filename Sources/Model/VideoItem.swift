@@ -246,6 +246,10 @@ struct VideoItem: Identifiable, Hashable {
         // 「历年欧美TVB4K中文合集」里那几百条带着 eutvb 那一位，装上新版照样命中查表那条路
         // → 用户看到的就是「改了，还是老样子」。判定规则和缓存对不上，就必须在消费这一位时兜住。
         if c == .eutvb, tags.contains(VideoItem.eutvbPackTag) { return false }
+        // 4.408：位图表是「规则改了、用户却还是老样子」的老坑。这一位在建表那一刻是什么，
+        // 之后就一直是什么；库里的标又是跟着目录名走的，目录名错了就一路错下来。
+        // 所以「中文原盘不进欧美TVB」这一条必须**不看表**，每次现判（纯字符串，几微秒）。
+        if c == .eutvb, ChineseNative.quick(title, code: code) { return false }
         Self.maskLock.lock()
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
@@ -835,14 +839,11 @@ struct VideoItem: Identifiable, Hashable {
     /// 于是它们借着这道无条件门整屏占满了「欧美TVB」（2026-12 用户截图）。
     /// 扫盘那边已经改成不伪造目录名，这里再兜一道：汉字为主、又没有厂牌的，一律不算周更新片。
     var looksChineseNative: Bool {
-        var han = 0
-        var latin = 0
-        for ch in title.unicodeScalars {
-            if (0x4E00...0x9FFF).contains(ch.value) { han += 1 }
-            else if (0x41...0x5A).contains(ch.value) || (0x61...0x7A).contains(ch.value) { latin += 1 }
-        }
-        guard han >= 2, han > latin else { return false }
-        return strictStudio.isEmpty
+        // 4.408：判之前先把上传站前缀（`www.98T.la@`）、扩展名、画质/编码标记这些
+        // 拉丁噪声剔掉再比汉字。老写法直接数原始片名的字母，
+        // `www.98T.la@01人鬼情.1993.4K修复.HD国语中字.ts` 这种汉字 3、字母十来位，
+        // 一定判成「不是中文原盘」→ 周更标照打 → 照样灌进「欧美TVB」区。
+        ChineseNative.looks(title, code: code)
     }
 
     private func studioLookup(allowTags: Bool) -> String {
@@ -1205,6 +1206,79 @@ struct VideoItem: Identifiable, Hashable {
     }
 }
 
+/// 「中文原生 / 国产剧集」这一类的判定。
+///
+/// 115 里那批国产 TS 剧集（`01人鬼情`、`02不准吸烟`、`03变异的火种`）被上传者糊了
+/// 一堆拉丁前缀和画质标记（`www.98T.la@01人鬼情.1993.4K修复.HD国语中字.ts`）。
+/// 老版本直接拿原始片名的字母数和汉字数比大小，这类名字一定是字母赢 ——
+/// 判成「不是中文原盘」，于是它们借着周更目录的标灌进「欧美TVB」区（2026-12 用户截图）。
+///
+/// 现在先把噪声剔掉再数：站点前缀、扩展名、画质/编码/来源这些技术词都不算拉丁片名。
+enum ChineseNative {
+    /// 技术 / 来源 / 站点噪声词：这些拉丁串不代表片名是外文
+    private static let noise: Set<String> = [
+        "4k", "8k", "2160p", "1080p", "720p", "480p", "uhd", "hd", "fhd", "sd", "hq",
+        "hdtv", "web", "webdl", "webrip", "bluray", "bdrip", "brrip", "dvdrip", "remux",
+        "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "ac3", "eac3", "dts", "ddp",
+        "10bit", "8bit", "hdr", "dovi", "ts", "mp4", "mkv", "avi", "mov", "m2ts", "mts",
+        "www", "com", "net", "org", "group", "yts", "rarbg", "chd", "hdchina", "mp4ba",
+        "chi", "chs", "cht", "big5", "uncensored", "leak", "restored",
+    ]
+
+    /// 去噪之后的汉字 / 假名 / 拉丁字母数
+    static func counts(_ raw: String) -> (han: Int, kana: Int, latin: Int) {
+        var s = raw
+        // 上传站前缀：`www.98T.la@`、`[98tla]@` 这类，@ 前面不是片名
+        if let at = s.lastIndex(of: "@"), s.distance(from: s.startIndex, to: at) <= 32 {
+            s = String(s[s.index(after: at)...])
+        }
+        // 扩展名
+        if let dot = s.lastIndex(of: ".") {
+            let ext = String(s[s.index(after: dot)...]).lowercased()
+            if ["ts", "mp4", "mkv", "avi", "mov", "m2ts", "mts",
+                "wmv", "rmvb", "m4v", "flv", "mpg", "mpeg"].contains(ext) {
+                s = String(s[..<dot])
+            }
+        }
+        var han = 0, kana = 0, latin = 0
+        var word = ""
+        func flush() {
+            // 一两个字符的碎片（`T`、`la`）不算片名；`DVD`、`HDR` 这类在噪声表里
+            if word.count >= 3, !noise.contains(word) { latin += word.count }
+            word = ""
+        }
+        for ch in s.lowercased() {
+            guard let sc = ch.unicodeScalars.first else { continue }
+            let v = sc.value
+            if (0x4E00...0x9FFF).contains(v) {
+                flush(); han += 1
+            } else if (0x3040...0x30FF).contains(v) || (0xAC00...0xD7AF).contains(v) {
+                flush(); kana += 1
+            } else if (0x61...0x7A).contains(v) {
+                word.append(ch)
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return (han, kana, latin)
+    }
+
+    /// 便宜版（渲染查表那条路上用）：汉字占主体、没有假名、没有番号。
+    /// 不走厂牌匹配 —— 那一步要问官网总账，一屏几百条挨个问扛不住。
+    static func quick(_ title: String, code: String) -> Bool {
+        guard code.isEmpty else { return false }        // 认得出番号 = 日系，不是国产原盘
+        let c = counts(title)
+        return c.kana == 0 && c.han >= 2 && c.han > c.latin
+    }
+
+    /// 完整版：再排除认得出欧美厂牌的（`Blacked 中文字幕` 这种是欧美片，别误伤）
+    static func looks(_ title: String, code: String) -> Bool {
+        guard quick(title, code: code) else { return false }
+        return WesternStudio.brandOnly(title) == nil
+    }
+}
+
 /// 分类。匹配规则贴着站上真实数据来，不瞎猜。
 enum VaultCategory: String, CaseIterable, Identifiable {
     case latest
@@ -1411,6 +1485,10 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 结果这一区的第一格就是中文合集 —— 用户看到的就是「欧美TVB 区里全是中文合集的片，
             // 真正的 8 厂新片反倒被顶下去」。
             if item.tags.contains(VideoItem.eutvbPackTag) { return false }
+            // 4.408：中文原盘（国产剧集）不论身上带什么标，都不进这一区。
+            // 老版本只挡了带周更标的那些，可库里那批条目的标是跟着目录名来的 ——
+            // 目录名一旦被记错，这道门就形同虚设。这里按片名本身判，绕不过去。
+            if item.looksChineseNative { return false }
             // 目录名本身已经写明是 4K 合集，这一道就不再当门用。
             //
             // 4.437：**但不是无条件的。** 老版本扫「最近接收 / 云下载」兜底时，

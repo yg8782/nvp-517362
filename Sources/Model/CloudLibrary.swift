@@ -206,10 +206,15 @@ final class CloudLibrary {
     /// 那一批就地纠正，用户不用重扫网盘就能看到「欧美TVB」区干净了。
     /// 只动「folder 是周更目录名、但片名一看就是中文原盘」的那些，真周更目录里的片一个不碰。
     private func fixWeeklyLooseOnce() {
-        let flag = "nv.115.weeklyLoose.v1"
+        // v2（4.408）：判定换成去噪版，`www.98T.la@01人鬼情…` 这类也认得出。
+        // 另外 v1 有两处毛病，用户那边看到的就是「装了新版还是老样子」：
+        //   ① 旗号是**先置位再判库空**，第一次启动要是在库还没加载完的时候跑到，
+        //      这一轮什么都没修，旗号却已经记下了，以后永远不再跑；
+        //   ② 判不出来的（带拉丁前缀的那批）本来就没被清 —— 这正是那屏国产剧集。
+        let flag = "nv.115.weeklyLoose.v2"
         guard !UserDefaults.standard.bool(forKey: flag) else { return }
-        UserDefaults.standard.set(true, forKey: flag)
         guard !nodes.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: flag)
         var changed = 0
         for i in nodes.indices {
             let n = nodes[i]
@@ -233,7 +238,9 @@ final class CloudLibrary {
     /// `01 + 02` 那一排）。扫盘那边已经改成不再收，老库这里一次性清掉，
     /// 不用重扫网盘。只认「名字里只有卷标数字 / cd1 part2」这种，正常片名一个不动。
     private func dropFragmentNodesOnce() {
-        let flag = "nv.115.fragments.v1"
+        // v2（4.408）：认法里加了带分隔符的卷标（`01+02` / `1-2` / `01_02`），
+        // 旗号跟着抬 —— 不抬的话老库里那条 `01+02` 永远留着（用户截图中间那张）。
+        let flag = "nv.115.fragments.v2"
         guard !UserDefaults.standard.bool(forKey: flag) else { return }
         UserDefaults.standard.set(true, forKey: flag)
         guard !nodes.isEmpty else { return }
@@ -800,14 +807,10 @@ final class CloudLibrary {
     ///
     /// 用途只有一个：不能让它们借着周更目录的标进「欧美TVB」区。
     static func isChineseNativeName(_ title: String) -> Bool {
-        var han = 0
-        var latin = 0
-        for ch in title.unicodeScalars {
-            if (0x4E00...0x9FFF).contains(ch.value) { han += 1 }
-            else if (0x41...0x5A).contains(ch.value) || (0x61...0x7A).contains(ch.value) { latin += 1 }
-        }
-        guard han >= 2, han > latin else { return false }
-        return WesternStudio.brandOnly(title) == nil
+        // 4.408：换成去噪版判定（`www.98T.la@01人鬼情.1993.4K修复.HD.ts` 也认得出）。
+        // 老写法数原始片名的字母，这类名字字母一定比汉字多 → 判不出来 →
+        // 周更标照打 → 「欧美TVB」区里全是国产剧集。
+        ChineseNative.looks(title, code: JavCode.extract(from: title))
     }
 
 

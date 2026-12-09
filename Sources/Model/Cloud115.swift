@@ -873,6 +873,15 @@ final class Cloud115: @unchecked Sendable {
         // 任何扩展名的纯数字短名（`01.mp4` / `02.mkv`）：1~3 位才认，
         // 别把「2012」这种片名当成分段
         if allDigits, squash.count <= 3 { return true }
+        // 4.408：`01+02` / `1-2` / `01_02` —— 被切成两段之后又用分隔符合起来的名字。
+        // 老版本只认「整串都是数字」，`01+02` 去掉加号变成 `0102` 是四位，一路漏过去，
+        // 卡片就顶着这么一个名字待在「欧美TVB」区里（用户截图中间那张）。
+        // 按分隔符拆开、每一截都是纯数字才算，片名里带日期的（`2026-12-09`）不认。
+        let chunks = stem.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        if chunks.count >= 2, chunks.count <= 4,
+           chunks.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isNumber }) }) {
+            return true
+        }
         // `cd1` / `part2` / `disc1` / `d1` 这种卷标，只在 TS 流上认
         if tsFamily {
             for pre in ["cd", "part", "pt", "disc", "disk", "d"] {
