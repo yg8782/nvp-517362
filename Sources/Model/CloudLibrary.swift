@@ -2516,7 +2516,12 @@ extension CloudLibrary {
     func nvSeedFromBundle() {
         var seeded: [Node] = []
 
-        if let url = Bundle.main.url(forResource: "115-jp", withExtension: "json"),
+        // 115-jp.json 是用户私库清单，不进仓库（.gitignore 里挡着）。
+        // 仓库里放一份脱敏的 sample-jp.json（只留番号 / 分类 / 画质，没有真文件名和 pickcode），
+        // 自检读它 —— 这样云端自检验的是「真实番号分布下封面能不能对上」，
+        // 而不是一堆现造的 ADN-101 假样本（那种怎么测都满分，测不出问题）。
+        if let url = Bundle.main.url(forResource: "115-jp", withExtension: "json")
+            ?? Bundle.main.url(forResource: "sample-jp", withExtension: "json"),
            let data = try? Data(contentsOf: url),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let raw = obj["items"] as? [[String: Any]] {
