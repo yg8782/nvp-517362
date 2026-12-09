@@ -311,10 +311,14 @@ final class CloudLibrary {
         // 现在旗号跟着 JavCode.rulesVersion 走：规则一动，老库自动重算一遍。
         let flag = "nv.115.codeRules.\(JavCode.rulesVersion)"
         guard !UserDefaults.standard.bool(forKey: flag) else { return }
-        UserDefaults.standard.set(true, forKey: flag)   // 先记旗号，别让并发进来跑两遍
 
         let snapshot = nodes
+        // 4.417：**先判库空，再置旗号**。
+        // 老写法是先 `set(true)` 再 `guard !snapshot.isEmpty`，一旦这次启动撞在
+        // 「库还没从磁盘加载完」的那一刻，旗号已经记下了、这一轮却什么都没修，
+        // 以后永远不再跑 —— 用户那边「规则改了番号还是空」有一半是它。
         guard !snapshot.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: flag)   // 记在这儿，并发进来也只会跑一遍
         // 这两个值在后台线程读不到 @MainActor 的东西，先在这儿取好带过去
         let preferCN = CloudLibrary.preferCN
         let gen = loadGen

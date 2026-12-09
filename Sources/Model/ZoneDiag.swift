@@ -94,11 +94,22 @@ enum ZoneDiag {
         out.append("这一区：界面 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
                    + (liveChecked < items.count ? "（整库太大，现判只抽前 \(liveCap) 条）" : ""))
-        out.append("命中构成：周更标 \(weekly) · 中文合集标 \(pack) · 中文原盘 \(cn)（该是 0）· 认不出厂牌 \(noStudio)")
+        // 「该是 0」「认不出厂牌」这两句只在按规则筛的区里才成立；
+        // 「LTXDA 合集」「115 库」这种是**按目录整块镜像**的区，里面本来什么片都有 ——
+        // 写「中文原盘 4（该是 0）」「认不出厂牌 519」只会让人以为出了大问题，
+        // 用户就是照着这两行反复问「这区怎么还是这样」。
+        let zoneByFolder = (category == .ltxLadaPack || category == .cloud115
+                            || category == .eutvbPack || category == .kakaSub)
+        let cnNote = zoneByFolder ? "（这区按目录收，不按它筛，正常）" : "（该是 0）"
+        let studioNote = zoneByFolder ? "（按目录收，认不出厂牌正常）" : ""
+        out.append("命中构成：周更标 \(weekly) · 中文合集标 \(pack) · 中文原盘 \(cn)\(cnNote) · 认不出厂牌 \(noStudio)\(studioNote)")
 
         // 封面这一层：用户报「黑卡 / 封面待出」时，截图里只有片名，
-        // 是「随包的离线图里没有」还是「地址算不出来」看不出来。
-        // 这里把两者分开列，番号一次带全，我这边按号补图就行，不用再来回猜。
+        // 是「番号根本没认出来」「随包的离线图里没有」还是「地址算不出来」，三样要分开。
+        // 4.417：以前只统计「有番号、但随包没有」这一种 —— 而**番号认不出来**那批
+        // （`JUR-287朋友炫耀…` 这种番号紧跟中文标题的）根本不进统计，于是报告写着
+        // 「随包缺 204」，实际黑卡 503，差的那三百条就是认不出番号的，看不出、也没法补。
+        var noCode: [String] = []
         var noBundle: [String] = []
         var noURL: [String] = []
         var scanned = 0
@@ -107,19 +118,30 @@ enum ZoneDiag {
         for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
             if scanned >= 600 { break }
             scanned += 1
-            let label = it.code.isEmpty ? it.displayTitle : it.code
-            if !it.code.isEmpty, !CoverBundle.isBundled(it.code) { noBundle.append(label) }
+            let label = it.code.isEmpty
+                ? "（无番号）" + String(it.displayTitle.prefix(40))
+                : it.code
+            if it.code.isEmpty {
+                noCode.append(label)
+            } else if !CoverBundle.isBundled(it.code) {
+                noBundle.append(label)
+            }
             if CoverStore.shared.cover(for: it) == nil { noURL.append(label) }
         }
-        out.append("封面：随包离线图没有 \(noBundle.count) 部 · 本机一张都没取到 \(noURL.count) 部"
+        out.append("封面：番号没认出来 \(noCode.count) 部 · 随包离线图没有 \(noBundle.count) 部"
+                   + " · 本机一张都没取到 \(noURL.count) 部"
                    + "（扫了本区 \(scanned) 部）")
+        if !noCode.isEmpty {
+            out.append("—— 番号没认出来（没番号就查不到封面，黑卡主因）——")
+            out.append(noCode.joined(separator: " "))
+        }
         if !noBundle.isEmpty {
             out.append("—— 随包缺（要补进离线包）——")
-            out.append(noBundle.prefix(80).joined(separator: " "))
+            out.append(noBundle.joined(separator: " "))
         }
         if !noURL.isEmpty {
             out.append("—— 本机没图（黑卡就是这批）——")
-            out.append(noURL.prefix(80).joined(separator: " "))
+            out.append(noURL.prefix(200).joined(separator: " "))
         }
 
         if !wrong.isEmpty {

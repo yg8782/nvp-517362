@@ -1508,11 +1508,21 @@ struct VideoItem: Identifiable, Hashable {
     /// 出现在片名任何位置都认（`www 98t La@juq-773` 这种水印尾巴照样认得出来）。
     /// 认不出就空着——宁可空着，也不为了多认几个把主线程搭进去。
     private static func fastCode(in raw: String) -> String? {
-        // 切成 token：字母 / 数字 / 连字符留着，其它（空格 . _ @ 【】等）都当分隔
+        // 切成 token：**ASCII** 字母 / 数字 / 连字符留着，其它（空格 . _ @ 【】、中文、日文）都当分隔。
+        //
+        // 4.417：这里以前写的是 `ch.isLetter`，而中文 / 日文汉字在 Swift 里也是 `isLetter` ——
+        // 于是 `JUR-287朋友炫耀每周与妻子做爱3次…` 整段粘成一个 token，数字段里混进汉字，
+        // 「全是数字」那道 guard 直接把它毙掉 → **番号认不出来** → 卡片没番号 →
+        // 封面按番号查不到 → 一整片黑卡。
+        //
+        // 115 里的转存名大量是「番号紧跟日文/中文标题、中间不带空格」，这一条几乎打中所有带
+        // 标题的日本片。用户那格 LTXDA 519 部里 503 部没图，前 40 条就撞见 3 条番号空，
+        // 就是它。只认 ASCII 之后，汉字天然成了分隔符，`JUR-287朋友…` → token `JUR-287`。
         var tokens: [String] = []
         var cur = ""
         for ch in raw {
-            if ch.isLetter || ch.isNumber || ch == "-" {
+            let ascii = ch.unicodeScalars.allSatisfy { $0.isASCII }
+            if ascii && (ch.isLetter || ch.isNumber || ch == "-") {
                 cur.append(ch)
             } else if !cur.isEmpty {
                 tokens.append(cur)
@@ -1524,6 +1534,11 @@ struct VideoItem: Identifiable, Hashable {
 
         for t in tokens {
             let parts = t.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+
+            // ② 连写：`ADN00598` / `ssis001` / `ADN00147HHB`（115 里也有一大批这么写的）。
+            //    以前只认带连字符的，这批番号一直是空的。
+            if parts.count == 1, let m = compactCode(t) { return m }
+
             guard parts.count >= 2 else { continue }
             let head = parts[0]
             guard !head.isEmpty, head.count <= 8 else { continue }
@@ -1535,15 +1550,61 @@ struct VideoItem: Identifiable, Hashable {
                 name = String(name.drop { $0.isNumber })
             }
             guard name.count >= 2, name.count <= 6,
-                  name.first?.isLetter == true,
-                  name.contains(where: { $0.isLetter }) else { continue }
-            let num = parts[1]
-            guard num.count >= 2, num.count <= 5, num.allSatisfy({ $0.isNumber }) else { continue }
+                  isASCIILetters(name) else { continue }
+            // 数字段：`503` 正常；`3271080P`（画质被粘进番号）要切回 `327`；
+            // `001UC` 这种尾巴是封装标记，不影响番号本身。
+            let numRaw = parts[1]
+            let digitsPrefix = String(numRaw.prefix { $0.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.decimalDigits.contains($0) } })
+            let numTail = String(numRaw.dropFirst(digitsPrefix.count)).uppercased()
+            guard numTail.count <= 2, numTail.allSatisfy({ "PI".contains($0) }) else { continue }
+            var core = digitsPrefix
+            for tag in ["2160", "1080", "720", "480"] where core.hasSuffix(tag) && core.count - tag.count >= 2 {
+                core = String(core.dropLast(tag.count))
+                break
+            }
+            guard core.count >= 2, core.count <= 5, isASCIIDigits(core) else { continue }
             let up = name.uppercased()
             if JavCode.reservedHead(up) { continue }
-            return up + "-" + num
+            return up + "-" + core
         }
         return nil
+    }
+
+    /// 连写的番号：`ADN00598` → `ADN-598`、`SSIS001` → `SSIS-001`、`ADN00147HHB` → `ADN-147`。
+    /// 只认「2~6 个 ASCII 字母 + 2~5 位数字（可以再跟 ≤4 个封装尾巴）」这一种形状。
+    private static func compactCode(_ tok: String) -> String? {
+        var head = ""
+        var digits = ""
+        var tail = ""
+        var stage = 0
+        for ch in tok {
+            if stage == 0, ch.unicodeScalars.allSatisfy({ $0.isASCII }), ch.isLetter {
+                head.append(ch)
+            } else if stage <= 1, ch.isNumber {
+                stage = 1
+                digits.append(ch)
+            } else {
+                stage = 2
+                tail.append(ch)
+            }
+        }
+        guard stage >= 1, head.count >= 2, head.count <= 6,
+              digits.count >= 2, digits.count <= 5, tail.count <= 4,
+              isASCIILetters(head), isASCIIDigits(digits) else { return nil }
+        let up = head.uppercased()
+        if JavCode.reservedHead(up) { return nil }
+        // 前导零去掉（`ADN00598` 是 ADN-598，不是 ADN-00598）
+        var core = digits
+        while core.count > 1, core.hasPrefix("0") { core.removeFirst() }
+        return up + "-" + core
+    }
+
+    private static func isASCIILetters(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.letters.contains($0) }
+    }
+
+    private static func isASCIIDigits(_ s: String) -> Bool {
+        !s.isEmpty && s.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.decimalDigits.contains($0) }
     }
 
     var displayTitle: String {
