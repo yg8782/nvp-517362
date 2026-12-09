@@ -839,6 +839,22 @@ struct VideoItem: Identifiable, Hashable {
     /// 「欧美 4K」这类按画质分的区靠它，不能只看 res 一个字段（115 转过来的条目常常 res 是空的）。
     var is4KQuality: Bool { facts.is4K }
 
+    /// 便宜版「一眼就不是 4K」——只读字符串和字段，**不建 facts**。
+    ///
+    /// 4.415：`eutvb` 的入口预筛要用它。原先那一步直接问 `is4KQuality`（走 `facts`），
+    /// 而 `facts` 里有 identity / 中字那些计算；切区时两万多条在主线程上一条条建 facts，
+    /// 就是好几秒的僵住。这一版先用这个更便宜的子集把「明确 1080/720/480」的挡掉，
+    /// 剩下拿不准的照旧走完整判定 —— 结果不变，只是少建一堆 facts。
+    var surelyNot4K: Bool {
+        let hay = (title + " " + fileName).lowercased()
+        if hay.contains("1080p") || hay.contains("1080i")
+            || hay.contains("720p") || hay.contains("480p") { return true }
+        let r = res.uppercased()
+        if r.contains("1080") || r.contains("720") || r.contains("480") { return true }
+        if pxH > 0, pxH < 2000 { return true }
+        return false
+    }
+
     private func computeIs4K() -> Bool {
         // 文件名 / 片名里**明明白白写着 1080** 的，一律不算 4K —— 哪怕
         // 它躺在名字带 4K 的目录下、或者上游给它打了「4K」标。
@@ -1628,7 +1644,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 只是把最贵的总账比对留给了真有可能是 8 厂新片的那几百条。
             if item.looksJapanese { return false }
             let isWeekly = item.tags.contains(VideoItem.weeklyTag)
-            if !isWeekly, !item.is4KQuality { return false }
+            if !isWeekly, item.surelyNot4K { return false }
             // 周更目录里的片也必须**说出自己是 8 家之一**（4.413 的规则）：
             // 认不出厂牌的一律不进；认得出就放（115 常不报分辨率，不卡 4K）。
             if isWeekly { return !item.strictStudio.isEmpty }
