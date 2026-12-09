@@ -511,6 +511,18 @@ struct VideoItem: Identifiable, Hashable {
                 }
                 let end = min(i + chunk, list.count)
                 for it in list[i..<end] {
+                    // 4.411：日系番号 / 中文原盘在阶段二里是纯白跑。
+                    //
+                    // 「欧美TVB」那道门（`VaultCategory.eutvb.matches`）里，
+                    // `looksChineseNative` 和 `looksJapanese` 都排在 `strictStudio` **之前**
+                    // —— 这两类片子根本走不到总账比对那一步。可阶段二以前照样给每一条
+                    // 跑一遍欧美场景解析 + 严格厂牌：前端那个 1432 条的脱敏样本里
+                    // 绝大部分是日系，就这么白跑满 45 秒，自检一直报「阶段二没跑完」。
+                    //
+                    // 跳过的代价：这两类日后切区时要现算一次 —— 但那一步本身就是
+                    // 几十个字符的扫描（`looksJapanese` 是 unicode scalar 扫，
+                    // `looksChineseNative` 是去噪后数汉字），比一次总账比对便宜两个数量级。
+                    if it.looksJapanese || it.looksChineseNative { continue }
                     _ = WesternScene.info(it.displayTitle)
                     if catalogReady {
                         _ = it.studio
