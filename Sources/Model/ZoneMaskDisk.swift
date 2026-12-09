@@ -84,6 +84,24 @@ enum ZoneMaskDisk {
         let catalogReady: Bool
         /// 片单指纹完全对得上 —— 这份表可以直接整张用
         let exact: Bool
+        /// 从旧 schema 迁过来时，有哪些位被清掉了、还需要重算。
+        ///
+        /// 4.415：以前 schema 一变就 `removeItem` —— 规则改一位，两万多条要整库重算，
+        /// 用户装上新版就是「打开直接卡死」。现在只作废真变了的那几位，其余原样留着。
+        var dirtyBits: UInt64 = 0
+    }
+
+    /// 旧 schema 迁到这一版，只需要作废哪些位。
+    ///
+    /// 2 / 3 / 4 → 5 这几版改动全在 `matches(.eutvb)` 那道门上（中文合集、中文原盘、
+    /// 周更必须认出厂牌），别的区一个字没动。返回 nil 表示「不知道差异，别复用」。
+    static func dirtyBitsForMigration(from old: Int) -> UInt64? {
+        switch old {
+        case 2, 3, 4:
+            return VaultCategory.eutvb.bit
+        default:
+            return nil
+        }
     }
 
     /// 读回来。
@@ -98,8 +116,21 @@ enum ZoneMaskDisk {
         else { return nil }
 
         guard p.schema == schema else {
-            try? FileManager.default.removeItem(at: url)
-            return nil
+            // 4.415：**不再整份删掉。**
+            //
+            // 4.414 及以前：规则一改 schema 就删表 → 用户两万四千条开机重算，
+            // 位图、facts、厂牌、官网总账全来一遍 —— 真机上就是「打开直接卡死」。
+            // 现在只有「片单指纹对得上 + 知道这次改的是哪几位」才复用：
+            // 旧表原样用，只把那几位清掉，交给调用方在后台补（`dirtyBits`）。
+            let hashOK = (p.count == ids.count && p.hash == hash(ids))
+            guard hashOK, let dirty = dirtyBitsForMigration(from: p.schema) else {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+            var reused = p.masks
+            if dirty != 0 { reused = reused.mapValues { $0 & ~dirty } }
+            return Loaded(masks: reused, catalogReady: p.catalogReady,
+                          exact: true, dirtyBits: dirty)
         }
         let exact = (p.count == ids.count && p.hash == hash(ids))
         return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)

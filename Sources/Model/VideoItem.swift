@@ -276,13 +276,13 @@ struct VideoItem: Identifiable, Hashable {
         }
 
         // 预热已经跑完，说明这是后来才并进来的那一条（MissAV 现搜、115 刚扫完、
-        // 片墙刚下完）：这时候算一次全量位图存回去，往后切区就只剩位与。
-        var m: UInt64 = 0
-        for cat in VaultCategory.allCases where cat != .favorite {
-            if cat.matches(self, favorites: favorites) { m |= cat.bit }
-        }
-        Self.stashMask(id, m)
-        return m & c.bit != 0
+        // 片墙刚下完）。
+        //
+        // 4.415：**只算当前这一个区，不再顺便把十四个区全算一遍。**
+        // 这条兜底是在主线程上跑的（首屏画卡），以前每来一条新片就把
+        // 厂牌 / 官网总账 / 中字 / 4K 全过一遍 —— 新片一次并进来几百条就是几千次匹配，
+        // 用户感觉就是「刚下完，一滑就卡」。预热会把它补进位图表，这里不值得现算。
+        return c.matches(self, favorites: favorites)
     }
 
     /// 把一条的专区位图收进缓存。
@@ -312,6 +312,30 @@ struct VideoItem: Identifiable, Hashable {
         maskLock.unlock()
     }
 
+    /// 磁盘上那张表覆盖够不够全 —— 不到四分之三就别当成全表用。
+    static func coverageEnough(_ have: Int, _ total: Int) -> Bool {
+        guard total > 0 else { return false }
+        return have * 4 >= total * 3
+    }
+
+    /// 建表途中定期落一份，下次开机可以接着算。
+    ///
+    /// 4.415：以前只在**整库跑完**那一刻落盘。用户两万多条跑了几十秒后按 Home、
+    /// 或者被系统收掉，这一轮全白算，下次开机从零再来 —— 看起来就是「永远卡在打开」。
+    /// 现在每跑一千多条存一次快照（后台写），中断了下次也能把已经算好的接着用。
+    private static func savePartial(_ list: [VideoItem], catalogReady: Bool) {
+        let ids = list.map { $0.id }
+        maskLock.lock()
+        var snap: [String: UInt64] = [:]
+        snap.reserveCapacity(ids.count)
+        for id in ids { if let m = maskCache[id] { snap[id] = m } }
+        maskLock.unlock()
+        guard !snap.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            ZoneMaskDisk.save(masks: snap, ids: ids, catalogReady: catalogReady)
+        }
+    }
+
     /// 这一条属于哪些专区（位图）。缓存里有就直接给；没有就算一次全量并写回。
     /// 分类面板要的是**所有**专区的数量，一次算全量比「每个区各遍历一遍库」便宜得多。
     func zoneMask(_ favorites: Set<String>) -> UInt64 {
@@ -332,6 +356,19 @@ struct VideoItem: Identifiable, Hashable {
             return v
         }
         let ready = VixenGroupCatalog.shared.ready
+        // 4.415：表还没建完 / 这条不在表里，都**不在调用方现算**。
+        //
+        // 这个函数的调用方是「分类条上每个专区多少部」—— 它在主线程上遍历整库。
+        // 以前这里对每一条把十四个专区全判一遍（里面还有官网总账比对），
+        // 两万四千条就是几分钟，用户看到的就是「打开直接卡死」。
+        // 现在：表没建全时返回 0；表建全了但这条是新片，也返回 0（预热会补）。
+        // 数字会晚一拍，但界面始终能点能滑。预热跑完会发 `.nvWarmDone` 触发重算。
+        if !Self.maskComplete { return 0 }
+        Self.maskLock.lock()
+        let cachedNow = Self.maskCache[id]
+        Self.maskLock.unlock()
+        if let m0 = cachedNow { return m0 }
+
         var v: UInt64 = 0
         for c in VaultCategory.allCases where c != .favorite {
             if c == .eutvb && !ready { continue }
@@ -545,6 +582,51 @@ struct VideoItem: Identifiable, Hashable {
         }
     }
 
+    /// 只补「这次规则改动作废掉的那几位」。
+    ///
+    /// 4.415：以前 schema 一抬，`ZoneMaskDisk.load` 直接把表删掉 → 两万多条整库重算，
+    /// 真机上就是「打开直接卡死」。现在旧表照用，只把变了的位清空，由这里在后台补那一位。
+    ///
+    /// 一条只算一个区（不是十四个），而且那一位的判定里最便宜的先跑 ——
+    /// 大部分条目在 `looksJapanese` / `is4KQuality` 这两步就被否了，根本不碰官网总账。
+    static func refillDirty(_ dirty: UInt64, list: [VideoItem], token: UInt64,
+                            catalogReady: Bool) {
+        guard dirty != 0, !list.isEmpty else { return }
+        let cats = VaultCategory.allCases.filter { $0 != .favorite && ($0.bit & dirty) != 0 }
+        guard !cats.isEmpty else { return }
+        DispatchQueue.global(qos: .background).async {
+            var add: [String: UInt64] = [:]
+            add.reserveCapacity(1024)
+            var i = 0
+            while i < list.count {
+                if !Self.warmIsCurrent(token) { return }
+                let end = min(i + 240, list.count)
+                for it in list[i..<end] {
+                    var m: UInt64 = 0
+                    for c in cats where c.matches(it, favorites: []) { m |= c.bit }
+                    Self.maskLock.lock()
+                    let base = Self.maskCache[it.id] ?? 0
+                    Self.maskLock.unlock()
+                    add[it.id] = base | m
+                }
+                Self.mergeMasks(add)
+                add.removeAll(keepingCapacity: true)
+                i = end
+                NVStage.background("预热·补位 \(i)/\(list.count)")
+                if i < list.count { Thread.sleep(forTimeInterval: 0.03) }
+            }
+            guard Self.warmIsCurrent(token) else { return }
+            let ids = list.map { $0.id }
+            var out: [String: UInt64] = [:]
+            out.reserveCapacity(ids.count)
+            Self.maskLock.lock()
+            for id in ids { if let m = Self.maskCache[id] { out[id] = m } }
+            Self.maskLock.unlock()
+            guard !out.isEmpty else { return }
+            ZoneMaskDisk.save(masks: out, ids: ids, catalogReady: catalogReady)
+        }
+    }
+
     /// 把「欧美TVB」这一位补进位图表，然后重新落盘。
     ///
     /// 这一段要跑 `strictStudio`（对着官网总账逐场比），单个区两三秒 ——
@@ -624,7 +706,16 @@ struct VideoItem: Identifiable, Hashable {
             // 读回来 maskComplete 立刻成立，切区从开机第一秒就是查表 ——
             // 这是「切区卡两秒」唯一真正的解法。让自检等它算完只是把秒表按住，用户照样卡。
             let ids = list.map { $0.id }
-            if let snap = ZoneMaskDisk.load(ids: ids), snap.exact, Self.warmIsCurrent(token) {
+            // 4.415：除了指纹对得上，还要**覆盖够全**才直接采用。
+            //
+            // 指纹只回答「这张表是为这份片单建的」，不回答「每一条都算过了」。
+            // 表可能是在建的过程中被系统收掉的半张（现在会定期落盘，见下面的 `savePartial`），
+            // 半张表被当成全表用，缺的那些条目会在主线程上一条一条现算 —— 那又回到卡死。
+            // 覆盖率不到四分之三就落下去走增量那条路：能复用的原样留，只算缺的。
+            let loaded = ZoneMaskDisk.load(ids: ids)
+            if let snap = loaded, snap.exact,
+               Self.coverageEnough(snap.masks.count, list.count),
+               Self.warmIsCurrent(token) {
                 Self.maskLock.lock()
                 Self.maskCache = snap.masks
                 Self.maskHasCatalog = snap.catalogReady
@@ -633,6 +724,13 @@ struct VideoItem: Identifiable, Hashable {
                 Self.warmFinished = true
                 Self.maskFromDisk = true
                 NVStage.background("预热·读盘 \(snap.masks.count)/\(list.count)")
+                // 4.415：从旧 schema 迁过来的表，只缺「规则真正改了的那几位」。
+                // 界面从第一秒就能用（其它十三个区一个没错），缺的那一位在后台补，
+                // 别再像以前那样把整张表删掉、两万多条从头算一遍。
+                if snap.dirtyBits != 0 {
+                    Self.refillDirty(snap.dirtyBits, list: list, token: token,
+                                     catalogReady: VixenGroupCatalog.shared.ready)
+                }
                 _ = SophiaVault.pickCached(from: list)
                 Self.warmStudios(list, token: token, catalogReady: VixenGroupCatalog.shared.ready)
                 return
@@ -643,7 +741,10 @@ struct VideoItem: Identifiable, Hashable {
             // —— 整台机器一直卡着，还看不出原因。
             // 现在：facts（去重用的身份）照算，专区位图等总账就绪了再算。
             let catalogReady = VixenGroupCatalog.shared.ready
-            let chunk = 240
+            // 4.415：整库重算这档子事，最怕的就是把两个核吃满、主线程饿死。
+            // 块从 240 降到 160、每块后的让路从 20ms 提到 35ms，
+            // 并且「主线程已经卡过一次」时再多让 200ms —— 慢一点没关系，别让人觉得卡死。
+            let chunk = 160
             var i = 0
             while i < list.count {
                 // 4.372/422：这一段**不再看 HeavyGuard.aborted**。
@@ -682,9 +783,15 @@ struct VideoItem: Identifiable, Hashable {
                 }()
                 if !stillCurrent { return }
                 i = end
+                // 4.415：定期落一份，别等整库跑完 —— 中途被收掉也能续。
+                if i % (chunk * 8) == 0 {
+                    Self.savePartial(list, catalogReady: catalogReady)
+                }
                 // 后台跑到哪了：卡顿探针醒来时报告里能写出「此时后台：预热·位图表 12000/24745」
                 NVStage.background("预热·位图表 \(i)/\(list.count)")
-                if i < list.count { Thread.sleep(forTimeInterval: 0.02) }
+                if i < list.count {
+                    Thread.sleep(forTimeInterval: HeavyGuard.aborted ? 0.2 : 0.035)
+                }
             }
             guard Self.warmIsCurrent(token) else { return }
             Self.factsWarmed = true
@@ -1508,16 +1615,23 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 于是它们凭着这一行 `return true` 一路进区 —— 用户截图那一整屏中文剧集就是它。
             // 扫盘那边已经不再伪造目录名；这里补一道：汉字为主又认不出厂牌的，不算周更新片。
             //
-            // 4.413：`return !looksChineseNative` 这道**还是漏**。用户截图里那批
-            // `01 + 02` / `06魔.mkv` / `11号.mkv` 只有一两个汉字，`looksChineseNative`
-            // 要求汉字 ≥2 且多于拉丁字母 —— 一个字的不算「中文原盘」，于是周更那道门
-            // 照样放行，整屏国产剧集切片继续占着「欧美TVB」。
-            // 现在周更目录里的片也必须**说出自己是 8 家之一**（strictStudio 非空），
-            // 认不出厂牌的一律不进；认得出就放（115 常不报分辨率，不卡 4K）。
-            if item.tags.contains(VideoItem.weeklyTag) { return !item.strictStudio.isEmpty }
-            // 4.406：日系番号直接否 —— Vixen 八个系列只出欧美片。
-            // 放在 strictStudio 之前，省掉一次总账匹配（那是预热里最贵的一步）。
+            // 4.415：**先走最便宜的几道预筛，再谈厂牌。**
+            //
+            // 4.414 那版一装上去就「打开直接卡死」，根子不在这一区判错，而在
+            // 分区表的 schema 抬了号 → 两万四千条整库重算，而每条都要走一遍这里：
+            // `strictStudio` 要对着官网总账（3926 场）逐场比，一条二三十毫秒，
+            // 两万多条就是好几分钟的满负荷 —— A10X 只有两个核，主线程直接饿死。
+            //
+            // 这几道全是不碰总账的字符串/字段判断，能先把「根本不可能进这一区」的
+            // 绝大多数条目挡在外面：日系番号、中文原盘、非 4K 且不在周更目录的。
+            // 判定结果和原来**完全一致**（原来那两道 guard 本来也要求 4K / 非日系），
+            // 只是把最贵的总账比对留给了真有可能是 8 厂新片的那几百条。
             if item.looksJapanese { return false }
+            let isWeekly = item.tags.contains(VideoItem.weeklyTag)
+            if !isWeekly, !item.is4KQuality { return false }
+            // 周更目录里的片也必须**说出自己是 8 家之一**（4.413 的规则）：
+            // 认不出厂牌的一律不进；认得出就放（115 常不报分辨率，不卡 4K）。
+            if isWeekly { return !item.strictStudio.isEmpty }
             guard !item.strictStudio.isEmpty else { return false }
             // 这个区的定义就是「8 系列的 4K 新片」，只看 4K，不再挂开关。
             // 以前挂了个 `eutvbOnly4K` 的偏好：只要那个开关被关过一次（老版本默认 false），

@@ -430,6 +430,10 @@ final class AppStore: ObservableObject {
                 guard let self else { return }
                 self.filterDirty = true
                 self.filterCacheDict.removeAll(keepingCapacity: true)
+                // 4.415：分类条上的数字也要跟着重算一遍 —— 表没建全那会儿
+                // `zoneMask` 一律返回 0（不再在主线程现算十四条判定），
+                // 不在这里清掉的话，那一排数字会一直停在 0 直到下次片单变化。
+                self.catCountCache = [:]
                 self.objectWillChange.send()
             }
 
