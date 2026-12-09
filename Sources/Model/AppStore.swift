@@ -1639,13 +1639,12 @@ final class AppStore: ObservableObject {
         // 但完全不借就九成空白。这里只开最硬的那一条：厂牌 + 日期 + 片名
         // 三样全对上才借，对不上照旧留占位 —— 宁可少一张，不贴错一张。
         //
-        // 4.400：Sophia Locke 那一格也加进来。她那批片在他 115 里没有番号、
-        // 也不是 8 大系列，以前一路走到截帧/占位卡；片墙上要是真有同一场
-        // （厂牌 + 发片日 + 片名三样全对上），就用那张官方海报 —— 比截帧干净。
-        // 三样全对才借，所以不会把别人的片贴到她卡上。
-        if (item.tags.contains(VideoItem.eutvbPackTag)
-            || item.tags.contains(VideoItem.kakaTag)
-            || SophiaVault.isSophia(item)),
+        // ⚠️ 4.401 试过把 Sophia 那一格也加进来，**又撤了**：
+        // 这条走 `claimCover` 的租约（一张图只归一部片），她那一格的 6 部片
+        // 商同日，第一张把图领走之后，同场的其余 5 张全部领不到 → 封面地址
+        // 从 6/6 掉到 1/6（4.401 的模拟器自检量出来的）。她的片走下面
+        // 「按片名借 + 免账号兜底 + 截帧」那几条反而更稳，所以这里不加。
+        if (item.tags.contains(VideoItem.eutvbPackTag) || item.tags.contains(VideoItem.kakaTag)),
            let raw = XxxClub.shared.coverStrict(title: item.title,
                                                 studio: item.studio,
                                                 date: item.date),
