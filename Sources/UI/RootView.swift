@@ -514,6 +514,11 @@ struct RootView: View {
                           active: store.section == .rank) {
                 store.section = .rank
             }
+            // 诊断：常驻入口。以前只在筛选条下面挂一行 10.5pt 的灰字，
+            // 用户两轮都没看见 —— 现在顶栏也有一颗，哪个页面都能点到。
+            NavIconButton(icon: "stethoscope") {
+                runZoneDiag()
+            }
             NavIconButton(icon: "internaldrive",
                           active: store.section == .local) {
                 store.section = .local
@@ -577,27 +582,41 @@ struct RootView: View {
     /// 严格厂牌 / 查表结论）全在截图外，来回要猜好几轮。点一下把这一区的明细
     /// 一次写出来，走系统分享直接发过来，不用再拍照。
     private var zoneDiagBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "stethoscope")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(Theme.dim.opacity(0.8))
-            Text("这一区不对劲？")
-                .font(.system(size: 10.5))
-                .foregroundColor(Theme.dim.opacity(0.85))
-            Spacer(minLength: 6)
-            Button {
-                runZoneDiag()
-            } label: {
-                Text(zoneDiagBusy ? "正在算…" : "诊断")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(Theme.gold)
+        Button {
+            runZoneDiag()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "stethoscope")
+                    .font(.system(size: 14, weight: .bold))
+                Text(zoneDiagBusy ? "正在算这一区…" : "诊断这一区")
+                    .font(.system(size: 14, weight: .bold))
+                Spacer(minLength: 4)
+                if !zoneDiagBusy {
+                    Text("明细直接发我")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(Theme.dim)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(Theme.gold.opacity(0.85))
             }
-            .buttonStyle(.plain)
-            .disabled(zoneDiagBusy)
+            .foregroundColor(Theme.gold)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Theme.gold.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(Theme.gold.opacity(0.55), lineWidth: 1.2)
+                    )
+            )
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 26)
+        .buttonStyle(.plain)
+        .disabled(zoneDiagBusy)
+        .padding(.horizontal, 22)
         .padding(.vertical, 6)
-        .background(Color.white.opacity(0.03))
     }
 
     /// 整库过一遍要几百毫秒：先让「正在算…」上屏，再算。
@@ -673,7 +692,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— ① 115 库按「目录 → 分区」扫：只扫对得上分区的那几个文件夹，国产 / 云下载 / 字幕文件夹这些没有分区的目录一律不扫；顶上那行写清这轮扫了哪几个、各自喂给哪一格 ② LTXDA 合集逐条判 LTX / Lada，Lada 那批也会进 Jasna 区 ③ 每个专区多一行「这一区不对劲？诊断」，点一下把这一区明细生成出来，直接分享发我 ④ 这版再修开机预热：阶段二不再给日系和中文原盘白跑欧美总账，开机等的时间明显短了")
+            Text("已更新到 \(AppBuildStamp.short) —— ① 「诊断这一区」不再是那行小灰字：现在是金色描边的整颗按钮，就在筛选条下面、卡片墙上面；顶栏右上角也加了一颗听诊器，哪一页都点得到 ② 点它生成的这一区明细，可以一键分享发我，不用再拍照 ③ 其余照旧：115 库按「目录 → 分区」扫、LTXDA 合集逐条判 LTX / Lada、开机预热不再给日系白跑欧美总账")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)
