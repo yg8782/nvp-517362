@@ -70,14 +70,24 @@ jobs:
             -scheme NightVault \
             -derivedDataPath "$PWD/build" || true
 
-      - name: 编模拟器版
+      # ⚠️ 2026-12-09（4.405）：这一文件从 Debug 改成 Release。
+      #
+      # 为什么：自检一直是拿 **Debug** 版在模拟器里量的，而 Debug 版里 Swift 的
+      # 字符串 / 正则 / 字典这一路都是不优化的 —— 实测同一台机器上
+      # 「两万四千条建位图表」在 Debug 下要几十秒、Release 下一两秒就完了。
+      # 用户手上装的是 Release 包，自检量的却是另一个东西：
+      #   · 预热永远等不完（等满 45 秒还差 200 多条），报告就顶着
+      #     「阶段二（厂牌/欧美解析）没跑完」这一条红字，看着像每次都还有毛病；
+      #   · 各区耗时 / 卡顿也被放大十倍，照着这些数字去改代码，改的都是影子。
+      # 现在编 Release，自检量到的就是用户装上去之后的那一版。
+      - name: 编模拟器版（Release，量出来的才跟用户装的一致）
         run: |
           set -e
           set +e
           xcodebuild \
             -project NightVault.xcodeproj \
             -scheme NightVault \
-            -configuration Debug \
+            -configuration Release \
             -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$PWD/build" \
@@ -91,7 +101,7 @@ jobs:
             grep -E "error:" /tmp/simbuild.log | sort -u | head -40
             exit 1
           fi
-          ls -d build/Build/Products/Debug-iphonesimulator/*.app
+          ls -d build/Build/Products/Release-iphonesimulator/*.app
 
       - name: 起一台 iPad 模拟器
         id: sim
@@ -150,7 +160,7 @@ jobs:
         run: |
           set -e
           UDID="${{ steps.sim.outputs.udid }}"
-          APP=$(ls -d build/Build/Products/Debug-iphonesimulator/*.app | head -1)
+          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
           echo "app: $APP"
           mkdir -p simcheck
           xcrun simctl install "$UDID" "$APP"
@@ -219,7 +229,7 @@ jobs:
         run: |
           set -e
           UDID="${{ steps.sim.outputs.udid }}"
-          APP=$(ls -d build/Build/Products/Debug-iphonesimulator/*.app | head -1)
+          APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
           echo "app: $APP"
           xcrun simctl install "$UDID" "$APP"
           DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")

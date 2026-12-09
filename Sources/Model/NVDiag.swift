@@ -339,6 +339,7 @@ enum NVVerdict {
                       stalls: [NVStallHit],
                       zoneTops: [(title: String, seg: String, ms: Double, total: Double)],
                       coverNil: Int,
+                      coverNilSynthetic: Int = 0,
                       coldPrep: Bool = false,
                       coldNote: String = "") -> [String] {
 
@@ -411,8 +412,20 @@ enum NVVerdict {
         }
 
         // 4. 封面地址
-        if coverNil > 0 {
-            add("\(coverNil) 张卡拿不到封面地址 —— 不是取图失败，是连地址都没算出来（片单/官网对不上）")
+        //
+        // 4.405：把「自检自己造的样本」从真缺口里摘出来。
+        // 云端模拟器没有 115 登录，索菲娅那 6 部、LTXDA/中文合集复制出来的那批，
+        // 片名在世上不存在，官方本来就没图 —— 它们拿不到地址不是缺陷。
+        // 以前混成一个数（「6 张」），看着像又一次没修好。
+        let realNil = max(0, coverNil - coverNilSynthetic)
+        if realNil > 0 {
+            var s = "\(realNil) 张卡拿不到封面地址 —— 不是取图失败，是连地址都没算出来（片单/官网对不上）"
+            if coverNilSynthetic > 0 {
+                s += "\n     另有 \(coverNilSynthetic) 张是自检自造的样本（片名世上不存在、官方没图），不算缺口"
+            }
+            add(s)
+        } else if coverNilSynthetic > 0 {
+            add("拿不到封面地址的 \(coverNilSynthetic) 张全是自检自造的样本（官方没这几部片），真片 0 张缺口")
         }
 
         if out.isEmpty { add("这一轮没发现异常项") }

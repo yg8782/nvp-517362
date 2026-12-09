@@ -66,10 +66,14 @@ final class NVSelfCheck: ObservableObject {
         var sampleLines: [String] = []
         /// 拿不到封面地址的前三条（带片名）：只报「9 张」没法查是哪九张
         var coverMissSamples: [String] = []
+        /// 自造样本里拿不到封面的那几条（跟真缺口分开列）
+        var coverMissSamplesSynthetic: [String] = []
         var geoLines: [String] = []
         var geoDict: [[String: Any]] = []
         var zoneTops: [(title: String, seg: String, ms: Double, total: Double)] = []
         var coverNilTotal = 0
+        /// 上面那个数里有多少是自检自造的样本（没有官方封面，不算真缺口）
+        var coverNilSynthetic = 0
         /// 开量时预热还没跑完 —— 这一轮的切区耗时含冷缓存，只能当参考
         var coldPrep = false
         /// 没备齐时的原因（人话）。空 = 备齐了，或者压根没等。
@@ -344,6 +348,10 @@ final class NVSelfCheck: ObservableObject {
             var nilIDs = Set<String>()
             var withURL = 0
             var nilURL = 0
+            /// 自检自己造的样本（索菲娅那几部、LTXDA/中文合集复制出来的那批）拿不到封面，
+            /// 不是客户端的问题 —— 那些片名在世上不存在，官方本来就没图。
+            /// 以前这类和真缺口混成一个数，用户看着像「又没修好」。
+            var nilSynthetic = 0
             var coverWorstMS = 0.0
             var coverWorstName = ""
             var sliceStart = CFAbsoluteTimeGetCurrent()
@@ -355,8 +363,13 @@ final class NVSelfCheck: ObservableObject {
                 } else {
                     nilURL += 1
                     nilIDs.insert(it.id)
-                    if coverMissSamples.count < 3 {
-                        coverMissSamples.append("\(cat.title)：\(it.code.isEmpty ? "（无番号）" : it.code) | \(it.title.prefix(46))")
+                    let line = "\(cat.title)：\(it.code.isEmpty ? "（无番号）" : it.code) | \(it.title.prefix(46))"
+                    if Self.isSyntheticSeed(it.id) {
+                        // 自造的样本单独排：它们本来就没有官图，列在真缺口里只会误导
+                        nilSynthetic += 1
+                        if coverMissSamplesSynthetic.count < 3 { coverMissSamplesSynthetic.append(line) }
+                    } else if coverMissSamples.count < 3 {
+                        coverMissSamples.append(line)
                     }
                 }
                 let oneMS = (CFAbsoluteTimeGetCurrent() - tOne) * 1000
@@ -381,6 +394,7 @@ final class NVSelfCheck: ObservableObject {
             }
             let coverMS = Int(((CFAbsoluteTimeGetCurrent() - tCover) * 1000).rounded())
             coverNilTotal += nilURL
+            coverNilSynthetic += nilSynthetic
 
             // 已经问过一遍的（含「确定没有」的那些）不再重算：426 里这一层对 nil 的卡
             // 又走了一遍完整借图路径，等于 60 张算了 1.5 遍。
@@ -529,6 +543,7 @@ final class NVSelfCheck: ObservableObject {
                                       stalls: stalls,
                                       zoneTops: zoneTops,
                                       coverNil: coverNilTotal,
+                                      coverNilSynthetic: coverNilSynthetic,
                                       coldPrep: coldPrep,
                                       coldNote: coldNote)
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
@@ -568,8 +583,12 @@ final class NVSelfCheck: ObservableObject {
             out += "\n【卡片上显示的字】\n" + sampleLines.joined(separator: "\n") + "\n"
         }
         if !coverMissSamples.isEmpty {
-            out += "\n【拿不到封面地址的卡（前 3 条）】\n"
+            out += "\n【拿不到封面地址的卡（真片 · 前 3 条）】\n"
             out += coverMissSamples.map { "  " + $0 }.joined(separator: "\n") + "\n"
+        }
+        if !coverMissSamplesSynthetic.isEmpty {
+            out += "\n【拿不到封面地址的卡（自检自造样本 · 前 3 条，非缺陷）】\n"
+            out += coverMissSamplesSynthetic.map { "  " + $0 }.joined(separator: "\n") + "\n"
         }
         out += "\n【片库】总 \(store.items.count) 条 · 收藏 \(store.favorites.count) · 看过 \(store.history.count)\n"
         // 留痕尾巴：卡顿到底花在哪一步，光看「几次 >300ms」看不出来。
@@ -723,6 +742,17 @@ final class NVSelfCheck: ObservableObject {
         let v = info?["CFBundleShortVersionString"] as? String ?? "?"
         let b = info?["CFBundleVersion"] as? String ?? "?"
         return "\(v)(\(b))"
+    }
+
+    /// 这条是不是自检自己灌进去的样本（不是用户盘里的真片）。
+    ///
+    /// 云端的模拟器没有 115 登录，片库要能测就得自己造一批：索菲娅 6 部、
+    /// LTXDA/中文合集从真番号复制出来的那些、还有（没真清单时的）基础样本。
+    /// 这些片子世界不存在，官方当然没有封面 —— 它们拿不到封面地址是**预期**，
+    /// 混进「N 张卡拿不到封面地址」里会把真缺口淹掉。
+    static func isSyntheticSeed(_ id: String) -> Bool {
+        id.hasPrefix("simsophia") || id.hasPrefix("simltxda")
+        || id.hasPrefix("simeutvb") || id.hasPrefix("simbase")
     }
 
     private static func dateText(_ d: Date) -> String {
