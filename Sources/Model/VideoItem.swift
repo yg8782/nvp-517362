@@ -1507,7 +1507,14 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 把那批国产 TS 剧集（`01人鬼情` / `02不准吸烟`）的 folder 记成了周更目录名，
             // 于是它们凭着这一行 `return true` 一路进区 —— 用户截图那一整屏中文剧集就是它。
             // 扫盘那边已经不再伪造目录名；这里补一道：汉字为主又认不出厂牌的，不算周更新片。
-            if item.tags.contains(VideoItem.weeklyTag) { return !item.looksChineseNative }
+            //
+            // 4.413：`return !looksChineseNative` 这道**还是漏**。用户截图里那批
+            // `01 + 02` / `06魔.mkv` / `11号.mkv` 只有一两个汉字，`looksChineseNative`
+            // 要求汉字 ≥2 且多于拉丁字母 —— 一个字的不算「中文原盘」，于是周更那道门
+            // 照样放行，整屏国产剧集切片继续占着「欧美TVB」。
+            // 现在周更目录里的片也必须**说出自己是 8 家之一**（strictStudio 非空），
+            // 认不出厂牌的一律不进；认得出就放（115 常不报分辨率，不卡 4K）。
+            if item.tags.contains(VideoItem.weeklyTag) { return !item.strictStudio.isEmpty }
             // 4.406：日系番号直接否 —— Vixen 八个系列只出欧美片。
             // 放在 strictStudio 之前，省掉一次总账匹配（那是预热里最贵的一步）。
             if item.looksJapanese { return false }
