@@ -2759,12 +2759,15 @@ final class AppStore: ObservableObject {
         let favs = favorites
         let strict = (c == .eutvb)
         let version = barListVersion
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .utility).async {
             let snap = VideoItem.maskSnapshot()
             var present = Set<String>()
             var cnt: [String: Int] = [:]
             var has = false
+            var tick = 0
             for it in list {
+                tick += 1
+                if tick % 4000 == 0 { Thread.sleep(forTimeInterval: 0.004) }
                 let inZone = it.inZone(c, favorites: favs, snapshot: snap)
                 if inZone {
                     has = true
@@ -2864,14 +2867,20 @@ final class AppStore: ObservableObject {
         catCountPending = false
         let list = items
         let favs = favorites
-        DispatchQueue.global(qos: .userInitiated).async {
+        // 4.424：**用 .utility，不是 .userInitiated。** 这类活没有任何人等着，
+        // 而 A10X 只有两个核：高优先级后台任务一多，主线程就得排队，
+        // 表现就是「什么都没点，界面自己顿一下」。压测里那次 515ms 就是它。
+        DispatchQueue.global(qos: .utility).async {
             let snap = VideoItem.maskSnapshot()
             var counts: [String: Int] = [:]
             for c in VaultCategory.allCases { counts[c.rawValue] = 0 }
             // 索菲娅那一格吃的是她自己的数据源（案名/目录标），不吃主片单的专区位，
             // 但认她同样要整库过一遍 —— 一并在这儿算掉，别留给主线程。
             counts[VaultCategory.sophia.rawValue] = SophiaVault.pickCached(from: list).count
+            var tick = 0
             for it in list {
+                tick += 1
+                if tick % 4000 == 0 { Thread.sleep(forTimeInterval: 0.004) }
                 let m = it.zoneMask(favs, snapshot: snap)
                 if favs.contains(it.id) {
                     counts[VaultCategory.favorite.rawValue, default: 0] += 1
