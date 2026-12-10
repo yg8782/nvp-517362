@@ -40,6 +40,9 @@ final class AppStore: ObservableObject {
             pickCoverBuilt = false
             codeCoverBuilt = false
             catCountCache.removeAll(keepingCapacity: true)
+            // 4.424：筛选条 / 空区判断的那份统计也要重算——但**只在后台重算**，
+            // 缓存不清空（清空了筛选条会先空一屏，看着像「厂牌没了」）。
+            barListVersion += 1
         }
     }
     @Published var loading = false
@@ -443,6 +446,15 @@ final class AppStore: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
+                // 4.424：只在「主屏按专区看」的时候才需要重排列表。
+                // 收藏 / 历史 / 新片榜 / 本地库这几页不吃专区位，后台补一批就重算
+                // 两万多条排序+去重，等于白白按住主线程 —— 那边的通知一律不理。
+                guard self.section == .home else { return }
+                // 后台补位是一批一批来的（每 256 条一次），一秒最多刷一次；
+                // 这里再兜一道：两次重排至少隔 1.5 秒，别让补位把界面拖成幻灯片。
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastZoneFillRefresh < 1.5 { return }
+                self.lastZoneFillRefresh = now
                 self.filterDirty = true
                 self.filterCacheDict.removeAll(keepingCapacity: true)
                 self.objectWillChange.send()
@@ -2687,47 +2699,97 @@ final class AppStore: ObservableObject {
     /// 用来区分「这一类真没片」和「片在、只是被筛选/搜索滤掉了」——两种情况提示不能一样。
     var hasItemsInCategory: Bool {
         guard section == .home else { return false }
-        // 4.421：这里以前对整库逐条跑 `category.matches` —— 而「欧美TVB」那一道
-        // 要拿片名去官网总账里比，主线程上就是几百毫秒到几秒。改成查表快照。
-        let snap = VideoItem.maskSnapshot()
-        return items.contains { $0.inZone(category, favorites: favorites, snapshot: snap) }
+        // 4.424：改成读后台算好的那份统计（见 `barStats`）。
+        // 还没算完时先当「有片」——宁可少说一句「这一区没有片」，
+        // 也别在主线程上为了确认这句话把两万多条过一遍。
+        let k = barKey(category)
+        guard barComputedVersion[k] != nil else { return true }
+        return barStats[k]?.hasItems ?? true
     }
 
     /// 筛选条里的大厂：固定七家，顺序跟网页一样
     /// 当前分类下出现最多的女优，给筛选条用
     var actressesInLibrary: [String] {
         guard section == .home else { return [] }
-        var cnt: [String: Int] = [:]
-        // 4.415：用位图表（`inZone`，查表就是一次位与），不再每条现算 `category.matches`。
-        // 欧美TVB 那格的 matches 里要算严格厂牌（对官网总账逐场比），
-        // 这个筛选条每次重绘都跑一遍全库，是「点开一区先僵一下」的来源之一。
-        for it in items where it.inZone(category, favorites: favorites) {
-            for a in (it.actressAll.isEmpty ? [it.actress] : it.actressAll) where !a.isEmpty {
-                cnt[a, default: 0] += 1
-            }
-        }
-        return cnt.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-            .prefix(24).map { $0.key }
+        return bar(category).actresses
     }
 
     var studiosInLibrary: [String] {
-        // 欧美TVB 只收 4K 时，某一家厂只有 1080 的片就别在筛选条上占一格——
-        // 否则点进去一片空白，看着像「这家没资源」。别的区（欧美大厂 / 4K）照旧按全库算。
-        // 4.421：这一区不再只收 4K（网盘里归到欧美的 1080 也进），筛选条别再把它们藏掉。
-        // 欧美TVB 用 strictStudio：筛选条上出现的每一家，点进去必须真有片
-        let strict = section == .home && category == .eutvb
-        // 4.415：**一次遍历，别拿每个厂牌各扫一遍全库。**
-        // 老写法是 `studios.filter { items.contains { … } }` —— 厂牌二三十个，
-        // 就是二三十遍两万多条的 `strictStudio`（走缓存也要过锁），主线程上几百毫秒起。
-        // 现在先扫一遍把出现的厂牌收进集合，最后只做一次集合过滤。
-        var present = Set<String>()
-        for it in items {
-            // 4.421：网盘里那批靠标签厂牌（总账没就绪时 strictStudio 一定是空），
-            // 所以先看标签，再退回严格口径 —— 两边都认，筛选条才不会空。
-            let s = strict ? (it.studio.isEmpty ? it.strictStudio : it.studio) : it.studio
-            if !s.isEmpty { present.insert(s) }
+        guard section == .home else { return [] }
+        return bar(category).studios
+    }
+
+    // MARK: - 筛选条统计（后台算，主线程只读）
+    //
+    // 4.424：**这三样以前全在 SwiftUI 的 body 里现算。**
+    //
+    // `studiosInLibrary` / `actressesInLibrary` / `hasItemsInCategory` 每重绘一次
+    // 就把整库两万多条过一遍：`inZone`、`studio`、`actressAll`…… 用户每点一下、
+    // 每滑一下、每次界面刷新，主线程都要重来一遍。而 `studio` 那张缓存以前上限
+    // 比「条数×2」还小，写满就整张清空 —— 清空后的那一遍要走官网总账比对，
+    // 两万多条就是几分钟。这就是「点几下直接卡死」最实在的成因。
+    //
+    // 现在：主线程只读上一次算好的结果；统计本身在后台线程跑，
+    // 片单变了就重算一次，算完回主线程刷一下界面。
+    struct BarStats {
+        var studios: [String] = []
+        var actresses: [String] = []
+        var hasItems = false
+    }
+    private var barStats: [String: BarStats] = [:]
+    private var barComputedVersion: [String: Int] = [:]
+    private var barBuilding: Set<String> = []
+    /// 片单每变一次 +1，用来判断后台算的那份还作不作数。
+    private var barListVersion = 0
+
+    private func barKey(_ c: VaultCategory) -> String {
+        "\(section.rawValue)|\(c.rawValue)|\(favorites.count)"
+    }
+
+    private func bar(_ c: VaultCategory) -> BarStats {
+        let k = barKey(c)
+        if barComputedVersion[k] != barListVersion { scheduleBar(c, key: k) }
+        return barStats[k] ?? BarStats()
+    }
+
+    private func scheduleBar(_ c: VaultCategory, key: String) {
+        guard !barBuilding.contains(key), !items.isEmpty else { return }
+        barBuilding.insert(key)
+        let list = items
+        let favs = favorites
+        let strict = (c == .eutvb)
+        let version = barListVersion
+        DispatchQueue.global(qos: .userInitiated).async {
+            let snap = VideoItem.maskSnapshot()
+            var present = Set<String>()
+            var cnt: [String: Int] = [:]
+            var has = false
+            for it in list {
+                let inZone = it.inZone(c, favorites: favs, snapshot: snap)
+                if inZone {
+                    has = true
+                    for a in (it.actressAll.isEmpty ? [it.actress] : it.actressAll) where !a.isEmpty {
+                        cnt[a, default: 0] += 1
+                    }
+                }
+                // 4.421：网盘里那批靠标签厂牌（总账没就绪时 strictStudio 一定是空），
+                // 所以先看标签，再退回严格口径 —— 两边都认，筛选条才不会空。
+                let s = strict ? (it.studio.isEmpty ? it.strictStudio : it.studio) : it.studio
+                if !s.isEmpty { present.insert(s) }
+            }
+            var stats = BarStats()
+            stats.studios = VideoItem.studios.filter { present.contains($0) }
+            stats.actresses = cnt.sorted {
+                $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+            }.prefix(24).map { $0.key }
+            stats.hasItems = has
+            Task { @MainActor in
+                self.barStats[key] = stats
+                self.barComputedVersion[key] = version
+                self.barBuilding.remove(key)
+                self.objectWillChange.send()
+            }
         }
-        return VideoItem.studios.filter { present.contains($0) }
     }
 
     var sectionTitle: String {
@@ -2745,7 +2807,23 @@ final class AppStore: ObservableObject {
     /// ⚠️ 这个数字以前是**每次调用都全库 filter 一遍**。分类选择面板一屏要画 25 个专区，
     /// 每画一次就是 25 × 三千多条 = 十万次匹配 —— 用户点「切换」那一下卡成不动，
     /// 主要就是这儿。现在按专区缓存一份，片子/收藏变了才重算。
+    private var lastZoneFillRefresh: CFAbsoluteTime = 0
     private var catCountCache: [String: Int] = [:]
+    /// 分类计数是不是正在后台数。
+    ///
+    /// 4.424：**这一格以前在主线程上把整库数一遍。**
+    ///
+    /// `count(for:)` 是分类条画每一格时都要问的（一屏 25 个区），而
+    /// `items.didSet` 每合并一轮片单就把缓存清一次 —— 开机那十几秒里片单要合并
+    /// 五六轮（本地 / 磁力 / 115 / 片墙 / 周更），每清一次就重新数两万四千条。
+    /// 数的时候还要判「这条是不是欧美TVB」（位表没补齐时走便宜近似，要建 facts、
+    /// 问 studio），冷缓存下一条几十微秒到几毫秒，两万多条就是几百毫秒到几分钟，
+    /// 全按在主线程上 —— 用户看到的就是「打开卡死、点几下卡死」。
+    ///
+    /// 现在：主线程只读缓存，没算好就返回上一次的数（没有就 0），
+    /// 真正的统计全放后台，算完回主线程贴表并刷新一次界面。
+    private var catCountBuilding = false
+    private var catCountPending = false
 
     func count(for category: VaultCategory) -> Int {
         // 三格不吃主片单：磁力库、XXXClub 片墙、索菲娅专区各有自己的数据源。
@@ -2762,38 +2840,45 @@ final class AppStore: ObservableObject {
             break
         }
         if let hit = catCountCache[category.rawValue] { return hit }
-        // 一次遍历把所有专区都数出来。
-        //
-        // 以前是「这个区没缓存就单独遍历一遍库」：分类面板一屏 25 个专区，
-        // 打开面板那一下就是 25 遍全库（体验上就是「点切换先僵住」）。
-        // 现在第一次问就全数完，其余 24 个区直接命中缓存。
+        // 一次遍历把所有专区都数出来，但**在后台数**。
         fillCatCounts()
         return catCountCache[category.rawValue] ?? 0
     }
 
+    /// 后台统计每个专区有多少部。
+    ///
+    /// 只吃主线程递过来的一份快照（片单 + 收藏 + 位表），不碰任何界面状态；
+    /// 算完回主线程落地。同一时刻只跑一份，期间又变了就记一笔，落地后补跑一轮。
     private func fillCatCounts() {
         guard !items.isEmpty else {
             catCountCache = [:]
             return
         }
-        var counts: [String: Int] = [:]
-        for c in VaultCategory.allCases { counts[c.rawValue] = 0 }
-        // 4.416：整张位表**快照一次**，循环里只查字典。
-        // 以前每条都要 zoneMask → 内部加解锁，而且欧美那一位没补的时候
-        // 还会在**主线程**上现算一次官网总账比对（一条二三十毫秒，两万四千条就是几分钟）。
-        // 用户点一下分类条 / 点一下「切换」，界面就僵住 —— 就是这儿。
-        let snap = VideoItem.maskSnapshot()
+        if catCountBuilding { catCountPending = true; return }
+        catCountBuilding = true
+        catCountPending = false
+        let list = items
         let favs = favorites
-        for it in items {
-            let m = it.zoneMask(favs, snapshot: snap)
-            if favs.contains(it.id) {
-                counts[VaultCategory.favorite.rawValue, default: 0] += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            let snap = VideoItem.maskSnapshot()
+            var counts: [String: Int] = [:]
+            for c in VaultCategory.allCases { counts[c.rawValue] = 0 }
+            for it in list {
+                let m = it.zoneMask(favs, snapshot: snap)
+                if favs.contains(it.id) {
+                    counts[VaultCategory.favorite.rawValue, default: 0] += 1
+                }
+                for c in VaultCategory.allCases where c != .favorite {
+                    if m & c.bit != 0 { counts[c.rawValue, default: 0] += 1 }
+                }
             }
-            for c in VaultCategory.allCases where c != .favorite {
-                if m & c.bit != 0 { counts[c.rawValue, default: 0] += 1 }
+            Task { @MainActor in
+                self.catCountCache = counts
+                self.catCountBuilding = false
+                self.objectWillChange.send()
+                if self.catCountPending { self.fillCatCounts() }
             }
         }
-        catCountCache = counts
     }
 
     /// 最近看过的，按时间倒序

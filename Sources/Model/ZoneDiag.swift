@@ -10,7 +10,6 @@ import UIKit
 /// 每次都要来回猜三四轮。这个报告把「这一区到底装了哪些片、每一条凭什么进区、
 /// 库和位图表的版本号、几个一次性修复跑没跑」一次全写出来，
 /// 点一下就能发过来，不用再拍照。
-@MainActor
 enum ZoneDiag {
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
@@ -18,24 +17,66 @@ enum ZoneDiag {
     /// 「进了区但其实不该进」的那类，单独列在最前面
     private static let wrongLimit = 20
 
+    /// 在**后台**算一份报告。
+    ///
+    /// 注意：这个 `enum` 本身**不是** `@MainActor` —— 重活要能在后台跑。
+    /// 只有下面这个 `report` 入口标了 `@MainActor`（它要取机型、周更那句主线程状态）。
+    ///
+    /// 4.424：以前这个函数整个跑在主线程上：整库两万多条过一遍查表，
+    /// 再抽 600 条跑 `category.matches`（「欧美TVB」那一道要对着官网总账逐场比，
+    /// 一条二三十毫秒），最后还要给几十条拼明细。用户点一下「诊断」，
+    /// 界面就僵在那儿几十秒 —— 和切区卡死是同一坨活。
+    /// 现在重活全在 detached 任务里，主线程只负责把版本号 / 机型 / 周更那句话先取好。
+    @MainActor
     static func report(category: VaultCategory,
                        items: [VideoItem],
                        favorites: Set<String>,
-                       shown: Int) -> String {
-        var out: [String] = []
+                       shown: Int) async -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let verBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         #if canImport(UIKit)
         let device = "\(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)"
         #else
         let device = "-"
         #endif
+        let weekly = CloudLibrary.shared.weeklyScanNote
+        // 封面缓存那张表不是线程安全的（`CoverStore.cover` 会改内部集合），
+        // 所以「哪几条本机已经有缓存图」在主线程先问好，后台只读这份名单。
+        // 一次问最多 600 条，都是字典查找，几十毫秒；比在后台并发去改那张表安全得多。
+        var cachedCovers = Set<String>()
+        let snap = VideoItem.maskSnapshot()
+        var scanned = 0
+        for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
+            if scanned >= 600 { break }
+            scanned += 1
+            if CoverStore.shared.cover(for: it) != nil { cachedCovers.insert(it.id) }
+        }
+        return await Task.detached(priority: .userInitiated) {
+            build(category: category, items: items, favorites: favorites, shown: shown,
+                  version: version, build: verBuild, device: device, weeklyNote: weekly,
+                  cachedCovers: cachedCovers)
+        }.value
+    }
+
+    /// 真正的计算（不碰主线程状态，随便在哪个线程跑）。
+    ///
+    /// 只吃调用方递进来的快照：片单、收藏、版本号、机型、周更那句话。
+    static func build(category: VaultCategory,
+                       items: [VideoItem],
+                       favorites: Set<String>,
+                       shown: Int,
+                       version: String,
+                       build verBuild: String,
+                       device: String,
+                       weeklyNote: String,
+                       cachedCovers: Set<String>) -> String {
+        var out: [String] = []
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
         df.locale = Locale(identifier: "zh_CN")
 
         out.append("【NightVault 专区诊断】\(category.title)")
-        out.append("版本 \(version) (\(build)) · \(device) · \(df.string(from: Date()))")
+        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date()))")
 
         // 库 / 位图表这一层：切区慢、区里多片少片，都先看这几行。
         let stats = VideoItem.maskStats
@@ -61,8 +102,7 @@ enum ZoneDiag {
                    + " v2=\(d.bool(forKey: "nv.115.fragments.v2"))"
                    + " · 欧美去重 v2=\(d.bool(forKey: "nv.115.westMerge.v2"))")
 
-        let cl = CloudLibrary.shared
-        out.append("周更目录：\(cl.weeklyScanNote.isEmpty ? "这一轮还没扫过" : cl.weeklyScanNote)")
+        out.append("周更目录：\(weeklyNote.isEmpty ? "这一轮还没扫过" : weeklyNote)")
 
         // 逐条过一遍：查表结论（界面就是这么筛的）和现判结论（规则本身）分开数。
         //
@@ -141,7 +181,7 @@ enum ZoneDiag {
             } else if !bundled {
                 noBundle.append(label)
             }
-            let cached = CoverStore.shared.cover(for: it) != nil
+            let cached = cachedCovers.contains(it.id)
             let own = !it.coverPath.isEmpty
             if !bundled, !cached, !own { noURL.append(label) }
         }

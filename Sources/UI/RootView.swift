@@ -629,8 +629,9 @@ struct RootView: View {
         let shown = store.count(for: cat)
         Task { @MainActor in
             await Task.yield()
-            zoneDiagText = ZoneDiag.report(category: cat, items: items,
-                                           favorites: favs, shown: shown)
+            let txt = await ZoneDiag.report(category: cat, items: items,
+                                            favorites: favs, shown: shown)
+            zoneDiagText = txt
             zoneDiagBusy = false
             zoneDiagShown = true
         }

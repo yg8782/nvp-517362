@@ -138,7 +138,14 @@ struct VideoItem: Identifiable, Hashable {
         Self.factsLock.unlock()
         let f = computeFacts()
         Self.factsLock.lock()
-        if Self.factsCache.count > 40_000 { Self.factsCache.removeAll(keepingCapacity: true) }
+        // 4.424：**上限必须大于「库容量」。**
+        //
+        // 老上限 4 万，而用户主库 24,740 条 —— 一条一个键刚好压线，
+        // 只要再算几条就把整张表清空，然后从头再算一遍。清空那一刻起，
+        // 界面上每一次「点一下」都在重算两万四千条的 4K / 中字 / 身份，
+        // 这就是「点几下就卡死」最典型的形状：越点越卡、放一会儿又好了。
+        // 现在放到 16 万（一条几十字节，两万多条也就几兆），宁可多吃几兆内存。
+        if Self.factsCache.count > 160_000 { Self.factsCache.removeAll(keepingCapacity: true) }
         Self.factsCache[id] = (stamp, f)
         Self.factsLock.unlock()
         return f
@@ -273,20 +280,13 @@ struct VideoItem: Identifiable, Hashable {
         let mask = Self.maskCache[id]
         Self.maskLock.unlock()
         if let mask {
-            // 4.416：表是总账就绪前建的那一轮，「欧美TVB」这一位是空的。
+            // 4.424：**表里有这一条就照表，不在调用线程现算。**
             //
-            // 老写法在这里 `return c.matches(...)`，而 `matches(.eutvb)` 里那道
-            // `strictStudio` 要拿片名去官网总账 3926 场里逐场比 —— 一条二三十毫秒。
-            // 这个函数在**主线程**上被整库过滤调用（欧美TVB 一万三千多条），
-            // 一次就是几分钟。用户嘴里的「点几下就卡死」「每次进这个区都卡」，
-            // 十几版都没消掉，根子就是这一行。
-            //
-            // 现在：先给一个便宜近似（只看标签里的厂牌 + 4K 标记，全是查缓存），
-            // 用户眼前不会空区；同时叫后台把这一位按总账精确补齐。
-            if c == .eutvb, !Self.maskHasCatalog {
-                Self.requestEutvbPatch()
-                return Self.cheapEutvb(self)
-            }
+            // 老写法在这里 `!maskHasCatalog` 时退回 `cheapEutvb` —— 那一步要建 facts、
+            // 要问 `studio`，而 `inZone` 会被整库循环调用。哪条线程在数它，
+            // 哪条线程就被按住。现在位表从第一秒起就带「便宜近似」的那一位
+            // （见 `warmFacts`），这里只查表；补丁跑完再把这一位换成精确结论。
+            if c == .eutvb, !Self.maskHasCatalog { Self.requestEutvbPatch() }
             return mask & c.bit != 0
         }
 
@@ -321,13 +321,12 @@ struct VideoItem: Identifiable, Hashable {
             if pre.pack || pre.cn { return false }
         }
         guard let m = snapshot[id] else {
-            if c == .eutvb { return Self.cheapEutvb(self) }
+            // 表里没有这一条（新片 / 预热还没轮到）。这里也不现算：
+            // 交给后台 `fillZoneInBackground` 补进表，补一批界面刷一次。
+            if c == .eutvb { Self.requestEutvbPatch() }
             return false
         }
-        if c == .eutvb, !Self.maskHasCatalog {
-            Self.requestEutvbPatch()
-            return Self.cheapEutvb(self)
-        }
+        if c == .eutvb, !Self.maskHasCatalog { Self.requestEutvbPatch() }
         return m & c.bit != 0
     }
 
@@ -390,7 +389,7 @@ struct VideoItem: Identifiable, Hashable {
                         cn: ChineseNative.quick(it.title, code: it.code),
                         jp: it.looksJapanese)
         preLock.lock()
-        if preCache.count > 60_000 { preCache.removeAll(keepingCapacity: true) }
+        if preCache.count > 160_000 { preCache.removeAll(keepingCapacity: true) }
         preCache[it.id] = (stamp, f)
         preLock.unlock()
         return f
@@ -456,17 +455,10 @@ struct VideoItem: Identifiable, Hashable {
         let cached = Self.maskCache[id]
         Self.maskLock.unlock()
         if let m = cached {
-            // 表是总账就绪前建的那一轮：只缺「欧美TVB」这一位。
-            //
-            // 4.416：这里**不再现算**。以前每一条都要问一遍官网总账（二三十毫秒），
-            // 而这个函数被 `fillCatCounts` 在主线程上整库调用 —— 两万四千条就是几分钟。
-            // 用户点一下分类面板 / 点一下「切换」，界面就僵在那儿。
-            // 现在照旧给旧位（「中文合集不进这一区」照摘），后台补丁把这一位补齐。
+            // 4.424：位表里已经有「欧美TVB」这一位（阶段一写的便宜近似，
+            // 或者补丁写的精确结论），这里就只查表，不再逐条建 facts 现算。
             let base = pack ? (m & ~VaultCategory.eutvb.bit) : m
-            if !Self.maskHasCatalog {
-                Self.requestEutvbPatch()
-                if Self.cheapEutvb(self) { return base | VaultCategory.eutvb.bit }
-            }
+            if !Self.maskHasCatalog { Self.requestEutvbPatch() }
             return base
         }
 
@@ -484,9 +476,10 @@ struct VideoItem: Identifiable, Hashable {
         var m = snapshot[id] ?? 0
         if tags.contains(VideoItem.eutvbPackTag) {
             m &= ~VaultCategory.eutvb.bit
-        } else if !Self.maskHasCatalog, Self.cheapEutvb(self) {
-            // 总账那一位还没补：先用便宜近似，数字不至于一直显示 0
-            m |= VaultCategory.eutvb.bit
+        } else if !Self.maskHasCatalog {
+            // 补丁还没跑完：照表里的便宜近似给数（表里已经带着了），
+            // 只在后台叫一声补精确结论 —— 不在调用线程现算。
+            Self.requestEutvbPatch()
         }
         return m
     }
@@ -781,15 +774,20 @@ struct VideoItem: Identifiable, Hashable {
             _ = it.facts
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
-                // 4.416：**「欧美TVB」这一位不在这里算。**
+                // 4.424：**「欧美TVB」这一位也不能留空。**
                 //
-                // 它里面的 `strictStudio` 要拿片名去官网总账 3926 场逐场比，一条二三十毫秒。
-                // 而这段是「整库 14 个区全判一遍」——两万四千条光这一位就是八分钟的满负荷。
-                // A10X 只有两个核，主线程抢不到 CPU，用户看到的就是「打开就卡死、点几下就卡死」。
-                //
-                // 现在这一位交给 `patchEutvbInBackground`：单独一条后台任务、按块让路，
-                // 补完再落盘。在那之前这一区用便宜近似（标签厂牌 + 4K），不会空着。
-                if c == .eutvb { continue }
+                // 4.416 起这一位整格跳过，交给后台补丁按官网总账补。问题是：
+                // 补丁没跑完的这段时间里，位表里这一位是 0，而界面那边
+                // （`inZone` / `zoneMask`）看到「表里有这条、位是 0」就当它不进这一区
+                // —— 用户看到的就是「欧美TVB 区空的」（12-10 那两份诊断：界面 2219 部、
+                // 查表 0 部）。
+                // 现在这里就写「便宜近似」的那一位（标签厂牌 + 4K + 周更目录，
+                // 全是字符串和字段判断，不碰官网总账）。精确结论仍由后台补丁覆盖，
+                // 覆盖前后这一区都有片，不会空。
+                if c == .eutvb {
+                    if Self.cheapEutvb(it) { m |= c.bit }
+                    continue
+                }
                 if c.matches(it, favorites: []) { m |= c.bit }
             }
             // 中文合集永远不占欧美TVB那一位（4.396 的口径，跟着写进位表）
@@ -1209,17 +1207,12 @@ struct VideoItem: Identifiable, Hashable {
                     if !already.isEmpty, already.contains(it.id) { continue }
                     var m: UInt64 = 0
                     for c in VaultCategory.allCases where c != .favorite {
-                        // 4.416：**「欧美TVB」这一位不在这里算。**
-                        //
-                        // 它里面的 `strictStudio` 要拿片名去官网总账 3926 场逐场比，
-                        // 一条二三十毫秒。整库两万四千条光这一位就是八分钟的满负荷，
-                        // 而 A10X 只有两个核 —— 主线程抢不到 CPU，用户看到的就是
-                        // 「打开就卡死、点几下就卡死」，十几版没消掉就是因为它。
-                        //
-                        // 现在这一位交给 `patchEutvbInBackground`：单独一条后台任务、
-                        // 按块让路、补完落盘。在那之前这一区用便宜近似（标签厂牌 + 4K），
-                        // 不会空着。用户 12-09 的诊断里「位图表 2560 行 / 没建全」就是这段在硬扛。
-                        if c == .eutvb { continue }
+                        // 4.424：这一位不再留空，写「便宜近似」（见 `warmFacts` 里同一处的说明）。
+                        // 精确结论由后台补丁覆盖；覆盖之前这一区也得有片，不能是 0。
+                        if c == .eutvb {
+                            if Self.cheapEutvb(it) { m |= c.bit }
+                            continue
+                        }
                         if c.matches(it, favorites: []) { m |= c.bit }
                     }
                     if it.tags.contains(VideoItem.eutvbPackTag) { m &= ~VaultCategory.eutvb.bit }
@@ -1474,7 +1467,13 @@ struct VideoItem: Identifiable, Hashable {
         Self.studioLock.unlock()
         let v = computeStudio(allowTags)
         Self.studioLock.lock()
-        if Self.studioCache.count > 40_000 { Self.studioCache.removeAll(keepingCapacity: true) }
+        // 4.424：**这一格是最要命的。** 一条片占两个键（`|a` 宽松、`|s` 严格），
+        // 24,740 条就是 49,480 个键，而老上限只有 4 万 —— 也就是说库正常大小下
+        // 这张表**永远在「写满 → 整张清空 → 全库重算」**里循环。
+        // `studiosInLibrary`（筛选条）每次重绘都要把整库过一遍 `studio`，
+        // 撞上刚清空的那一下，一条要重跑一遍总账比对（二三十毫秒），
+        // 两万多条就是几分钟 —— 界面表现就是「点几下直接卡死」。
+        if Self.studioCache.count > 300_000 { Self.studioCache.removeAll(keepingCapacity: true) }
         Self.studioCache[key] = (stamp, v)
         Self.studioLock.unlock()
         return v

@@ -489,6 +489,24 @@ final class NVSelfCheck: ObservableObject {
             }
         }
 
+        // 4.424：**2.4 万条压测。**
+        //
+        // 用户库是两万四千多条，而自检样本只有一千四百多条 —— 前面那一圈「卡顿 0 次」
+        // 是在一份小库上量出来的，说明不了他那台机器。这一轮专门造一份同样大的库，
+        // 把「切区 / 数数 / 筛选条 / 诊断」逐项按一遍，卡不卡看数字。
+        // 判据只有一条：**期间主线程最长卡顿 < 500ms**。
+        NVStage.enter("压测·2.4万条")
+        NVSelfCheckProbe.shared.setPhase("压测 2.4 万条")
+        NVStallWatcher.shared.currentZone = "压测"
+        let stressBefore = stalls.count
+        let stressLines = await runStress24k(store: store)
+        stopWatch()
+        let stressHits = NVStallWatcher.shared.stalls.dropFirst(stressBefore)
+        let worstStress = stressHits.map { $0.ms }.max() ?? 0
+        stressLines.forEach { lines.append($0) }
+        _ = worstStress
+        startWatch()
+
         try? await Task.sleep(nanoseconds: 400_000_000)
         stopWatch()
         NVStage.reset()
@@ -942,5 +960,145 @@ enum NVPerf {
         lock.lock()
         defer { lock.unlock() }
         return acc.values.reduce(0, +)
+    }
+}
+
+// MARK: - 2.4 万条压测（4.424）
+
+/// 为什么单开一层：自检样本只有一千四百多条，而用户库是两万四千多条。
+/// 在小库上「卡顿 0 次」说明不了什么 —— 用户报的每一次卡死都是在大库上。
+///
+/// 这一段造一份**同样规模、同样配比**的库（日系 60% / 国产 25% / 欧美 15%，
+/// 标签和真实扫盘那一套一致），然后把界面上最常按的几下逐个按一遍：
+/// 切区、分类条数数、筛选条重绘、点「诊断」。
+/// 判据只有一条：**这段期间主线程最长一次卡顿 < 500ms**。
+/// 超了就说明还有整库级的活压在主线程上，不能出包。
+@MainActor
+extension NVSelfCheck {
+    func runStress24k(store: AppStore) async -> [String] {
+        let backup = store.items
+        var list: [VideoItem] = []
+        list.reserveCapacity(24_000)
+        for n in 0..<24_000 {
+            let bucket = n % 100
+            var j: [String: Any] = [:]
+            j["id"] = "stress-\(n)"
+            j["date"] = "2026-12-\(String(format: "%02d", (n % 9) + 1))"
+            j["source"] = n % 3 == 0 ? "115" : "site"
+            if bucket < 60 {
+                // 日系带番号（LTX 那批）：真机上占大头，也是「日系不进欧美区」那条的入口
+                let code = String(format: "JUQ-%03d", n % 900 + 100)
+                j["code"] = code
+                j["title"] = "\(code) テスト\(n)"
+                j["fname"] = "\(code).mp4"
+                j["tags"] = ["无码破解", "LTX无码破解", "115·LTX"]
+                j["res"] = n % 4 == 0 ? "4K" : "1080P"
+            } else if bucket < 85 {
+                // 国产剧集：没有番号、汉字为主
+                j["code"] = ""
+                j["title"] = String(format: "%02d人鬼情第%d集", n % 30 + 1, n % 20 + 1)
+                j["fname"] = "www.98T.la@\(j["title"] as! String).ts"
+                j["tags"] = ["国产", "115·无码破解"]
+                j["res"] = "1080P"
+            } else {
+                // 欧美：厂牌 + 日期 + 演员名，带 115 欧美标
+                let name = "Blacked.24.01.\(String(format: "%02d", n % 28 + 1)).Jane Doe \(n)"
+                j["code"] = ""
+                j["title"] = name
+                j["fname"] = name + ".4K.mp4"
+                j["tags"] = ["欧美", "115·欧美", "4K"]
+                j["res"] = "4K"
+            }
+            j["cover"] = ""
+            j["play"] = ""
+            j["embed"] = ""
+            j["label"] = ""
+            j["dur"] = 0
+            j["page"] = ""
+            j["actress"] = bucket < 60 ? "テスト女優\(n % 200)" : "Jane Doe"
+            j["actressAll"] = [String]()
+            j["size"] = 0
+            if let it = VideoItem(json: j) { list.append(it) }
+        }
+
+        var out: [String] = []
+        guard list.count > 20_000 else {
+            out.append("压测：样本没造出来（\(list.count) 条），跳过")
+            return out
+        }
+
+        var t = CFAbsoluteTimeGetCurrent()
+        store.items = list
+        let injectMS = (CFAbsoluteTimeGetCurrent() - t) * 1000
+        // 预热照真机那条路走（后台分块），这里不催它。
+        VideoItem.warmFactsInBackground(list)
+        // 等它把位图表建完 —— 真机上用户也会等这一下
+        var waited = 0
+        while !VideoItem.maskStats.complete, waited < 40 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            waited += 1
+        }
+        let maskRows = VideoItem.maskStats.rows
+        let maskDone = VideoItem.maskStats.complete
+
+        /// 每一个动作量两个数：这一段本身花了多久、期间主线程最长卡了多久。
+        func probe(_ name: String, _ body: () -> Void) -> (name: String, ms: Double, stall: Double) {
+            let before = NVStallWatcher.shared.stalls.count
+            let t0 = CFAbsoluteTimeGetCurrent()
+            body()
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            let hits = NVStallWatcher.shared.stalls.dropFirst(before)
+            return (name, ms, hits.map { $0.ms }.max() ?? 0)
+        }
+
+        var rows: [(name: String, ms: Double, stall: Double)] = []
+        rows.append(probe("灌片单") { store.items = list })
+        for cat in [VaultCategory.eutvb, .jasna, .cloud115, .kakaSub, .missav] {
+            rows.append(probe("切区·\(cat.title)") {
+                store.category = cat
+                _ = store.visibleList
+            })
+        }
+        rows.append(probe("分类条计数") {
+            for c in VaultCategory.allCases { _ = store.count(for: c) }
+        })
+        rows.append(probe("筛选条") {
+            _ = store.studiosInLibrary
+            _ = store.actressesInLibrary
+            _ = store.hasItemsInCategory
+        })
+
+        // 分类计数是后台算的：等它算完再报一次「读的时候花多久」
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        rows.append(probe("分类条计数（算好后再读）") {
+            for c in VaultCategory.allCases { _ = store.count(for: c) }
+        })
+
+        let d0 = CFAbsoluteTimeGetCurrent()
+        let beforeD = NVStallWatcher.shared.stalls.count
+        _ = await ZoneDiag.report(category: .eutvb, items: store.items,
+                                  favorites: store.favorites, shown: store.count(for: .eutvb))
+        let diagMS = (CFAbsoluteTimeGetCurrent() - d0) * 1000
+        let diagStall = NVStallWatcher.shared.stalls.dropFirst(beforeD).map { $0.ms }.max() ?? 0
+        rows.append(("点诊断", diagMS, diagStall))
+
+        let worst = rows.map { max($0.ms, $0.stall) }.max() ?? 0
+        let worstStall = rows.map { $0.stall }.max() ?? 0
+        out.append("")
+        out.append("【2.4 万条压测】\(list.count) 条 · 位图表 \(maskRows) 行"
+                   + (maskDone ? "（建全）" : "（没建全，等了 \(waited * 250)ms）")
+                   + " · 灌片单 \(Int(injectMS.rounded()))ms")
+        for r in rows {
+            let stallNote = r.stall > 300 ? " · 其中主线程卡 \(Int(r.stall.rounded()))ms" : ""
+            out.append("    \(r.name)：\(Int(r.ms.rounded()))ms\(stallNote)")
+        }
+        out.append(worstStall < 500
+                   ? "    判定：通过（主线程最长一次卡顿 \(Int(worstStall.rounded()))ms < 500ms）"
+                   : "    判定：**不通过**（主线程最长一次卡顿 \(Int(worstStall.rounded()))ms ≥ 500ms，这版不能发）")
+        _ = worst
+
+        // 恢复成自检原来的样本，免得后面写报告时数字对不上
+        if !backup.isEmpty { store.items = backup; store.category = .magnet }
+        return out
     }
 }
