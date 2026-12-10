@@ -277,6 +277,22 @@ enum ZoneMaskDisk {
 
     // MARK: - 写
 
+    /// 把盘上那张表删掉（压测之后用）。
+    ///
+    /// 为什么需要：自检里的 2.4 万条压测会走**真实**那条预热，于是位图表里会灌进
+    /// 两万四千条 `stress-*` 的条目、并且落到盘上。下一轮启动读到这张表，
+    /// 真正的一千多条反而一条都不在表里 → 每个专区都是 0 条。
+    /// 4.424 的云端自检就是这么红的（`{'cloud115': 0, 'jasna': 0, 'ltx': 0}`）。
+    /// 压测结束必须把这份污染清干净，并把标记写成「没有表」。
+    static func wipe() {
+        for u in [primaryURL, fallbackURL].compactMap({ $0 }) {
+            try? FileManager.default.removeItem(at: u)
+        }
+        lastLoadNote = "压测后已清空"
+        lastSaveNote = "压测后已清空"
+        lastSavedCount = 0
+    }
+
     static func save(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
         // 空表不写：这一轮还没算，写下去只会把好的那份盖掉。
         if masks.isEmpty { lastSaveNote = "这一轮没有可写的位"; return }

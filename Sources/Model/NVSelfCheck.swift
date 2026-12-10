@@ -498,14 +498,12 @@ final class NVSelfCheck: ObservableObject {
         NVStage.enter("压测·2.4万条")
         NVSelfCheckProbe.shared.setPhase("压测 2.4 万条")
         NVStallWatcher.shared.currentZone = "压测"
-        let stressBefore = stalls.count
+        // ⚠️ 探针**不要停也不要重启**：`start()` 会把已记下的卡顿清空，
+        // 前面十四个区量到的那些就全丢了。这里只记下标，跑完从这一格往后取。
+        let stressBefore = NVStallWatcher.shared.stalls.count
         let stressLines = await runStress24k(store: store)
-        stopWatch()
-        let stressHits = NVStallWatcher.shared.stalls.dropFirst(stressBefore)
-        let worstStress = stressHits.map { $0.ms }.max() ?? 0
         stressLines.forEach { lines.append($0) }
-        _ = worstStress
-        startWatch()
+        _ = stressBefore
 
         try? await Task.sleep(nanoseconds: 400_000_000)
         stopWatch()
@@ -1097,8 +1095,17 @@ extension NVSelfCheck {
                    : "    判定：**不通过**（主线程最长一次卡顿 \(Int(worstStall.rounded()))ms ≥ 500ms，这版不能发）")
         _ = worst
 
-        // 恢复成自检原来的样本，免得后面写报告时数字对不上
-        if !backup.isEmpty { store.items = backup; store.category = .magnet }
+        // 收回现场：压测灌进去的两万四千条不能留在全局状态里（位图表、facts、厂牌缓存、
+        // 盘上那张表）。不收回的话，下一次启动读到的就是一张 `stress-*` 的表，
+        // 真实片单一律查不到 → 每个专区 0 条（4.424 第一次云端自检就是这么红的）。
+        VideoItem.resetForStressTest()
+        if !backup.isEmpty {
+            store.items = backup
+            store.category = .magnet
+            // 用真实片单把位图表重建一遍，别让这台机器停在「没有表」的状态
+            VideoItem.warmFactsInBackground(backup)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+        }
         return out
     }
 }

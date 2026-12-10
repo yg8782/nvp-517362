@@ -833,6 +833,32 @@ struct VideoItem: Identifiable, Hashable {
         }
     }
 
+    /// 压测专用：把位图表、facts / 厂牌缓存和盘上那份表全部清干净。
+    ///
+    /// 4.424：自检里的 2.4 万条压测走的是**真实**那套预热，会把 `stress-*` 两万四千条
+    /// 写进位图表并且落盘。下一次启动读到这张表，真正的一千多条一条都不在里面
+    /// → 每个专区都显示 0 条（4.424 第一次云端自检就是这么红的）。
+    /// 压测跑完必须收回现场：清缓存、删盘上那张表，临时条目不留在全局状态里。
+    static func resetForStressTest() {
+        _ = nextWarmToken()              // 让还在跑的那一轮作废
+        maskLock.lock()
+        maskCache.removeAll(keepingCapacity: true)
+        maskHasCatalog = false
+        maskComplete = false
+        maskLock.unlock()
+        maskFromDisk = false
+        warmFinished = false
+        factsWarmed = false
+        warmAllDone = false
+        warmStudiosSettled = false
+        warmStudiosNote = ""
+        studiosDoneIDs.removeAll(keepingCapacity: true)
+        factsLock.lock(); factsCache.removeAll(keepingCapacity: true); factsLock.unlock()
+        studioLock.lock(); studioCache.removeAll(keepingCapacity: true); studioLock.unlock()
+        preLock.lock(); preCache.removeAll(keepingCapacity: true); preLock.unlock()
+        ZoneMaskDisk.wipe()
+    }
+
     /// 表已经全了、阶段二却一个人都没在跑 —— 补点一次火（4.419）。
     ///
     /// 为什么需要：预热是「一轮顶掉一轮」的。片单连着重建几轮时，每一轮都可能在

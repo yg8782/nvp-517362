@@ -2831,7 +2831,12 @@ final class AppStore: ObservableObject {
         // 结果分类条上永远是 0 —— 用户看到的「索菲娅专区一直 0」就是这个。
         switch category {
         case .sophia:
-            return SophiaVault.pickCached(from: items).count
+            // 4.424：**不能在主线程上现扫。** 它要整库逐条认她的名字，
+            // 两万四千条量到 243ms（压测实测），而这个是画分类条时每格都要问的。
+            // 现在跟着后台那份统计一起算，这里只读结果。
+            if let hit = catCountCache[VaultCategory.sophia.rawValue] { return hit }
+            fillCatCounts()
+            return 0
         case .magnet:
             return MagnetLibrary.shared.items.count
         case .xxxclub:
@@ -2863,6 +2868,9 @@ final class AppStore: ObservableObject {
             let snap = VideoItem.maskSnapshot()
             var counts: [String: Int] = [:]
             for c in VaultCategory.allCases { counts[c.rawValue] = 0 }
+            // 索菲娅那一格吃的是她自己的数据源（案名/目录标），不吃主片单的专区位，
+            // 但认她同样要整库过一遍 —— 一并在这儿算掉，别留给主线程。
+            counts[VaultCategory.sophia.rawValue] = SophiaVault.pickCached(from: list).count
             for it in list {
                 let m = it.zoneMask(favs, snapshot: snap)
                 if favs.contains(it.id) {
