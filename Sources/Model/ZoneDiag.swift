@@ -57,6 +57,9 @@ enum ZoneDiag {
         // 所以「哪几条本机已经有缓存图」在主线程先问好，后台只读这份名单。
         // 一次问最多 600 条，都是字典查找，几十毫秒；比在后台并发去改那张表安全得多。
         var cachedCovers = Set<String>()
+        // 片墙上那张官图：欧美区主要靠它。这张表在主线程上（`XxxClub` 是 @MainActor），
+        // 后台那段碰不得 —— 所以跟封面缓存一样，先在这里问好，后台只读名单。
+        var wallCovers = Set<String>()
         let snap = VideoItem.maskSnapshot()
         var scanned = 0
         var sinceYield = 0
@@ -64,6 +67,12 @@ enum ZoneDiag {
             if scanned >= 600 { break }
             scanned += 1
             if CoverStore.shared.cover(for: it) != nil { cachedCovers.insert(it.id) }
+            if !it.looksJapanese, it.code.isEmpty, it.isWesternContent,
+               XxxClub.shared.coverIfCached(title: it.title,
+                                            studio: it.studio,
+                                            date: it.date) != nil {
+                wallCovers.insert(it.id)
+            }
             // 4.424：**每 40 条让出一帧。** 600 条 × 一次缓存查找 ≈ 0.9ms（压测实测），
             // 一口气跑完就是 547ms 的主线程僵住 —— 用户点「诊断」那一下就是它。
             // 分段让路之后，整份报告还是同一个时刻的快照，只是不再按住界面。
@@ -77,7 +86,7 @@ enum ZoneDiag {
             build(category: category, items: items, favorites: favorites, shown: shown,
                   listCount: listCount, removedIDs: removedIDs,
                   version: version, build: verBuild, device: device, weeklyNote: weekly,
-                  cachedCovers: cachedCovers)
+                  cachedCovers: cachedCovers, wallCovers: wallCovers)
         }.value
     }
 
@@ -94,7 +103,8 @@ enum ZoneDiag {
                        build verBuild: String,
                        device: String,
                        weeklyNote: String,
-                       cachedCovers: Set<String>) -> String {
+                       cachedCovers: Set<String>,
+                       wallCovers: Set<String>) -> String {
         var out: [String] = []
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
@@ -294,9 +304,7 @@ enum ZoneDiag {
                     if !bundled, !cached, !own { noURL.append(label) }
                 } else {
                     // 欧美片：没番号是常态。图来自片墙那张官图 / 本机缓存 / 条目自带。
-                    let wall = XxxClub.shared.coverIfCached(title: it.title,
-                                                           studio: it.studio,
-                                                           date: it.date) != nil
+                    let wall = wallCovers.contains(it.id)
                     westernNo.append(label)
                     if bundled || cached || own || wall { westernWithCover += 1 }
                     else { westernNoURL.append(label) }
