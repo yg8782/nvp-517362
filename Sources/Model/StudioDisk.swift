@@ -80,7 +80,7 @@ enum StudioDisk {
         let ms = Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded())
         guard raw.schema == schema else {
             lastLoadNote = "规则版本 \(raw.schema) 比这一版(\(schema)) 老，整份作废"
-            drop()
+            removeFiles()
             return nil
         }
         lastLoadedRows = raw.rows.count
@@ -261,11 +261,16 @@ enum StudioDisk {
         }
     }
 
-    /// 删掉盘上这份缓存（压测收尾用）。
-    static func wipe() {
+    /// 只删文件，不动说明文字（读盘时发现版本对不上就用这个）。
+    private static func removeFiles() {
         for u in [primaryURL, fallbackURL].compactMap({ $0 }) {
             try? FileManager.default.removeItem(at: u)
         }
+    }
+
+    /// 删掉盘上这份缓存（压测收尾用）。
+    static func wipe() {
+        removeFiles()
         lastLoadNote = "压测后已清空"
         lastSaveNote = "压测后已清空"
         lastLoadedRows = 0
