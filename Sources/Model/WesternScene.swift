@@ -123,6 +123,50 @@ enum WesternScene {
         return made
     }
 
+    // MARK: - 落盘对接（4.425）
+
+    /// 开机从盘上接回来：这些片名「已经解析过」，不必再跑一遍日期正则 + 词表。
+    ///
+    /// 为什么值这个文件：欧美区每次打开都要对整区做一次去重，而去重的第一步就是
+    /// 拿到每个片名的 `Info`；冷缓存时一条要跑两条正则再切词，一万四千条就是 700 毫秒
+    /// —— 用户那边看到的是一进欧美区就先愣一下。
+    static func install(_ map: [String: Info]) {
+        guard !map.isEmpty else { return }
+        cacheLock.lock()
+        for (k, v) in map where cache[k] == nil {
+            if cache.count >= 60_000 { break }
+            cache[k] = v
+        }
+        cacheLock.unlock()
+    }
+
+    /// 当前缓存里有多少条（诊断 / 落盘用）。
+    static var cacheCount: Int {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return cache.count
+    }
+
+    /// 导出去落盘用。
+    static func exportCache() -> [String: Info] {
+        cacheLock.lock()
+        let snapshot = cache
+        cacheLock.unlock()
+        var out: [String: Info] = [:]
+        out.reserveCapacity(snapshot.count)
+        for (k, v) in snapshot where v.tokens.count >= 2 && !k.isEmpty {
+            out[k] = v
+        }
+        return out
+    }
+
+    /// 压测收尾用：那两万四千条 `stress-*` 的解析结果不能留在缓存里，
+    /// 也不能跟着落盘（下一轮启动读到一堆假片名，真正的片反而要重算）。
+    static func clearCache() {
+        cacheLock.lock()
+        cache.removeAll(keepingCapacity: true)
+        cacheLock.unlock()
+    }
+
     private static func compute(_ title: String) -> Info {
         let lower = title.lowercased()
         let full = NSRange(location: 0, length: (lower as NSString).length)

@@ -380,6 +380,14 @@ final class AppStore: ObservableObject {
         }
         loadPrefs()
         lap("读偏好")
+        // 4.425：厂牌 / 场景解析的缓存一开始就在后台接回来。
+        //
+        // 放这么早的原因：开机后第一次重建片单（`rebuild`）就会去问 `studio`
+        // 来算筛选条和专区位；缓存没接回来时那一遍就是冷的总账比对。
+        // 这里在后台读（几百毫秒），跟下面几段并行，界面不受影响。
+        DispatchQueue.global(qos: .utility).async {
+            VideoItem.installStudioDisk()
+        }
         try? await Task.sleep(nanoseconds: 8_000_000)
         missavNewIDs = Set(UserDefaults.standard.stringArray(forKey: Self.missavNewIDKey) ?? [])
         // 免登录索引：Lada / LTX 番号一命中就直接给直链，点开就能播

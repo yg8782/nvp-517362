@@ -687,6 +687,12 @@ struct VideoItem: Identifiable, Hashable {
     /// `warmStudios` 去慢慢补 —— 它们在阶段一里，等于让「切区能不能查表」
     /// 这件事被几万次字符串+总账比对拖着。421 的「预热没跑完」就是这么来的。
     static func warmFacts(_ list: [VideoItem]) {
+        // 4.425：**建表之前先把厂牌 / 场景解析接回来。**
+        //
+        // 建位图表时 `.western` / `.eu4k` 都要问 `studio`，那一步要拿片名去官网总账
+        // （3926 场）里比，一条二三十毫秒；冷缓存下两万多条就是几十秒
+        // —— 这正是用户说的「第一次开机那段等待」。接回来以后全是查表。
+        Self.installStudioDisk()
         // 先把在跑的那条分块预热作废，再自己建。
         // 421 报告里两条预热是同时在跑的（自检这条 + 开机那条），
         // 双核被占满，主线程切区只能排队等 CPU。
@@ -855,8 +861,17 @@ struct VideoItem: Identifiable, Hashable {
         studiosDoneIDs.removeAll(keepingCapacity: true)
         factsLock.lock(); factsCache.removeAll(keepingCapacity: true); factsLock.unlock()
         studioLock.lock(); studioCache.removeAll(keepingCapacity: true); studioLock.unlock()
+        studioDiskLock.lock()
+        studioDiskInstalled = false
+        studioDiskBusy = false
+        studioDiskSavedAt = 0
+        studioDiskLock.unlock()
         preLock.lock(); preCache.removeAll(keepingCapacity: true); preLock.unlock()
         ZoneMaskDisk.wipe()
+        // 4.425：压测那两万四千条 `stress-*` 的厂牌结论同样不能留在盘上，
+        // 否则下一轮启动会读到一堆假条目、真正的片反而要重算。
+        WesternScene.clearCache()
+        StudioDisk.wipe()
     }
 
     /// 表已经全了、阶段二却一个人都没在跑 —— 补点一次火（4.419）。
@@ -894,13 +909,25 @@ struct VideoItem: Identifiable, Hashable {
         Self.warmStudiosSettled = false
         Self.warmStudiosNote = ""
         DispatchQueue.global(qos: .background).async {
+            // 4.425：阶段二自己也接一次（幂等）——
+            // 自检那条路径不经 `warmFactsInBackground`，先到的那个负责把盘上的结论读回来。
+            Self.installStudioDisk()
             // 4.377/427：所有出口都要落一个「结论」，不然自检永远等不到那位旗子。
             var stop = ""
+            /// 4.425：这一轮真的解析了多少条。为 0 说明盘上那份已经是最新的，别重写。
+            var computed = 0
             defer {
                 Self.warmStudiosRunning = false
                 Self.warmStudiosSettled = true
                 if !Self.warmAllDone {
                     Self.warmStudiosNote = stop.isEmpty ? "跑到一半断了（没写原因）" : stop
+                }
+                // 4.425：**被新一轮顶掉也要存。**
+                // 用户那台机器片单隔几分钟就重建一次，阶段二常常跑不完就被顶掉 ——
+                // 要是只在「跑完」那条路上写盘，这份缓存永远存不下去，
+                // 「第一次开机那段等待」也就永远消不掉。算过多少存多少。
+                if computed > 0 || StudioDisk.lastSaveNote == "还没存过" {
+                    Self.saveStudioDisk(catalogReady: catalogReady)
                 }
                 NVStage.background("-")
             }
@@ -970,6 +997,7 @@ struct VideoItem: Identifiable, Hashable {
                         continue
                     }
                     _ = WesternScene.info(it.displayTitle)
+                    computed += 1
                     // 总账没就绪时 `strictStudio` 算的是空结论，这一条不能记成「算过了」，
                     // 否则总账就绪之后也不会再补，欧美区去重就一直用冷缓存。
                     if catalogReady {
@@ -1118,6 +1146,12 @@ struct VideoItem: Identifiable, Hashable {
         Self.warmInFlight = true
         DispatchQueue.global(qos: .background).async {
             defer { Self.warmInFlight = false }
+
+            // 4.425：**这条要抢在建表之前。**
+            // 位图表里 `.western` / `.eu4k` 两位都要问 `studio`，冷缓存下一条要跑
+            // 官网总账比对（二三十毫秒）；盘上有上一轮的结论时，这一步就只剩查字典。
+            // 读盘几百毫秒，在后台，界面不受影响。
+            Self.installStudioDisk()
 
             // 4.375/425：磁盘上有一张「片单一个字都没变」的表，就别再算一遍。
             // 读回来 maskComplete 立刻成立，切区从开机第一秒就是查表 ——
@@ -1424,7 +1458,26 @@ struct VideoItem: Identifiable, Hashable {
     // 两千多条 × 每次切区，这就是「点一下切换先僵半秒」的主因之一。
     // 结果按「条目 id + 内容指纹」记住，内容真变了才重算。
     private static let studioLock = NSLock()
-    private static var studioCache: [String: (stamp: Int, value: String)] = [:]
+    private static var studioCache: [String: StudioEntry] = [:]
+
+    /// 一条厂牌结论。
+    ///
+    /// 4.425：多了 `pinned`。从盘上接回来的结论是「上一轮算好的」，
+    /// 它的 `stamp` 在当时那个进程里算的，换一个进程就再也对不上（Swift 的 `Hasher`
+    /// 每个进程一个随机种子）—— 不给它一条豁免，读回来的东西一次都命中不了。
+    /// `pinned` 的意思就是：这条不用再按指纹校验，直接用。
+    /// 规则版本变了会整份作废（`StudioDisk.schema`），所以钉住是安全的。
+    struct StudioEntry {
+        var stamp: Int
+        var value: String
+        var pinned: Bool
+
+        init(stamp: Int, value: String, pinned: Bool = false) {
+            self.stamp = stamp
+            self.value = value
+            self.pinned = pinned
+        }
+    }
 
     /// 内容指纹：影响判定结果的那几个字段变了，缓存就作废。
     /// 官网总账「加载完了没有」也要算进去 —— 冷启动第一眼总账还没到手，
@@ -1482,11 +1535,117 @@ struct VideoItem: Identifiable, Hashable {
         ChineseNative.looks(title, code: code)
     }
 
+    // MARK: - 厂牌缓存落盘（4.425）
+
+    private static let studioDiskLock = NSLock()
+    /// 已经接回（或确认盘上没有）——完成态，不是开始态。
+    private static var studioDiskInstalled = false
+    /// 某个线程正在读盘注入。
+    private static var studioDiskBusy = false
+    /// 上一次写盘的时刻：片单反复重建时阶段二会连着收尾几次，别每次都写几 MB。
+    private static var studioDiskSavedAt: CFAbsoluteTime = 0
+
+    /// 开机把盘上的厂牌 / 场景解析接回来。幂等。
+    ///
+    /// 这是「第一次开机那段等待」的正式解法：位图表本身早就落盘了，
+    /// 可建表时最贵的两样本事——`studio` / `strictStudio` 要拿片名去官网总账里比、
+    /// `WesternScene.info` 要跑日期正则和分词——一直只在内存里。
+    /// 每次冷启动都得重算一遍，模拟器 32 秒起步。接回来以后这两步全是查表。
+    ///
+    /// 读盘放在调用方那条后台线程上（几百毫秒），主线程不参与。
+    @discardableResult
+    static func installStudioDisk() -> Int {
+        // 只有一个线程读盘注入，其余线程在这里等它做完 —— 不能「看别人在装就自己先跑」：
+        // 那时候缓存是空的，建表又回到一条二三十毫秒的老路上，而且两个线程同时改
+        // `studiosDoneIDs` 会真的把内存写坏。
+        while true {
+            studioDiskLock.lock()
+            if studioDiskInstalled { studioDiskLock.unlock(); return 0 }
+            if !studioDiskBusy { studioDiskBusy = true; studioDiskLock.unlock(); break }
+            studioDiskLock.unlock()
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        defer {
+            studioDiskLock.lock()
+            studioDiskInstalled = true
+            studioDiskBusy = false
+            studioDiskLock.unlock()
+        }
+        guard let d = StudioDisk.load() else { return 0 }
+        // 场景解析跟官网总账无关，什么时候都能用。
+        WesternScene.install(d.scenes)
+        // 严格厂牌只有在「写盘那一刻总账就绪」时才是精确结论。
+        // 现在是：盘上那份是占位、而这台机器的总账已经就绪了 → 本轮重算，别拿占位当答案。
+        let catalogNow = VixenGroupCatalog.shared.ready
+        guard d.catalogReady || !catalogNow else {
+            NVStage.background("预热·厂牌缓存跳过（旧结论是占位）")
+            return 0
+        }
+        studioLock.lock()
+        for (id, r) in d.rows {
+            studioCache[id + "|s"] = StudioEntry(stamp: 0, value: r.strict, pinned: true)
+            studioCache[id + "|a"] = StudioEntry(stamp: 0, value: r.loose, pinned: true)
+            // 这一条上一轮算过了，阶段二不必再跑一遍（片单没变时几乎整段跳过）。
+            studiosDoneIDs.insert(id)
+        }
+        studioLock.unlock()
+        NVStage.background("预热·厂牌缓存已接回 \(d.rows.count) 条")
+        return d.rows.count
+    }
+
+    /// 给诊断报告用：缓存里现在有多少个键（一条片两个键）。
+    static var studioCacheCount: Int {
+        studioLock.lock(); defer { studioLock.unlock() }
+        return studioCache.count
+    }
+
+    /// 把缓存导成「一条片一行」，给 `StudioDisk` 写盘用。
+    static func exportStudioDisk() -> [String: StudioDisk.Row] {
+        studioLock.lock()
+        let snap = studioCache
+        studioLock.unlock()
+        var out: [String: StudioDisk.Row] = [:]
+        out.reserveCapacity(snap.count / 2 + 16)
+        for (k, e) in snap {
+            if k.hasSuffix("|s") {
+                let id = String(k.dropLast(2))
+                var row = out[id] ?? StudioDisk.Row(strict: "", loose: "")
+                row.strict = e.value
+                out[id] = row
+            } else if k.hasSuffix("|a") {
+                let id = String(k.dropLast(2))
+                var row = out[id] ?? StudioDisk.Row(strict: "", loose: "")
+                row.loose = e.value
+                out[id] = row
+            }
+        }
+        return out
+    }
+
+    /// 阶段二收尾时存一份：厂牌结论 + 场景解析。
+    ///
+    /// 只在「有内容」的时候存，别拿一张空表盖掉盘上那份好的。
+    static func saveStudioDisk(catalogReady: Bool) {
+        // 片单在这台机器上隔几分钟重建一次，阶段二会跟着收尾好几次；
+        // 每次写几 MB 没必要，30 秒内只写一次（第一次例外，必须落上）。
+        let now = CFAbsoluteTimeGetCurrent()
+        studioDiskLock.lock()
+        let tooSoon = studioDiskSavedAt > 0 && now - studioDiskSavedAt < 30
+        if !tooSoon { studioDiskSavedAt = now }
+        studioDiskLock.unlock()
+        if tooSoon { return }
+        let rows = exportStudioDisk()
+        let scenes = WesternScene.exportCache()
+        if rows.isEmpty && scenes.isEmpty { return }
+        StudioDisk.saveAsync(rows: rows, scenes: scenes, catalogReady: catalogReady)
+    }
+
     private func studioLookup(allowTags: Bool) -> String {
         let key = id + (allowTags ? "|a" : "|s")
         let stamp = studioStamp
         Self.studioLock.lock()
-        if let hit = Self.studioCache[key], hit.stamp == stamp {
+        // 4.425：`pinned`（从盘上接回来的结论）不看指纹，直接用。
+        if let hit = Self.studioCache[key], hit.pinned || hit.stamp == stamp {
             Self.studioLock.unlock()
             return hit.value
         }
@@ -1499,8 +1658,13 @@ struct VideoItem: Identifiable, Hashable {
         // `studiosInLibrary`（筛选条）每次重绘都要把整库过一遍 `studio`，
         // 撞上刚清空的那一下，一条要重跑一遍总账比对（二三十毫秒），
         // 两万多条就是几分钟 —— 界面表现就是「点几下直接卡死」。
-        if Self.studioCache.count > 300_000 { Self.studioCache.removeAll(keepingCapacity: true) }
-        Self.studioCache[key] = (stamp, v)
+        //
+        // 4.425：满了只清「本轮算的」，**从盘上接回来的那批留着** ——
+        // 它们就是省时间的那部分，一次都不该被清掉。
+        if Self.studioCache.count > 300_000 {
+            Self.studioCache = Self.studioCache.filter { $0.value.pinned }
+        }
+        Self.studioCache[key] = StudioEntry(stamp: stamp, value: v)
         Self.studioLock.unlock()
         return v
     }

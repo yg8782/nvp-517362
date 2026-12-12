@@ -102,6 +102,11 @@ enum ZoneDiag {
         // 一眼就能分出来（用户那份报告连报几版「从磁盘读回：否」，根子就在这儿）。
         out.append("位图表落盘：这次读 \(ZoneMaskDisk.lastLoadNote)"
                    + " · 上次存 \(ZoneMaskDisk.lastSaveNote)")
+        // 4.425：厂牌 / 场景解析这一层也落了盘。第一次开机快不快，全看这两行。
+        out.append("厂牌缓存落盘：这次读 \(StudioDisk.lastLoadNote)"
+                   + " · 上次存 \(StudioDisk.lastSaveNote)")
+        out.append("厂牌缓存：钉住 \(VideoItem.studioCacheCount) 个键"
+                   + " · 场景解析 \(WesternScene.cacheCount) 条")
 
         // 几个一次性修复的旗号：装上新版没变化，一半是这里没翻。
         let d = UserDefaults.standard

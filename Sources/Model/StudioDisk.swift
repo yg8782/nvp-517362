@@ -1,0 +1,300 @@
+import Foundation
+
+/// 厂牌 / 官网场景解析的结果落盘。
+///
+/// 为什么要这一层：
+/// 位图表（`ZoneMaskDisk`）虽然落了盘，可建表时最难的那一步——**厂牌判定**
+/// （`strictStudio` / `studio`，要拿片名去官网总账 3926 场里比）——一直只在内存里。
+/// 于是每台机器**每次冷启动**都要把这批片重新解析一遍：
+///   · 阶段一建位图表时，`.western` / `.eu4k` 都要问 `studio`；
+///   · 阶段二（厂牌预热）两万多条又跑一遍；
+///   · 欧美去重第一次打开时 `WesternScene.info` 还是冷的。
+/// 模拟器上就是 32 秒起步，真机更久。用户说的「第一次开机那段等待」就是它。
+///
+/// 现在把三样一起写盘：
+///   · 每条片的严格厂牌（`|s`）与宽松厂牌（`|a`）；
+///   · 每个片名的欧美场景解析（日期 / 厂牌 / 词表）。
+/// 下次开机读回来直接注入缓存，并且标成「钉住（pinned）」——不再按内容指纹重算，
+/// 也不再受「官网总账还没加载完」影响（写盘时是总账就绪的结论才算数，见 `catalogReady`）。
+///
+/// 格式同样是手写二进制：`UInt64` 不经过 plist，写完立刻回读校验，
+/// 成败都记进 `lastSaveNote`，诊断报告里能直接看到。
+enum StudioDisk {
+
+    /// 判定规则版本：厂牌识别 / 场景解析的规则一改就把这里 +1，旧文件自动作废。
+    static let schema = 1
+
+    private static let formatVersion: UInt8 = 1
+    /// "NVSX1"
+    private static let magic: [UInt8] = [0x4E, 0x56, 0x53, 0x58, 0x31]
+
+    /// 一行厂牌缓存 = 这一条片算出来的两个结论。
+    struct Row {
+        var strict: String
+        var loose: String
+    }
+
+    struct Loaded {
+        let rows: [String: Row]
+        let scenes: [String: WesternScene.Info]
+        /// 写盘那一刻官网总账就绪了没有。
+        /// 没就绪时严格厂牌是「占位结论」，读回来不能当精确值用。
+        let catalogReady: Bool
+    }
+
+    // MARK: - 给诊断报告看的说明
+
+    private(set) static var lastLoadNote = "还没读过"
+    private(set) static var lastSaveNote = "还没存过"
+    private(set) static var lastLoadedRows = 0
+    private(set) static var lastLoadedScenes = 0
+    private(set) static var lastSavedRows = 0
+    private(set) static var lastSavedScenes = 0
+    private(set) static var lastSavedBytes = 0
+
+    // MARK: - 文件位置
+
+    private static var primaryURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("nv-studio-cache.bin")
+    }
+
+    private static var fallbackURL: URL? {
+        guard let dir = FileManager.default.urls(for: .documentDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        return dir.appendingPathComponent("nv-studio-cache.bin")
+    }
+
+    // MARK: - 读
+
+    static func load() -> Loaded? {
+        let started = CFAbsoluteTimeGetCurrent()
+        guard let raw = readBinary(from: primaryURL) ?? readBinary(from: fallbackURL) else {
+            if lastLoadNote == "还没读过" { lastLoadNote = "盘上没有这份缓存" }
+            return nil
+        }
+        let ms = Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded())
+        guard raw.schema == schema else {
+            lastLoadNote = "规则版本 \(raw.schema) 比这一版(\(schema)) 老，整份作废"
+            drop()
+            return nil
+        }
+        lastLoadedRows = raw.rows.count
+        lastLoadedScenes = raw.scenes.count
+        lastLoadNote = "读到厂牌 \(raw.rows.count) 行 · 场景 \(raw.scenes.count) 条"
+            + (raw.catalogReady ? " · 总账已就绪" : " · 总账未就绪（只当占位）")
+            + " · \(ms)ms"
+        return Loaded(rows: raw.rows, scenes: raw.scenes, catalogReady: raw.catalogReady)
+    }
+
+    private struct Raw {
+        let schema: Int
+        let catalogReady: Bool
+        let rows: [String: Row]
+        let scenes: [String: WesternScene.Info]
+    }
+
+    private static func readBinary(from url: URL?) -> Raw? {
+        func note(_ s: String) { lastLoadNote = s }
+        guard let url, let d = try? Data(contentsOf: url) else { return nil }
+        // 头 = magic(5) + 编码版本(1) + schema(4) + 总账标记(1) + 两个行数(8) = 19 字节
+        guard d.count >= 19 else { note("文件太短（\(d.count) 字节）"); return nil }
+        let b = [UInt8](d)
+        for (i, m) in magic.enumerated() where b[i] != m {
+            note("文件头不对（第 \(i) 字节）")
+            return nil
+        }
+        var p = magic.count
+        guard b[p] == formatVersion else {
+            note("编码版本 \(b[p]) 不是 \(formatVersion)")
+            return nil
+        }
+        p += 1
+        func need(_ n: Int) -> Bool { p + n <= b.count }
+        func u16() -> Int {
+            let v = Int(b[p]) | (Int(b[p + 1]) << 8)
+            p += 2
+            return v
+        }
+        func i32() -> Int {
+            let v = UInt32(b[p]) | (UInt32(b[p + 1]) << 8)
+                | (UInt32(b[p + 2]) << 16) | (UInt32(b[p + 3]) << 24)
+            p += 4
+            return Int(Int32(bitPattern: v))
+        }
+        func str(_ n: Int) -> String {
+            let s = String(decoding: b[p..<(p + n)], as: UTF8.self)
+            p += n
+            return s
+        }
+        guard need(13) else { note("头部不完整"); return nil }
+        let sch = i32()
+        let ready = b[p] != 0
+        p += 1
+        let rowCount = i32()
+        let sceneCount = i32()
+        guard rowCount >= 0, rowCount < 400_000 else { note("厂牌行数异常 \(rowCount)"); return nil }
+        guard sceneCount >= 0, sceneCount < 400_000 else { note("场景行数异常 \(sceneCount)"); return nil }
+        var rows = [String: Row](minimumCapacity: rowCount)
+        for _ in 0..<rowCount {
+            guard need(2) else { note("厂牌记录被截断"); return nil }
+            let idLen = u16()
+            guard need(idLen + 4) else { note("厂牌记录被截断"); return nil }
+            let id = str(idLen)
+            let sLen = u16()
+            guard need(sLen + 2) else { note("厂牌记录被截断"); return nil }
+            let s = str(sLen)
+            let lLen = u16()
+            guard need(lLen) else { note("厂牌记录被截断"); return nil }
+            rows[id] = Row(strict: s, loose: str(lLen))
+        }
+        var scenes = [String: WesternScene.Info](minimumCapacity: sceneCount)
+        for _ in 0..<sceneCount {
+            guard need(2) else { note("场景记录被截断"); return nil }
+            let tLen = u16()
+            guard need(tLen + 1) else { note("场景记录被截断"); return nil }
+            let title = str(tLen)
+            let hasDate = b[p] != 0
+            p += 1
+            guard need(2) else { note("场景记录被截断"); return nil }
+            let dLen = u16()
+            guard need(dLen + 2) else { note("场景记录被截断"); return nil }
+            var date: String? = nil
+            if hasDate {
+                let raw = str(dLen)
+                date = raw.isEmpty ? nil : raw
+            } else {
+                p += dLen
+            }
+            guard need(2) else { note("场景记录被截断"); return nil }
+            let bLen = u16()
+            guard need(bLen + 1) else { note("场景记录被截断"); return nil }
+            let brand = str(bLen)
+            let sample = b[p] != 0
+            p += 1
+            guard need(2) else { note("场景记录被截断"); return nil }
+            let nTok = u16()
+            var toks: [String] = []
+            toks.reserveCapacity(nTok)
+            var broken = false
+            for _ in 0..<nTok {
+                guard need(2) else { broken = true; break }
+                let n = u16()
+                guard need(n) else { broken = true; break }
+                toks.append(str(n))
+            }
+            if broken { note("场景记录被截断"); return nil }
+            scenes[title] = WesternScene.Info(tokens: toks, date: date,
+                                              brand: brand,
+                                              sample: sample)
+        }
+        return Raw(schema: sch, catalogReady: ready, rows: rows, scenes: scenes)
+    }
+
+    // MARK: - 写
+
+    static func save(rows: [String: Row], scenes: [String: WesternScene.Info],
+                     catalogReady: Bool) {
+        guard !rows.isEmpty || !scenes.isEmpty else {
+            lastSaveNote = "这一轮没有可写的解析结果"
+            return
+        }
+        var d = Data()
+        d.append(contentsOf: magic)
+        d.append(formatVersion)
+        appendI32(&d, schema)
+        d.append(catalogReady ? 1 : 0)
+        appendI32(&d, rows.count)
+        appendI32(&d, scenes.count)
+        for (id, r) in rows {
+            appendStr(&d, id)
+            appendStr(&d, r.strict)
+            appendStr(&d, r.loose)
+        }
+        for (title, info) in scenes {
+            appendStr(&d, title)
+            if let date = info.date, !date.isEmpty {
+                d.append(1)
+                appendStr(&d, date)
+            } else {
+                d.append(0)
+                appendStr(&d, "")
+            }
+            appendStr(&d, info.brand)
+            d.append(info.sample ? 1 : 0)
+            let toks = info.tokens
+            appendU16(&d, min(toks.count, 200))
+            for t in toks.prefix(200) { appendStr(&d, t) }
+        }
+        var wrote: URL?
+        for target in [primaryURL, fallbackURL].compactMap({ $0 }) {
+            if (try? d.write(to: target, options: .atomic)) != nil { wrote = target; break }
+        }
+        guard let url = wrote else {
+            lastSaveNote = "两个位置都写不进去"
+            return
+        }
+        lastSavedRows = rows.count
+        lastSavedScenes = scenes.count
+        lastSavedBytes = d.count
+        if let back = readBinary(from: url), back.rows.count == rows.count,
+           back.scenes.count == scenes.count, back.schema == schema {
+            lastSaveNote = "已存厂牌 \(rows.count) 行 · 场景 \(scenes.count) 条"
+                + "（\(d.count / 1024)KB · 回读校验通过）"
+        } else {
+            lastSaveNote = "存了但回读校验没过（\(rows.count) 行 / \(scenes.count) 条）"
+        }
+    }
+
+    /// 后台存一份（两三万行的编码不该占着预热那条线程）。
+    ///
+    /// 优先级压到 `.background`：这份缓存是「下次开机快一点」，
+    /// 不该跟手指抢 CPU（两万行厂牌 + 上万个片名词表，编码本身要一两秒）。
+    static func saveAsync(rows: [String: Row], scenes: [String: WesternScene.Info],
+                          catalogReady: Bool) {
+        DispatchQueue.global(qos: .background).async {
+            save(rows: rows, scenes: scenes, catalogReady: catalogReady)
+        }
+    }
+
+    /// 删掉盘上这份缓存（压测收尾用）。
+    static func wipe() {
+        for u in [primaryURL, fallbackURL].compactMap({ $0 }) {
+            try? FileManager.default.removeItem(at: u)
+        }
+        lastLoadNote = "压测后已清空"
+        lastSaveNote = "压测后已清空"
+        lastLoadedRows = 0
+        lastLoadedScenes = 0
+        lastSavedRows = 0
+        lastSavedScenes = 0
+        lastSavedBytes = 0
+    }
+
+    // MARK: - 编码小工具
+
+    private static func appendU16(_ d: inout Data, _ v: Int) {
+        let x = UInt16(clamping: v)
+        d.append(UInt8(x & 0xFF))
+        d.append(UInt8((x >> 8) & 0xFF))
+    }
+
+    private static func appendI32(_ d: inout Data, _ v: Int) {
+        let x = UInt32(bitPattern: Int32(clamping: v))
+        d.append(UInt8(x & 0xFF))
+        d.append(UInt8((x >> 8) & 0xFF))
+        d.append(UInt8((x >> 16) & 0xFF))
+        d.append(UInt8((x >> 24) & 0xFF))
+    }
+
+    private static func appendStr(_ d: inout Data, _ s: String) {
+        let bytes = Array(s.utf8)
+        let n = min(bytes.count, 65_535)
+        appendU16(&d, n)
+        d.append(contentsOf: bytes[0..<n])
+    }
+}

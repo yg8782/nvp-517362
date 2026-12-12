@@ -10,3 +10,7 @@ Payload/
 diag/
 *.ips
 Resources/115-jp.json
+
+# 系统收起的占位文件：不进仓库
+*.已收起
+.venv/

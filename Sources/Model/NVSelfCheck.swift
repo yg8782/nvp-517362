@@ -609,6 +609,8 @@ final class NVSelfCheck: ObservableObject {
         }
         out += "\n"
         out += "  官网总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪（欧美TVB 走兜底匹配）")\n"
+        // 4.425：厂牌 / 场景解析也落盘了。第一次开机快不快，就看这两行。
+        out += "  厂牌缓存落盘：这次读 \(StudioDisk.lastLoadNote) · 上次存 \(StudioDisk.lastSaveNote)\n"
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"
         out += "  最近一次失败：\(img.lastFail.isEmpty ? "无" : img.lastFail)\n"
         out += "\n【115 截帧】\(CloudFrameQueue.shared.statsLine)\n"
