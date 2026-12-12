@@ -98,9 +98,15 @@ enum StudioDisk {
         let scenes: [String: WesternScene.Info]
     }
 
-    private static func readBinary(from url: URL?) -> Raw? {
-        func note(_ s: String) { lastLoadNote = s }
+    /// 读文件 → 解码。文件不在就 nil（不写说明，调用方自己判断）。
+    private static func readBinary(from url: URL?, quiet: Bool = false) -> Raw? {
         guard let url, let d = try? Data(contentsOf: url) else { return nil }
+        return decode(d, quiet: quiet)
+    }
+
+    /// 从字节解出内容。落盘往返自检走的是同一条路 —— 存的格式要是读不回来，这里就会说话。
+    private static func decode(_ d: Data, quiet: Bool = false) -> Raw? {
+        func note(_ s: String) { if !quiet { lastLoadNote = s } }
         // 头 = magic(5) + 编码版本(1) + schema(4) + 总账标记(1) + 两个行数(8) = 19 字节
         guard d.count >= 19 else { note("文件太短（\(d.count) 字节）"); return nil }
         let b = [UInt8](d)
@@ -197,12 +203,9 @@ enum StudioDisk {
 
     // MARK: - 写
 
-    static func save(rows: [String: Row], scenes: [String: WesternScene.Info],
-                     catalogReady: Bool) {
-        guard !rows.isEmpty || !scenes.isEmpty else {
-            lastSaveNote = "这一轮没有可写的解析结果"
-            return
-        }
+    /// 把内容编成字节（存盘与往返自检共用这一段）。
+    static func encode(rows: [String: Row], scenes: [String: WesternScene.Info],
+                       catalogReady: Bool) -> Data {
         var d = Data()
         d.append(contentsOf: magic)
         d.append(formatVersion)
@@ -230,6 +233,16 @@ enum StudioDisk {
             appendU16(&d, min(toks.count, 200))
             for t in toks.prefix(200) { appendStr(&d, t) }
         }
+        return d
+    }
+
+    static func save(rows: [String: Row], scenes: [String: WesternScene.Info],
+                     catalogReady: Bool) {
+        guard !rows.isEmpty || !scenes.isEmpty else {
+            lastSaveNote = "这一轮没有可写的解析结果"
+            return
+        }
+        let d = encode(rows: rows, scenes: scenes, catalogReady: catalogReady)
         var wrote: URL?
         for target in [primaryURL, fallbackURL].compactMap({ $0 }) {
             if (try? d.write(to: target, options: .atomic)) != nil { wrote = target; break }
@@ -248,6 +261,46 @@ enum StudioDisk {
         } else {
             lastSaveNote = "存了但回读校验没过（\(rows.count) 行 / \(scenes.count) 条）"
         }
+    }
+
+    /// 落盘往返自检：编成字节 → 解回来 → 逐字段比对。
+    ///
+    /// 为什么要它：真写盘要等阶段二跑完，而模拟器上阶段二常常跑不完 —— 「格式对不对」
+    /// 不该等到那一天才知道。4.423 那次 `PropertyListEncoder` 存不下 `UInt64`、
+    /// `try?` 把错误吞掉，就是这么静默失败了几十版，报告里只留一句「从磁盘读回：否」。
+    /// 这段不碰真文件，自检里跑一次就能当场结案。
+    static func selfTest() -> String {
+        var rows: [String: Row] = [:]
+        rows["probe:blacked"] = Row(strict: "Vixen", loose: "Blacked")
+        rows["probe:deeper"] = Row(strict: "", loose: "Deeper")
+        rows["probe:none"] = Row(strict: "", loose: "")
+        var scenes: [String: WesternScene.Info] = [:]
+        scenes["Blacked 26 10 05 Jessi Rae 4K"] = WesternScene.Info(
+            tokens: ["blacked", "jessi", "rae"], date: "20261005", brand: "blacked", sample: false)
+        scenes["deeper.19.03.30.nicole.aniston"] = WesternScene.Info(
+            tokens: ["deeper", "nicole", "aniston"], date: "20190330", brand: "deeper", sample: true)
+
+        let data = encode(rows: rows, scenes: scenes, catalogReady: true)
+        guard let back = decode(data, quiet: true) else {
+            return "不通（解不回来 · \(data.count) 字节）"
+        }
+        guard back.schema == schema, back.catalogReady else { return "不通（表头对不上）" }
+        guard back.rows.count == rows.count, back.scenes.count == scenes.count else {
+            return "不通（行数 \(back.rows.count)/\(rows.count) · 场景 \(back.scenes.count)/\(scenes.count)）"
+        }
+        for (id, r) in rows {
+            guard let got = back.rows[id], got.strict == r.strict, got.loose == r.loose else {
+                return "不通（\(id) 内容不一致）"
+            }
+        }
+        for (title, info) in scenes {
+            guard let got = back.scenes[title], got.date == info.date,
+                  got.brand == info.brand, got.sample == info.sample,
+                  got.tokens == info.tokens else {
+                return "不通（\(title) 内容不一致）"
+            }
+        }
+        return "通（\(rows.count) 行 / \(scenes.count) 条 · \(data.count) 字节）"
     }
 
     /// 后台存一份（两三万行的编码不该占着预热那条线程）。

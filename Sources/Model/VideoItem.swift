@@ -818,6 +818,8 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskComplete = true
         Self.warmFinished = true
         Self.factsWarmed = true
+        // 4.425：跟分块那条一样，阶段一收尾先把厂牌缓存存一份（阶段二还会再存一次更全的）。
+        Self.saveStudioDisk(catalogReady: catalogReady)
         // 落盘：下一次开机就不必再算这一遍。放后台，编码两万多条不该占预热这条线程。
         let snapMasks = masks
         let snapIds = ids
@@ -927,7 +929,7 @@ struct VideoItem: Identifiable, Hashable {
                 // 要是只在「跑完」那条路上写盘，这份缓存永远存不下去，
                 // 「第一次开机那段等待」也就永远消不掉。算过多少存多少。
                 if computed > 0 || StudioDisk.lastSaveNote == "还没存过" {
-                    Self.saveStudioDisk(catalogReady: catalogReady)
+                    Self.saveStudioDisk(catalogReady: catalogReady, force: true)
                 }
                 NVStage.background("-")
             }
@@ -1326,6 +1328,11 @@ struct VideoItem: Identifiable, Hashable {
             // 不置这一位的话，界面永远走单区兜底，看到的内容对、但每次切区都在现算。
             Self.maskComplete = true
             Self.warmFinished = true
+            // 4.425：阶段一收尾也存一份厂牌缓存。
+            // 建位图表时 `.western` / `.eu4k` 已经把 `studio`（宽松）对整库算过一遍，
+            // 这份结论现在就该落盘 —— 阶段二在模拟器上经常跑不完（片单重建把它顶掉），
+            // 只挂在阶段二收尾写盘的话，用户那台机器可能永远存不上。
+            Self.saveStudioDisk(catalogReady: catalogReady)
             // 索菲娅那一格是独立页面：挑片要全库逐条认她的名字，主线程第一次算
             // 就是自检里那 3.7 秒。放在 .background 上顺手备好，切进去直接命中。
             _ = SophiaVault.pickCached(from: list)
@@ -1625,15 +1632,16 @@ struct VideoItem: Identifiable, Hashable {
     /// 阶段二收尾时存一份：厂牌结论 + 场景解析。
     ///
     /// 只在「有内容」的时候存，别拿一张空表盖掉盘上那份好的。
-    static func saveStudioDisk(catalogReady: Bool) {
+    static func saveStudioDisk(catalogReady: Bool, force: Bool = false) {
         // 片单在这台机器上隔几分钟重建一次，阶段二会跟着收尾好几次；
         // 每次写几 MB 没必要，30 秒内只写一次（第一次例外，必须落上）。
+        // `force` 给阶段二用：它那份带严格厂牌，比阶段一那份全，晚到也得存。
         let now = CFAbsoluteTimeGetCurrent()
         studioDiskLock.lock()
         let tooSoon = studioDiskSavedAt > 0 && now - studioDiskSavedAt < 30
-        if !tooSoon { studioDiskSavedAt = now }
+        if !tooSoon || force { studioDiskSavedAt = now }
         studioDiskLock.unlock()
-        if tooSoon { return }
+        if tooSoon && !force { return }
         let rows = exportStudioDisk()
         let scenes = WesternScene.exportCache()
         if rows.isEmpty && scenes.isEmpty { return }
