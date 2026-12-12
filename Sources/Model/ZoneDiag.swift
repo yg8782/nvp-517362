@@ -12,6 +12,14 @@ import UIKit
 /// 点一下就能发过来，不用再拍照。
 enum ZoneDiag {
 
+    /// 报告口径版本。**报告里的判法一改就 +1**。
+    ///
+    /// 为什么要这个：4.431 那轮出过「用户贴的报告和包里代码不是一套」的事，
+    /// 光看措辞分辨不出来（两个版本都用「现判抽样」这几个字）。有了这行，
+    /// 下一份报告头写着 v3 就说明新代码真在包里，没写就是包没换上。
+    /// v3：封面那栏按「欧美片无番号（正常）/ 日系没番号（真问题）」分家算。
+    static let reportSchema = 3
+
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
     /// 「进了区但其实不该进」的那类，单独列在最前面
@@ -95,7 +103,9 @@ enum ZoneDiag {
         out.append("【NightVault 专区诊断】\(category.title)")
         // 4.432：带上「诊断 v2」。上一版出过一次「用户贴的报告和包里代码不是一套」，
         // 有这行就能立刻分清是包没换上，还是代码本身没生效，不用再靠猜措辞。
-        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date())) · 诊断 v2")
+        // 4.433：升级成「报告 v3」——这一版封面那栏的判法变了（欧美/日系分家），
+        // 报告头写着 v3 就说明新代码真在包里。
+        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date())) · 报告 v\(ZoneDiag.reportSchema)")
 
         // 库 / 位图表这一层：切区慢、区里多片少片，都先看这几行。
         let stats = VideoItem.maskStats
@@ -153,6 +163,7 @@ enum ZoneDiag {
         var wrong: [VideoItem] = []
         var shownSamples: [VideoItem] = []
         var weekly = 0, pack = 0, cn = 0, noStudio = 0
+        var noStudioList: [String] = []
         var removedInZone = 0
         for it in items {
             let mask = it.inZone(category, favorites: favorites, snapshot: snap)
@@ -179,7 +190,16 @@ enum ZoneDiag {
                 if it.tags.contains(VideoItem.weeklyTag) { weekly += 1 }
                 if it.tags.contains(VideoItem.eutvbPackTag) { pack += 1 }
                 if it.looksChineseNative { cn += 1 }
-                if it.strictStudio.isEmpty { noStudio += 1 }
+                if it.strictStudio.isEmpty {
+                    noStudio += 1
+                    if noStudioList.count < 8 {
+                        // 严格口径认不出、宽松口径却认得出 → 多半是「官网总账里没这一场」，
+                        // 不是片名写错了。把两个结论一起写出来，下一份报告不用再猜。
+                        let loose = it.studio
+                        noStudioList.append("（无番号）" + String(it.displayTitle.prefix(46))
+                                            + (loose.isEmpty ? "　宽松=—" : "　宽松=\(loose)"))
+                    }
+                }
             }
             if mask, liveComputed, !live, wrong.count < wrongLimit { wrong.append(it) }
             if live, shownSamples.count < sampleLimit { shownSamples.append(it) }
@@ -218,6 +238,13 @@ enum ZoneDiag {
         let cnNote = zoneByFolder ? "（这区按目录收，不按它筛，正常）" : "（该是 0）"
         let studioNote = zoneByFolder ? "（按目录收，认不出厂牌正常）" : ""
         out.append("命中构成：周更标 \(weekly) · 中文合集标 \(pack) · 中文原盘 \(cn)\(cnNote) · 认不出厂牌 \(noStudio)\(studioNote)")
+        // 认不出厂牌 = 借不到片墙/官网那张官图的直接原因。只报个数没法查，
+        // 所以把前几条片名一起写出来（括号里是宽松口径的结果，能分出三种病：
+        // 片名确实没写厂牌 / 官网总账里没这一场 / 下载站把片名改坏了）。
+        if !noStudioList.isEmpty, !zoneByFolder {
+            out.append("—— 认不出厂牌这几条（严格口径）——")
+            out.append(noStudioList.joined(separator: " "))
+        }
 
         // 封面这一层：用户报「黑卡 / 封面待出」时，截图里只有片名，
         // 是「番号根本没认出来」「随包的离线图里没有」还是「地址算不出来」，三样要分开。
@@ -229,6 +256,18 @@ enum ZoneDiag {
         var noURL: [String] = []
         var bundleHit = 0
         var scanned = 0
+        // 4.433：**欧美片没有番号，这是它的正常状态，不该记成「番号没认出来」。**
+        //
+        // 现场（Jessi Rae 区诊断）：51 部全是欧美片，报告写「番号没认出来 51 部 · 黑卡主因」，
+        // 用户一看就以为整区没封面。实际上那 51 部里 50 部有图（本机缓存 / 片墙那张），
+        // 真正没有的只有 1 张。这一栏按「番号的思路」去量欧美区，量出来的数字全是噪音。
+        // 现在分开算：
+        //   · 日系没番号  → 真问题（查不到封面），保留原来的统计和名单；
+        //   · 欧美没番号  → 正常，改为统计「有图 / 真没有」，图源按界面真实链路算：
+        //                   本机缓存 → 随包 → 条目自带 → XXXClub 片墙那张官图。
+        var westernNo: [String] = []
+        var westernWithCover = 0
+        var westernNoURL: [String] = []
         // 4.416：这里以前也是 `category.matches`（整库再跑一遍最贵的那一道）。
         // 现在只按查表结果取本区的片，扫 600 条封面对账。
         for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
@@ -246,18 +285,42 @@ enum ZoneDiag {
             // 现在按**界面真正用的顺序**判：本机缓存的官图 → 随包离线图 → 条目自带图。
             let bundled = CoverBundle.url(for: it) != nil
             if bundled { bundleHit += 1 }
-            if it.code.isEmpty {
-                noCode.append(label)
-            } else if !bundled {
-                noBundle.append(label)
-            }
             let cached = cachedCovers.contains(it.id)
             let own = !it.coverPath.isEmpty
-            if !bundled, !cached, !own { noURL.append(label) }
+            if it.code.isEmpty {
+                if it.looksJapanese {
+                    // 日系却没番号：真认不出来，封面也就没法按番号去查
+                    noCode.append(label)
+                    if !bundled, !cached, !own { noURL.append(label) }
+                } else {
+                    // 欧美片：没番号是常态。图来自片墙那张官图 / 本机缓存 / 条目自带。
+                    let wall = XxxClub.shared.coverIfCached(title: it.title,
+                                                           studio: it.studio,
+                                                           date: it.date) != nil
+                    westernNo.append(label)
+                    if bundled || cached || own || wall { westernWithCover += 1 }
+                    else { westernNoURL.append(label) }
+                }
+            } else {
+                if !bundled { noBundle.append(label) }
+                if !bundled, !cached, !own { noURL.append(label) }
+            }
         }
-        out.append("封面：番号没认出来 \(noCode.count) 部 · 随包有图 \(bundleHit) 部"
-                   + " · 随包缺 \(noBundle.count) 部 · 两样都没有（会显示占位）\(noURL.count) 部"
-                   + "（扫了本区 \(scanned) 部）")
+        if !westernNo.isEmpty {
+            out.append("封面（欧美片）：无番号 \(westernNo.count) 部 —— 欧美片本来就没番号，正常"
+                       + " · 有图 \(westernWithCover) 部（本机缓存 / 片墙官图 / 随包 / 条目自带）"
+                       + " · 真没有（会显示占位）\(westernNoURL.count) 部"
+                       + "（扫了本区 \(scanned) 部）")
+        }
+        if !noCode.isEmpty || !noBundle.isEmpty || !noURL.isEmpty || westernNo.isEmpty {
+            out.append("封面（日系）：番号没认出来 \(noCode.count) 部 · 随包有图 \(bundleHit) 部"
+                       + " · 随包缺 \(noBundle.count) 部 · 两样都没有（会显示占位）\(noURL.count) 部"
+                       + "（扫了本区 \(scanned) 部）")
+        }
+        if !westernNoURL.isEmpty {
+            out.append("—— 欧美片里真没图的（会显示占位；片墙 / 官网都对不上）——")
+            out.append(westernNoURL.prefix(60).joined(separator: " "))
+        }
         if !noCode.isEmpty {
             out.append("—— 番号没认出来（没番号就查不到封面，黑卡主因）——")
             out.append(noCode.joined(separator: " "))

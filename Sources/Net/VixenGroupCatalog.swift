@@ -397,12 +397,16 @@ final class VixenGroupCatalog {
 
     private func compute(_ raw: String) -> VGScene? {
         guard !raw.isEmpty else { return nil }
-        var foundSeries = Self.series(in: raw)
+        // 4.433：先把片名开头的上传站水印切掉（`www 98T La@vixen 25 05 02 …`）。
+        // 不切的话厂牌那一段永远认不出，官网这一场也就永远对不上 ——
+        // 欧美演员区里那批下载站改过名的片，封面就是这么丢的。
+        let clean = MagnetParse.dropUploadHead(raw)
+        var foundSeries = Self.series(in: clean)
         if foundSeries == nil {
             // 片名开头没写厂牌（被字幕组改写过、或者厂牌写在中间）：
             // 整串再认一次。后面第②步的门槛（撞演员名 + 两个片名词 + 领先 3 分）
             // 会兜住误认，不会因为这里放宽就把别家的片挂进来。
-            if let v = MagnetParse.studioVerdict(raw), !v.isEmpty { foundSeries = v }
+            if let v = MagnetParse.studioVerdict(clean), !v.isEmpty { foundSeries = v }
         }
         guard let series = foundSeries else { return nil }
         lock.lock()
@@ -412,12 +416,12 @@ final class VixenGroupCatalog {
         lock.unlock()
         guard !pool.isEmpty else { return nil }
 
-        let nt = Self.norm(raw)
-        let tt = Set(raw.lowercased()
+        let nt = Self.norm(clean)
+        let tt = Set(clean.lowercased()
                         .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
                         .map(String.init)
                         .filter { $0.count > 2 })
-        let day = MagnetParse.date(raw)
+        let day = MagnetParse.date(clean)
 
         //  ① 先在发行日期附近找（±1 天）
         //

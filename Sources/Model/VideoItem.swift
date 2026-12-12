@@ -1816,17 +1816,43 @@ struct VideoItem: Identifiable, Hashable {
             NVStage.background("预热·厂牌缓存跳过（旧结论是占位）")
             return 0
         }
+        // 4.433：**厂牌识别规则改过以后，盘上那份「两条都空」的结论要重算一遍。**
+        //
+        // 现场：`www 98T La@vixen 25 05 02 Jessi Rae …` 这种下载站改过名的片，
+        // 老规则开头认不出厂牌 → 严格/宽松两条都存成空串 → 被当结论钉在盘上，
+        // 新规则再好也照不出来（pinned 不看内容指纹）。
+        // 全部作废不行：那条路要重跑两万多条的官网比对（几分钟）。
+        // 所以只挑「两条都空」的这批重算 —— 它们本来就没结论，重算不亏，
+        // 而占大头的日系片在 `computeStudio` 第一步就被 `looksJapanese` 短路掉了。
+        var rows = d.rows
+        var recheck = 0
+        let rulesKey = "nv.studio.rules.v"
+        if UserDefaults.standard.integer(forKey: rulesKey) < Self.studioRulesVersion {
+            for (id, r) in rows where r.strict.isEmpty && r.loose.isEmpty {
+                rows.removeValue(forKey: id)
+                recheck += 1
+            }
+            UserDefaults.standard.set(Self.studioRulesVersion, forKey: rulesKey)
+        }
         studioLock.lock()
-        for (id, r) in d.rows {
+        for (id, r) in rows {
             studioCache[id + "|s"] = StudioEntry(stamp: 0, value: r.strict, pinned: true)
             studioCache[id + "|a"] = StudioEntry(stamp: 0, value: r.loose, pinned: true)
             // 这一条上一轮算过了，阶段二不必再跑一遍（片单没变时几乎整段跳过）。
             studiosDoneIDs.insert(id)
         }
         studioLock.unlock()
-        NVStage.background("预热·厂牌缓存已接回 \(d.rows.count) 条")
-        return d.rows.count
+        if recheck > 0 {
+            NVStage.background("预热·厂牌规则更新：盘上 \(recheck) 条空结论重算（接回 \(rows.count) 条）")
+        } else {
+            NVStage.background("预热·厂牌缓存已接回 \(rows.count) 条")
+        }
+        return rows.count
     }
+
+    /// 厂牌识别规则版本。**认出厂牌的那套规矩一改就 +1**：
+    /// 盘上「两条都空」的结论会因此重算（见 `installStudioDisk`）。
+    static let studioRulesVersion = 2
 
     /// 给诊断报告用：缓存里现在有多少个键（一条片两个键）。
     static var studioCacheCount: Int {

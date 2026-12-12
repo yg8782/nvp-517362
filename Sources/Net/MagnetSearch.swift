@@ -173,6 +173,8 @@ enum MagnetParse {
         "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "mp4", "mkv", "avi", "wmv",
         "web", "webrip", "webdl", "bluray", "bdrip", "remux", "repack", "proper",
         "batch", "part", "cd1", "cd2", "v2", "v3", "fhd", "hd", "sd", "c",
+        // 上传站水印被分隔符拆开后的碎片（`www 98T La@vixen` 这种）
+        "www", "98t", "la", "hhd800", "489155", "javbus", "javdb", "sehuatang", "t66y",
     ]
 
     private static func isLeadingNoise(_ s: String) -> Bool {
@@ -197,8 +199,29 @@ enum MagnetParse {
         return nil
     }
 
-    private static func studioLeadingUncached(_ title: String) -> String? {
-        let parts = title.split(whereSeparator: { " ._-—–·[]()【】/\\|,;:".contains($0) })
+    /// 片名开头挂着的上传站水印：`www.98T.la@` / `www 98T La@` / `hhd800.com@`。
+    ///
+    /// 现场（2026-12-13 Jessi Rae 区诊断）：115 里那批欧美片的文件名是
+    /// `www 98T La@vixen 25 05 02 Jessi Rae - Stunning Redhead …`。
+    /// 水印里的 `La` 和厂牌被 `@` 粘成一段 `La@vixen` —— 开头永远认不出厂牌，于是：
+    ///   · 严格厂牌为空 → 片子进不了按厂牌筛的区；
+    ///   · 官网总账对不上 → 借不到片墙那张官方封面；
+    ///   · `MagnetParse.date` 还能认出日期，可厂牌这一关先倒了，后面全跟着倒。
+    /// 水印一定以 `@` 收尾，所以判据就一条：**开头那一小段里有 `@`，就当水印切掉**。
+    /// 只切开头（前 24 个字符），片名中间的 `@` 不碰。
+    static func dropUploadHead(_ s: String) -> String {
+        guard !s.isEmpty else { return s }
+        let limit = s.index(s.startIndex, offsetBy: min(24, s.count))
+        guard let at = s[s.startIndex..<limit].firstIndex(of: "@") else { return s }
+        let rest = s[s.index(after: at)...].trimmingCharacters(in: .whitespaces)
+        // 切完得还剩点东西，否则原样返回（别把片名整个切没了）
+        guard rest.count >= 3 else { return s }
+        return String(rest)
+    }
+
+    private static func studioLeadingUncached(_ raw: String) -> String? {
+        let title = dropUploadHead(raw)
+        let parts = title.split(whereSeparator: { " ._-—–·[]()【】/\\|,;:@".contains($0) })
         guard !parts.isEmpty else { return nil }
         let segs = parts.prefix(8).map { flatLower(String($0)) }
         guard !segs.isEmpty else { return nil }
