@@ -438,6 +438,31 @@ struct VideoItem: Identifiable, Hashable {
     /// 真到上限也只停止收新条目，绝不清空 —— 清空等于让全库重算一遍。
     /// 把已算好的一批位图并进表（预热过程中每 2048 条一次）。
     ///
+    /// 位图表换过几轮。
+    ///
+    /// 4.438：**界面那份「这一区多少部」是按位表算完就缓存的，而位表是异步接回来的。**
+    /// 4.430 把读盘成功那条路改成「装好表就 return」之后，就不再走建表那条会发
+    /// `.nvWarmDone` 的收尾了 —— 于是片单一到先按空表数了一遍（全区 0 部），
+    /// 表随后从盘上读回来，可没有人再数一遍。用户那份 LTXDA 报告
+    /// 「界面 0 部 · 查表 519 部」就是这么来的：数字不是错的，是旧的。
+    /// 这个计数器是给界面那边一个便宜的「表换过了，得重数」信号。
+    private static var maskGen: UInt64 = 0
+    static var maskGeneration: UInt64 {
+        maskLock.lock(); defer { maskLock.unlock() }
+        return maskGen
+    }
+
+    /// 「位表换了，界面该重算」——统一从这里发，别让每条分支各写一遍。
+    ///
+    /// 4.438：以前只有「建表跑完」那条收尾会发 `.nvWarmDone`。读盘成功那条分支
+    /// （真机上最常见的一条，24740 行 57ms 读完）直接 return，一声不吭 ——
+    /// 界面的列表和分类条就永远停在第 0 秒那份空结果上。
+    static func postWarmDone() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .nvWarmDone, object: nil)
+        }
+    }
+
     /// 4.375/425：以前是整库算完才一次性 `maskCache = masks`，在那之前表是空的，
     /// 用户切区每一条都要现算 —— 两万四千条就是两秒多。现在边算边写回，
     /// 最坏情况也只现算还没轮到的那些。
@@ -445,6 +470,7 @@ struct VideoItem: Identifiable, Hashable {
         guard !add.isEmpty else { return }
         maskLock.lock()
         for (k, v) in add { maskCache[k] = v }
+        maskGen &+= 1
         maskLock.unlock()
     }
 
@@ -695,7 +721,7 @@ struct VideoItem: Identifiable, Hashable {
 
             maskLock.lock()
             let done = (gen == eutvbPatchGen)
-            if done { maskHasCatalog = true }
+            if done { maskHasCatalog = true; maskGen &+= 1 }
             let final = maskCache
             eutvbPatchRunning = false
             maskLock.unlock()
@@ -766,10 +792,15 @@ struct VideoItem: Identifiable, Hashable {
                 Self.maskLock.lock()
                 Self.maskCache = snap.masks
                 Self.maskHasCatalog = snap.catalogReady
+                Self.maskGen &+= 1
                 Self.maskLock.unlock()
                 Self.maskComplete = true
                 Self.warmFinished = true
                 Self.maskFromDisk = true
+                // 4.438：表一装好就得让界面重算一遍列表和分类条。
+                // 这条 return 前面没有建表收尾，不喊这一声，界面就一直拿着
+                // 「表还没读回来时算出来的那份空结果」（LTXDA 区 0 部就是这么来的）。
+                Self.postWarmDone()
                 // ⚠️ `factsWarmed` 这一格**不能**跟着置真：它表示「facts 全备好了」，
                 // 读盘只备了位图。切区命中位图时压根不碰 facts，不置真没有任何代价；
                 // 置真了反而会让别处以为 facts 能用，读到没算过的条目。
@@ -930,6 +961,7 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskLock.lock()
         Self.maskCache = masks
         Self.maskHasCatalog = catalogReady
+        Self.maskGen &+= 1
         Self.maskLock.unlock()
         Self.maskComplete = true
         Self.warmFinished = true
@@ -971,6 +1003,7 @@ struct VideoItem: Identifiable, Hashable {
         maskCache.removeAll(keepingCapacity: true)
         maskHasCatalog = false
         maskComplete = false
+        maskGen &+= 1
         maskLock.unlock()
         maskFromDisk = false
         warmFinished = false
@@ -1217,6 +1250,7 @@ struct VideoItem: Identifiable, Hashable {
 
         maskLock.lock()
         maskHasCatalog = true
+        maskGen &+= 1
         let final = maskCache
         maskLock.unlock()
 
@@ -1290,10 +1324,15 @@ struct VideoItem: Identifiable, Hashable {
                 Self.maskLock.lock()
                 Self.maskCache = snap.masks
                 Self.maskHasCatalog = snap.catalogReady
+                Self.maskGen &+= 1
                 Self.maskLock.unlock()
                 Self.maskComplete = true
                 Self.warmFinished = true
                 Self.maskFromDisk = true
+                // 4.438：表装好了就在主线程喊一声，让界面把列表和分类条重算一遍。
+                // 这条分支直接 return，不喊的话界面停在上一步算出来的空结果上
+                // —— 用户报的「MissAV 界面 0 部 / 查表 1715 部」就是这个。
+                Self.postWarmDone()
                 NVStage.background("预热·读盘 \(snap.masks.count)/\(list.count)")
                 // 4.415：从旧 schema 迁过来的表，只缺「规则真正改了的那几位」。
                 // 界面从第一秒就能用（其它十三个区一个没错），缺的那一位在后台补，
@@ -1478,6 +1517,7 @@ struct VideoItem: Identifiable, Hashable {
             for id in finalIds { if let m = Self.maskCache[id] { finalMasks[id] = m } }
             if finalMasks.isEmpty { finalMasks = Self.maskCache }   // 保险：宁可留着，也别写成空表
             Self.maskCache = finalMasks
+            Self.maskGen &+= 1
             Self.maskLock.unlock()
             DispatchQueue.global(qos: .utility).async {
                 ZoneMaskDisk.save(masks: finalMasks, ids: finalIds, catalogReady: false)

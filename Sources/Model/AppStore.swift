@@ -482,6 +482,9 @@ final class AppStore: ObservableObject {
                 // `zoneMask` 一律返回 0（不再在主线程现算十四条判定），
                 // 不在这里清掉的话，那一排数字会一直停在 0 直到下次片单变化。
                 self.catCountCache = [:]
+                // 4.438：清掉还不够，得当场再数一遍 —— 只清不算的话，
+                // 这一帧取数会拿到空字典（0 部），要等下一次重绘才补上。
+                self.fillCatCounts()
                 // 4.416：预热建完 / 被中断都顺手确认一次「欧美TVB」那一位补了没有。
                 VideoItem.patchEutvbInBackground(self.items)
                 self.objectWillChange.send()
@@ -1979,6 +1982,10 @@ final class AppStore: ObservableObject {
 
     func filtered() -> [VideoItem] {
         NVTrace.step("列表·取缓存")
+        // 4.438：**这一句必须在这里。** 位表一装好，列表就得按新表重排；
+        // 以前只有「建表跑完」会发通知，读盘成功那条直接 return，
+        // 界面就永远停在第 0 秒那份空列表上（整区一片空白，数字却是 519）。
+        syncMaskGeneration()
         let sig = filterSignature()
         if !filterDirty {
             if let hit = filterCacheDict[sig] {
@@ -2751,7 +2758,9 @@ final class AppStore: ObservableObject {
     private var barListVersion = 0
 
     private func barKey(_ c: VaultCategory) -> String {
-        "\(section.rawValue)|\(c.rawValue)|\(favorites.count)"
+        // 4.438：位表版本也算进去 —— 否则表从盘上接回来之后，
+        // 这一区的厂牌 / 女优筛选条还按「空表那一轮」的结论摆着，一格都不亮。
+        "\(section.rawValue)|\(c.rawValue)|\(favorites.count)|\(VideoItem.maskGeneration)"
     }
 
     private func bar(_ c: VaultCategory) -> BarStats {
@@ -2820,6 +2829,14 @@ final class AppStore: ObservableObject {
     /// 主要就是这儿。现在按专区缓存一份，片子/收藏变了才重算。
     private var lastZoneFillRefresh: CFAbsoluteTime = 0
     private var catCountCache: [String: Int] = [:]
+    /// 上一次「按哪一版位表」数的专区条数。
+    ///
+    /// 4.438：位表是异步接回来的（读盘 57ms），片单到得更早，于是
+    /// `count(for:)` 很自然就先按空表数了一遍 —— 全区 0 部。等表装好，
+    /// 以前没人再数一遍，这个 0 就一直挂在那儿（LTXDA「界面 0 / 查表 519」、
+    /// MissAV「界面 0 / 查表 1715」都是它）。
+    /// 现在每次读计数都先对一下版本，表换过就当场重算。
+    private var catCountMaskGen: UInt64 = 0
     /// 分类计数是不是正在后台数。
     ///
     /// 4.424：**这一格以前在主线程上把整库数一遍。**
@@ -2836,10 +2853,27 @@ final class AppStore: ObservableObject {
     private var catCountBuilding = false
     private var catCountPending = false
 
+    /// 位表换过一轮就把「按表算出来的一切」作废（列表缓存、专区条数、筛选条统计）。
+    ///
+    /// 不靠通知也能自愈：通知万一发早了 / 发丢（读盘那条分支以前根本不发），
+    /// 界面下一次取数时自己就能发现「表换过了」。
+    @discardableResult
+    private func syncMaskGeneration() -> Bool {
+        let gen = VideoItem.maskGeneration
+        guard gen != catCountMaskGen else { return false }
+        catCountMaskGen = gen
+        catCountCache.removeAll(keepingCapacity: true)
+        filterCacheDict.removeAll(keepingCapacity: true)
+        filterDirty = true
+        barListVersion += 1
+        return true
+    }
+
     func count(for category: VaultCategory) -> Int {
         // 三格不吃主片单：磁力库、XXXClub 片墙、索菲娅专区各有自己的数据源。
         // 以前它们都走 `category.matches`（那三格故意 return false，别让主库筛一遍），
         // 结果分类条上永远是 0 —— 用户看到的「索菲娅专区一直 0」就是这个。
+        syncMaskGeneration()
         switch category {
         case .sophia:
             // 4.424：**不能在主线程上现扫。** 它要整库逐条认她的名字，
@@ -2875,6 +2909,12 @@ final class AppStore: ObservableObject {
         catCountPending = false
         let list = items
         let favs = favorites
+        // 4.438：**数的时候用的是哪一版位表，落地时得对得上。**
+        // 这里最容易出的不是「没重算」，而是「重算了但落的是旧结果」：
+        // 数到一半表从盘上读回来了 → 通知把 `catCountCache` 清空 →
+        // 这一份按空表数出来的全 0 才落地，从此再也没人去清它。
+        // 版本一变就丢掉这份结果、按新表重数。
+        let genAtStart = VideoItem.maskGeneration
         // 4.424：**用 .utility，不是 .userInitiated。** 这类活没有任何人等着，
         // 而 A10X 只有两个核：高优先级后台任务一多，主线程就得排队，
         // 表现就是「什么都没点，界面自己顿一下」。压测里那次 515ms 就是它。
@@ -2898,8 +2938,14 @@ final class AppStore: ObservableObject {
                 }
             }
             Task { @MainActor in
-                self.catCountCache = counts
                 self.catCountBuilding = false
+                if VideoItem.maskGeneration != genAtStart {
+                    // 这份是按旧表数的：丢掉，按新表再来一遍
+                    self.fillCatCounts()
+                    return
+                }
+                self.catCountCache = counts
+                self.catCountMaskGen = genAtStart
                 self.objectWillChange.send()
                 if self.catCountPending { self.fillCatCounts() }
             }

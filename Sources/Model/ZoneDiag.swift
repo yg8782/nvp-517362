@@ -126,16 +126,42 @@ enum ZoneDiag {
         // 也就是说：用户点一下「诊断」，界面就僵死几分钟（和切区卡死是同一坨活）。
         // 现在全库只查表（便宜），现判最多抽样 600 条，结论照样看得懂。
         let snap = VideoItem.maskSnapshot()
-        let liveCap = items.count <= 1500 ? items.count : 600
+        // 4.438：**抽样必须抽到「查表说进」的那一批。**
+        //
+        // 以前无条件抽「前 600 条」，而整库两万多条时，某一个专区的片往往排在很后面
+        // —— 于是报告上写着「现判抽样 600 条里 0 条」，看着像这一区一条都没命中，
+        // 其实是抽样压根没碰到它（用户连着两份报告：LTXDA 查表 519、MissAV 查表 1715，
+        // 现判都是 0，原因不是判定错了，是这个数没有意义）。
+        //
+        // 现在分两份预算：没命中的抽样看「漏了什么」，命中的抽样看「进得对不对」。
+        let big = items.count > 1500
+        let plainCap = big ? 200 : items.count
+        let maskCap = big ? 400 : items.count
+        var plainChecked = 0, maskChecked = 0
         var liveChecked = 0
         var maskHit = 0, liveHit = 0
         var wrong: [VideoItem] = []
         var shownSamples: [VideoItem] = []
         var weekly = 0, pack = 0, cn = 0, noStudio = 0
         for it in items {
-            let live = liveChecked < liveCap ? category.matches(it, favorites: favorites) : false
-            if liveChecked < liveCap { liveChecked += 1 }
             let mask = it.inZone(category, favorites: favorites, snapshot: snap)
+            if mask { maskHit += 1 }
+            // 现判（规则本身）——贵，只抽一部分；但两个方向都要抽到
+            var live = false
+            var liveComputed = false
+            if mask {
+                if maskChecked < maskCap {
+                    live = category.matches(it, favorites: favorites)
+                    liveComputed = true
+                    maskChecked += 1
+                    liveChecked += 1
+                }
+            } else if plainChecked < plainCap {
+                live = category.matches(it, favorites: favorites)
+                liveComputed = true
+                plainChecked += 1
+                liveChecked += 1
+            }
             if live {
                 liveHit += 1
                 if it.tags.contains(VideoItem.weeklyTag) { weekly += 1 }
@@ -143,16 +169,15 @@ enum ZoneDiag {
                 if it.looksChineseNative { cn += 1 }
                 if it.strictStudio.isEmpty { noStudio += 1 }
             }
-            if mask {
-                maskHit += 1
-                if !live, liveChecked < liveCap, wrong.count < wrongLimit { wrong.append(it) }
-            }
+            if mask, liveComputed, !live, wrong.count < wrongLimit { wrong.append(it) }
             if live, shownSamples.count < sampleLimit { shownSamples.append(it) }
         }
 
         out.append("这一区：界面 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
-                   + (liveChecked < items.count ? "（整库太大，现判只抽前 \(liveCap) 条）" : ""))
+                   + "（其中查表说进的 \(maskChecked) 条）"
+                   + " · 位表第 \(VideoItem.maskGeneration) 版"
+                   + (big ? "（整库太大，现判按两头抽样）" : ""))
         // 「该是 0」「认不出厂牌」这两句只在按规则筛的区里才成立；
         // 「LTXDA 合集」「115 库」这种是**按目录整块镜像**的区，里面本来什么片都有 ——
         // 写「中文原盘 4（该是 0）」「认不出厂牌 519」只会让人以为出了大问题，
@@ -223,7 +248,12 @@ enum ZoneDiag {
 
         if shownSamples.isEmpty {
             out.append("")
-            out.append("—— 这一区一条都没命中 ——")
+            // 磁力库 / XXXClub / 索菲娅这三格不吃主库的位图表，查表 0 是正常的；
+            // 写成「一条都没命中」会让人以为这一区漏片了。
+            let ownSource = (category == .magnet || category == .xxxclub || category == .sophia)
+            out.append(ownSource
+                       ? "—— 这一区吃自己的数据源，不查位图表（查表 0 正常）——"
+                       : "—— 这一区一条都没命中 ——")
         } else {
             out.append("")
             out.append("—— 前 \(shownSamples.count) 条 ——")
