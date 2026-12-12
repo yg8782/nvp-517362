@@ -31,7 +31,8 @@ enum ZoneDiag {
     static func report(category: VaultCategory,
                        items: [VideoItem],
                        favorites: Set<String>,
-                       shown: Int) async -> String {
+                       shown: Int,
+                       listCount: Int) async -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let verBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         #if canImport(UIKit)
@@ -40,6 +41,10 @@ enum ZoneDiag {
         let device = "-"
         #endif
         let weekly = CloudLibrary.shared.weeklyScanNote
+        // 4.432：「这一区一条都不显示，但库里有」还有一条常被忽略的路 —— 移除名单。
+        // 界面的列表会过 `removed`，而诊断的「查表」不过。两边对不上时，
+        // 先得知道是不是这批被移掉了。
+        let removedIDs = CloudLibrary.shared.removed
         // 封面缓存那张表不是线程安全的（`CoverStore.cover` 会改内部集合），
         // 所以「哪几条本机已经有缓存图」在主线程先问好，后台只读这份名单。
         // 一次问最多 600 条，都是字典查找，几十毫秒；比在后台并发去改那张表安全得多。
@@ -62,6 +67,7 @@ enum ZoneDiag {
         }
         return await Task.detached(priority: .userInitiated) {
             build(category: category, items: items, favorites: favorites, shown: shown,
+                  listCount: listCount, removedIDs: removedIDs,
                   version: version, build: verBuild, device: device, weeklyNote: weekly,
                   cachedCovers: cachedCovers)
         }.value
@@ -74,6 +80,8 @@ enum ZoneDiag {
                        items: [VideoItem],
                        favorites: Set<String>,
                        shown: Int,
+                       listCount: Int,
+                       removedIDs: Set<String>,
                        version: String,
                        build verBuild: String,
                        device: String,
@@ -85,7 +93,9 @@ enum ZoneDiag {
         df.locale = Locale(identifier: "zh_CN")
 
         out.append("【NightVault 专区诊断】\(category.title)")
-        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date()))")
+        // 4.432：带上「诊断 v2」。上一版出过一次「用户贴的报告和包里代码不是一套」，
+        // 有这行就能立刻分清是包没换上，还是代码本身没生效，不用再靠猜措辞。
+        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date())) · 诊断 v2")
 
         // 库 / 位图表这一层：切区慢、区里多片少片，都先看这几行。
         let stats = VideoItem.maskStats
@@ -143,9 +153,11 @@ enum ZoneDiag {
         var wrong: [VideoItem] = []
         var shownSamples: [VideoItem] = []
         var weekly = 0, pack = 0, cn = 0, noStudio = 0
+        var removedInZone = 0
         for it in items {
             let mask = it.inZone(category, favorites: favorites, snapshot: snap)
             if mask { maskHit += 1 }
+            if mask, removedIDs.contains(it.id) { removedInZone += 1 }
             // 现判（规则本身）——贵，只抽一部分；但两个方向都要抽到
             var live = false
             var liveComputed = false
@@ -173,11 +185,30 @@ enum ZoneDiag {
             if live, shownSamples.count < sampleLimit { shownSamples.append(it) }
         }
 
-        out.append("这一区：界面 \(shown) 部 · 查表 \(maskHit) 部"
+        out.append("这一区：列表 \(listCount) 部 · 标题计数 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
                    + "（其中查表说进的 \(maskChecked) 条）"
                    + " · 位表第 \(VideoItem.maskGeneration) 版"
                    + (big ? "（整库太大，现判按两头抽样）" : ""))
+        // 三个数不一样，就是三种不同的病，别让人再去猜：
+        //   列表 ≠ 查表 → 页面上的筛选没跟着位表走（真问题）
+        //   标题 ≠ 查表 → 只是那个计数还没算完（不挡看片）
+        if listCount != maskHit || shown != maskHit {
+            var why: [String] = []
+            if listCount != maskHit {
+                why.append("列表和查表对不上：这一页的筛选没按位表取数")
+            }
+            if shown != maskHit {
+                why.append("标题那格是分类条的计数，它和列表不是一条路（4.432 起取不到会当场数，不该再差）")
+            }
+            out.append("对不上： " + why.joined(separator: "；") + "。把这一行发我就能定位。")
+        }
+        // 列表会过移除名单，诊断的「查表」不过 —— 差出来的那批就在这儿。
+        if !removedIDs.isEmpty || removedInZone > 0 {
+            out.append("移除名单：全库 \(removedIDs.count) 条"
+                       + (removedInZone > 0 ? " · 其中本区 \(removedInZone) 条（这批界面上不会出现，是「对账 / 清理」移出去的；点恢复能回来）"
+                                            : " · 本区没有被移出的"))
+        }
         // 「该是 0」「认不出厂牌」这两句只在按规则筛的区里才成立；
         // 「LTXDA 合集」「115 库」这种是**按目录整块镜像**的区，里面本来什么片都有 ——
         // 写「中文原盘 4（该是 0）」「认不出厂牌 519」只会让人以为出了大问题，

@@ -1996,13 +1996,21 @@ final class AppStore: ObservableObject {
         }
         let list = computeFiltered()
         filterCache = list
-        // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
-        // 翻两下就被清空 —— 切回去又得整库重筛一遍，这就是「切回来还是卡」。
-        if filterCacheDict.count >= 40 { filterCacheDict.removeAll(keepingCapacity: true) }
-        filterCacheDict[sig] = list
+        // 4.432：**空结果不缓存。**
+        //
+        // 表还在装的时候算出来的空列表，签名跟后来一模一样，版本号又因为
+        // 「建表不逐块抬」而没有变 —— 这份空列表就被当成有效结果，一直发到界面上
+        // （开屏停在哪个区，那个区就是空的；切一下区才重新算，所以别的区都正常）。
+        // 现在空的就不记，下次取数再算一遍：真空区每算一次几毫秒，比空着一整片强。
+        if !list.isEmpty {
+            // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
+            // 翻两下就被清空 —— 切回去又得整库重筛一遍，这就是「切回来还是卡」。
+            if filterCacheDict.count >= 40 { filterCacheDict.removeAll(keepingCapacity: true) }
+            filterCacheDict[sig] = list
+        }
         // 签名便宜，用来判断主屏要不要重新排队补封面
         listSignature = "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery.count)|\(list.count)"
-        filterDirty = false
+        filterDirty = list.isEmpty
         return list
     }
 
@@ -2837,6 +2845,8 @@ final class AppStore: ObservableObject {
     /// MissAV「界面 0 / 查表 1715」都是它）。
     /// 现在每次读计数都先对一下版本，表换过就当场重算。
     private var catCountMaskGen: UInt64 = 0
+    /// 已经现场核过、确认「这一区确实是 0 部」的格子（位表换版本就清空）。
+    private var zeroVerified: Set<String> = []
     /// 分类计数是不是正在后台数。
     ///
     /// 4.424：**这一格以前在主线程上把整库数一遍。**
@@ -2863,6 +2873,7 @@ final class AppStore: ObservableObject {
         guard gen != catCountMaskGen else { return false }
         catCountMaskGen = gen
         catCountCache.removeAll(keepingCapacity: true)
+        zeroVerified.removeAll(keepingCapacity: true)
         filterCacheDict.removeAll(keepingCapacity: true)
         filterDirty = true
         barListVersion += 1
@@ -2889,10 +2900,35 @@ final class AppStore: ObservableObject {
         default:
             break
         }
-        if let hit = catCountCache[category.rawValue] { return hit }
+        // 4.432：**缓存里的 0 不算数，一律当场按位表复核一遍。**
+        //
+        // 建表是「算一块写一块」（`mergeMasks`），为了不抖，它刻意不抬版本号。
+        // 于是有个洞：片单刚到、表只装了一半时，后台按半张表数出「这一区 0 部」→
+        // 版本没变、这份 0 就合法落地了 → 后面把剩下的位补进来，版本还是没变
+        // → 没人重算，0 就这么一直挂着（LTXDA 合集 519 部却写 0，就是这条）。
+        // 非 0 的数照旧信缓存；0 才复核 —— 真空区数出来还是 0，代价只有几毫秒。
+        if let hit = catCountCache[category.rawValue], hit > 0 { return hit }
+        // 现场核过的「确实是 0」记一笔：不然一屏 25 个专区、每格都来重数一遍整库，
+        // 25 × 两万四就是白烧掉几十毫秒。位表换版本时这张名单跟着清空。
+        if zeroVerified.contains(category.rawValue) { return 0 }
         // 一次遍历把所有专区都数出来，但**在后台数**。
         fillCatCounts()
-        return catCountCache[category.rawValue] ?? 0
+        // 4.432：**等不到就先自己数一遍，别返回 0。**
+        //
+        // 后台那份是「整库 × 26 个区」一起数的，开机片单还在分批合并、位表还在变时
+        // 它会被反复作废重来，落地得晚。以前这里 `?? 0` 就把 0 交给界面：
+        // 用户看到标题上写着 0 部（LTXDA 合集那份报告就是），而位表里其实有 519 条。
+        // 现在 cache 没有就**当场按位表把这一区数一遍**：两万四千次字典查找 + 位与，
+        // 实测几毫秒，而且只读快照、不碰任何锁 —— 换掉一个显眼的错数字，值。
+        // 数完先写进 cache（后台那份算好会整份覆盖），界面下次取就直接命中。
+        let snap = VideoItem.maskSnapshot()
+        var n = 0
+        for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
+            n += 1
+        }
+        catCountCache[category.rawValue] = n
+        if n == 0 { zeroVerified.insert(category.rawValue) }
+        return n
     }
 
     /// 后台统计每个专区有多少部。
@@ -2944,7 +2980,10 @@ final class AppStore: ObservableObject {
                     self.fillCatCounts()
                     return
                 }
-                self.catCountCache = counts
+                // 4.432：**别拿 0 去覆盖。** 后台这份是「一次算全部区」的，
+                // 它赶上的可能是半张表（建表期间不逐块抬版本，版本检查拦不住），
+                // 那份 0 一旦落地就没人再翻。现在只覆盖非 0，0 留给 `count(for:)` 现场核。
+                for (k, v) in counts where v > 0 { self.catCountCache[k] = v }
                 self.catCountMaskGen = genAtStart
                 self.objectWillChange.send()
                 if self.catCountPending { self.fillCatCounts() }

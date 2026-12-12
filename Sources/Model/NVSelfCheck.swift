@@ -1102,7 +1102,8 @@ extension NVSelfCheck {
         let d0 = CFAbsoluteTimeGetCurrent()
         let beforeD = NVStallWatcher.shared.stalls.count
         _ = await ZoneDiag.report(category: .eutvb, items: store.items,
-                                  favorites: store.favorites, shown: store.count(for: .eutvb))
+                                  favorites: store.favorites, shown: store.count(for: .eutvb),
+                                  listCount: store.visibleList.count)
         let diagMS = (CFAbsoluteTimeGetCurrent() - d0) * 1000
         let diagStall = NVStallWatcher.shared.stalls.dropFirst(beforeD).map { $0.ms }.max() ?? 0
         rows.append(("点诊断", diagMS, diagStall))

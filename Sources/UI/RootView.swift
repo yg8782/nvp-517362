@@ -627,10 +627,14 @@ struct RootView: View {
         let items = store.items
         let favs = store.favorites
         let shown = store.count(for: cat)
+        // 4.432：把「页面上真正铺出来几张卡」也交给报告。
+        // 上一版只报了分类条的计数，标题写 0 就分不清「页面真的空」还是「只有那个数字旧了」。
+        let listCount = store.visibleList.count
         Task { @MainActor in
             await Task.yield()
             let txt = await ZoneDiag.report(category: cat, items: items,
-                                            favorites: favs, shown: shown)
+                                            favorites: favs, shown: shown,
+                                            listCount: listCount)
             zoneDiagText = txt
             zoneDiagBusy = false
             zoneDiagShown = true
