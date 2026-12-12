@@ -34,7 +34,9 @@ final class NVSelfCheck: ObservableObject {
     /// 4.432：压测收尾会把位图表复位（`stress-*` 那批不该留在盘上），
     /// 汇总时再读 `maskStats` 就是 0 行 —— 报告于是判「位图表几乎空的」，
     /// 而压测前它明明已经 1432/1432 建全。抄一份压测前的，判定才有意义。
-    private var maskBeforeStress: (rows: Int, nonZero: Int, finished: Bool, complete: Bool)?
+    private var maskBeforeStress: (rows: Int, nonZero: Int, finished: Bool, hasCatalog: Bool,
+                                   complete: Bool, studiosSettled: Bool, studiosNote: String,
+                                   studiosDone: Bool)?
 
     private init() {}
 
@@ -535,7 +537,9 @@ final class NVSelfCheck: ObservableObject {
                                  ZoneMaskDisk.lastLoadNote, ZoneMaskDisk.lastSaveNote,
                                  VideoItem.maskPartialSaves)
         let msBefore = VideoItem.maskStats
-        maskBeforeStress = (msBefore.rows, msBefore.nonZero, msBefore.finished, msBefore.complete)
+        maskBeforeStress = (msBefore.rows, msBefore.nonZero, msBefore.finished, msBefore.hasCatalog,
+                            msBefore.complete, msBefore.studiosSettled, msBefore.studiosNote,
+                            msBefore.studiosDone)
         let stressLines = await runStress24k(store: store)
         stressLines.forEach { lines.append($0) }
         _ = stressBefore
@@ -617,10 +621,7 @@ final class NVSelfCheck: ObservableObject {
         // 汇总时再读就是 0 行 —— 报告于是写「位图表几乎空的（0/1432）」「没建全」，
         // 而压测前它明明已经建全。三条红字里两条是这么来的。
         let liveMask = VideoItem.maskStats
-        let mask = maskBeforeStress.map {
-            (rows: $0.rows, nonZero: $0.nonZero, finished: $0.finished, complete: $0.complete)
-        } ?? (rows: liveMask.rows, nonZero: liveMask.nonZero,
-              finished: liveMask.finished, complete: liveMask.complete)
+        let mask = maskBeforeStress ?? liveMask
         // 4.377/427：位图表是字典（一个 id 一条），片单是数组（同一个 id 可能出现两次）。
         // 「位图表 24776 / 主片单 24781」那种差 5 条，多半不是表漏了，是片单自己重了 5 条 ——
         // 拿数组条数当分母，报告就会永远说「差几条」。这里按唯一 id 算，重复的条数单独写出来。
