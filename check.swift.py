@@ -48,6 +48,27 @@ def is_extension(node, src):
     return any(ch.type == "extension" for ch in node.children)
 
 
+
+def check_project_files(files):
+    """Sources 下的 .swift 有没有都写进 project.yml（xcodegen 是逐文件列的）。"""
+    root = os.path.dirname(os.path.abspath("project.yml"))
+    proj = os.path.join(root, "project.yml")
+    if not os.path.exists(proj):
+        return []
+    listed = set()
+    for line in open(proj, encoding="utf-8"):
+        m = re.match(r"\s*-\s*path:\s*(\S+\.swift)\s*$", line)
+        if m:
+            listed.add(os.path.normpath(m.group(1)))
+    bad = []
+    for f in files:
+        rel = os.path.normpath(f)
+        if not rel.startswith("Sources"):
+            continue
+        if rel not in listed:
+            bad.append(f"{f}: 没写进 project.yml（云端会报 cannot find in scope）")
+    return bad
+
 def check_shared(files):
     """项目里声明的类型，被谁写成 `Type.shared`，可这个类型根本没声明 static shared。
 
@@ -114,11 +135,17 @@ def main(root):
 
     shared_bad = check_shared(files)
 
-    for m in syntax_bad + ext_stored + shared_bad:
+    # 第四个坑（v477 踩的）：project.yml 是**逐文件列出来的**，
+    # 新加的 .swift 不进这个清单 = 云端编译报「cannot find X in scope」，
+    # 而语法检查一路绿灯（文件本身没毛病）。
+    missing = check_project_files(files)
+
+    for m in syntax_bad + ext_stored + shared_bad + missing:
         print(m)
     print(f"\n{len(files)} 个文件 · 语法问题 {len(syntax_bad)} 处 · "
-          f"扩展存储属性 {len(ext_stored)} 处 · 缺 shared {len(shared_bad)} 处")
-    return 1 if (syntax_bad or ext_stored or shared_bad) else 0
+          f"扩展存储属性 {len(ext_stored)} 处 · 缺 shared {len(shared_bad)} 处 · "
+          f"没进工程 {len(missing)} 处")
+    return 1 if (syntax_bad or ext_stored or shared_bad or missing) else 0
 
 
 if __name__ == "__main__":

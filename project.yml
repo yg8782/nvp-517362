@@ -55,6 +55,7 @@ targets:
       - path: Sources/Model/VideoItem.swift
       - path: Sources/Model/ZoneDiag.swift
       - path: Sources/Model/ZoneMaskDisk.swift
+      - path: Sources/Model/StudioDisk.swift
       - path: Sources/Net/CloudFrameCover.swift
       - path: Sources/Net/CoverDemandGate.swift
       - path: Sources/Net/CoverDupGuard.swift
