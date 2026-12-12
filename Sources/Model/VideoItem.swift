@@ -203,6 +203,12 @@ struct VideoItem: Identifiable, Hashable {
     /// 于是诊断里永远写「从磁盘读回：否」—— 哪怕表和缓存明明都是从盘上接过来的。
     /// 这个标志要回答的是「这张表有没有从盘上继承过来」，不是「此刻这一轮是不是纯读盘」。
     private(set) static var maskFromDisk = false
+    /// 建表途中往盘上存过几次（4.429）。
+    ///
+    /// 这一位是给「第一次开机为什么还要等」定罪用的：
+    /// 存 0 次 = 一张表都没落上，下一次开机必然从第一条重算；
+    /// 存过几次 = 就算被拉闸，下一次启动也是从这里接着算，不会再回到零。
+    private(set) static var maskPartialSaves = 0
     /// 每条的 facts（身份 / 4K / 中字）算完没有。
     ///
     /// 跟 `warmFinished` 分开（4.328/377）：facts 不依赖官网总账，总账没就绪也能先算；
@@ -784,8 +790,15 @@ struct VideoItem: Identifiable, Hashable {
             // 老注释说「半张表看着有、其实缺一半，不如整库重来干净」—— 干净是干净，
             // 代价是用户两万多条从头再算一遍，那就是「打开卡死」。
             // 复用是安全的：已有的条目跳过，缺的那些照常算，算完照样落盘。
-            // 有四分之一的旧结论能省下来，就值。
-            if !list.isEmpty, kept.count * 4 >= list.count {
+            //
+            // 4.429：门槛从「四分之一」再放宽到「有一份就用」。
+            //
+            // 4.428 的现场：第一次启动只来得及建 480/1432（33%），看着够复用；
+            // 可只要一次启动只存下几十条、或者库大了一倍，25% 的门槛就把它判掉，
+            // 于是「从零重算 → 又存不下 → 下次还是从零」的闭环还在。
+            // 现在只要盘上有任何一条属于当前片单的结论就用上 —— 一条也省一条的钱，
+            // 而且存盘是增量的，几次启动就能收敛到整张表。
+            if !list.isEmpty, !kept.isEmpty {
                 masks = kept
                 reused = kept.count
                 // 复用的这部分立刻进表：两个分块之间用户切区，不该再去现算它们
@@ -803,34 +816,59 @@ struct VideoItem: Identifiable, Hashable {
         // 下一次开机又从第一条算起，「第一次开机那段等待」就这么被锁死了。
         // 4.425 的模拟器现场：连开两次都卡在「表没建全」，盘上一张表都没有。
         let warmStart = CFAbsoluteTimeGetCurrent()
-        var warmTFacts = 0.0, warmTStudio = 0.0, warmTMatch = 0.0
+        var warmTFacts = 0.0, warmTMatch = 0.0
         var lastPartialSaved = reused
-        func flushPartial() {
+        var lastPartialAt = CFAbsoluteTimeGetCurrent()
+        var partialSaves = 0
+        // 4.429：**存盘粒度按条数 + 按时间双闸。**
+        //
+        // 4.428 的现场：1432 条建到 480 条被拉闸，而增量落盘要等第 512 条 ——
+        // 一次都没存上，盘上空白，下一次开机从第一条重算，然后又被掐。
+        // 这就是「第一次开机那段等待」被锁死的闭环。
+        // 现在 128 条一次，且距上一次写盘超过 2 秒也补一次；真被掐断时 force 存。
+        func flushPartial(force: Bool = false) {
             guard masks.count > lastPartialSaved else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if !force, now - lastPartialAt < 2.0 { return }
             lastPartialSaved = masks.count
+            lastPartialAt = now
+            partialSaves += 1
+            Self.maskPartialSaves = partialSaves
             ZoneMaskDisk.saveAsync(masks: masks, ids: ids, catalogReady: catalogReady, verify: false)
         }
         for it in list {
             // 卡在预热里要知道走到第几条了：两万多条，卡在开头和卡在末尾是两种病
             warmIdx += 1
-            if warmIdx % 512 == 0 {
+            if warmIdx % 128 == 0 {
                 let el = Int(((CFAbsoluteTimeGetCurrent() - warmStart) * 1000).rounded())
                 NVStage.tick("预热·位图表 \(warmIdx)/\(list.count) · \(el)ms")
                 NVTrace.mark("warm-step", "\(warmIdx)/\(list.count) · \(el)ms · "
-                             + "facts \(Int(warmTFacts * 1000))ms · studio \(Int(warmTStudio * 1000))ms · "
-                             + "matches \(Int(warmTMatch * 1000))ms")
-                warmTFacts = 0; warmTStudio = 0; warmTMatch = 0
+                             + "facts \(Int(warmTFacts * 1000))ms · "
+                             + "matches \(Int(warmTMatch * 1000))ms · 中途存盘 \(partialSaves) 次")
+                warmTFacts = 0; warmTMatch = 0
             }
-            if warmIdx % 512 == 0, !warmIsCurrent(token) { flushPartial(); return }
+            if warmIdx % 128 == 0, !warmIsCurrent(token) { flushPartial(force: true); return }
+            // 4.429：**拉闸就存盘走人，不硬撑。**
+            //
+            // 这一轮建的是「开机第一件事」的表，主线程那边已经卡过界、闸门拉下来了，
+            // 继续在后台算下去只会把这一次启动的成果全丢掉（4.428 就是这样：建到 480 条、
+            // 一条没存）。现在把已经算好的落盘再退，下一次启动就能从这里接着算。
+            if warmIdx % 128 == 0, HeavyGuard.aborted {
+                flushPartial(force: true)
+                Self.saveStudioDisk(catalogReady: catalogReady)
+                NVTrace.mark("warm-pause", "拉闸：建到 \(warmIdx)/\(list.count) 条，已存盘 "
+                             + "(\(partialSaves) 次)，下一次启动从这里接着算")
+                return
+            }
             // 旧表已经算过的直接跳过（片单只多了几部的时候，这一步几乎整库都跳过）
             if reused > 0, masks[it.id] != nil { continue }
-            // 4.428：建表到底贵在哪一段，别再猜了 —— 每 512 条把三段耗时写进留痕。
+            // 4.428：建表到底贵在哪一段，别再猜了 —— 每 128 条把耗时写进留痕。
+            // 4.429：**`it.studio` 那一段删掉。** 它是为了计时加进来的，可 4.427 的结论是
+            // 建表一个字都不该碰官网总账：冷缓存下一条二三十毫秒，1432 条就是四十多秒,
+            // 建不完就存不上，闭环就在这儿。要问总账的是阶段二，不是这儿。
             let tA = CFAbsoluteTimeGetCurrent()
             _ = it.facts
             warmTFacts += CFAbsoluteTimeGetCurrent() - tA
-            let tB = CFAbsoluteTimeGetCurrent()
-            _ = it.studio
-            warmTStudio += CFAbsoluteTimeGetCurrent() - tB
             let tC = CFAbsoluteTimeGetCurrent()
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
@@ -865,11 +903,9 @@ struct VideoItem: Identifiable, Hashable {
             // 以前这段是满速死循环，两个核被它吃掉一个半，主线程画卡、响应点击只能饿着等。
             // 每 128 条睡 8 毫秒，整库多花不到两秒，换来的是界面全程能点能滑。
             if warmIdx % 128 == 0 { Thread.sleep(forTimeInterval: 0.008) }
-            if warmIdx % 512 == 0, !warmIsCurrent(token) { flushPartial(); return }
-            // 4.427：每 512 条把已经算出来的写进盘（4.428 从 4096 收紧到 512 ——
-            // 普通启动只活一两分钟，4096 的粒度在 1432 条这种库上一次都轮不到）。
+            // 4.429：每 128 条把已经算出来的写进盘（里面有 2 秒的节流，不会写太密）。
             // 写盘在后台队列上、不回读校验，不占这条线程。
-            if warmIdx % 512 == 0 { flushPartial() }
+            if warmIdx % 128 == 0 { flushPartial() }
         }
         Self.mergeMasks(fresh)
         Self.maskLock.lock()

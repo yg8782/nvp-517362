@@ -552,6 +552,13 @@ final class NVSelfCheck: ObservableObject {
         out += VideoItem.maskFromDisk
             ? "位图表：从磁盘读回（切区全程查表）\n"
             : "位图表：本轮重算（第一次装 / 片单变了）\n"
+        // 4.429：**这一行是给「第一次开机为什么还要等」定案用的。**
+        // 中午那两轮（4.428）：建到 480/1432 被拉闸，增量落盘要等第 512 条 ——
+        // 一次都没存上，盘上空白，下一次开机又从第一条重算，然后又被掐。
+        // 以后报告里「本次中途存 N 次」是 0，就说明这条闭环还没通；大于 0，就说明
+        // 下一次启动一定能从这里接着算。存盘结果（成功 / 失败原话）也写在后面。
+        out += "位图表落盘：本次中途存 \(VideoItem.maskPartialSaves) 次 · \(ZoneMaskDisk.lastSaveNote)"
+        out += " · 读盘：\(ZoneMaskDisk.lastLoadNote)\n"
         if !prep.isEmpty {
             out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
             // 4.374/424：把「等预热等了多久」说清楚。
