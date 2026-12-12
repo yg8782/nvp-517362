@@ -803,11 +803,12 @@ struct VideoItem: Identifiable, Hashable {
         // 下一次开机又从第一条算起，「第一次开机那段等待」就这么被锁死了。
         // 4.425 的模拟器现场：连开两次都卡在「表没建全」，盘上一张表都没有。
         let warmStart = CFAbsoluteTimeGetCurrent()
+        var warmTFacts = 0.0, warmTStudio = 0.0, warmTMatch = 0.0
         var lastPartialSaved = reused
         func flushPartial() {
             guard masks.count > lastPartialSaved else { return }
             lastPartialSaved = masks.count
-            ZoneMaskDisk.saveAsync(masks: masks, ids: ids, catalogReady: catalogReady)
+            ZoneMaskDisk.saveAsync(masks: masks, ids: ids, catalogReady: catalogReady, verify: false)
         }
         for it in list {
             // 卡在预热里要知道走到第几条了：两万多条，卡在开头和卡在末尾是两种病
@@ -815,11 +816,22 @@ struct VideoItem: Identifiable, Hashable {
             if warmIdx % 512 == 0 {
                 let el = Int(((CFAbsoluteTimeGetCurrent() - warmStart) * 1000).rounded())
                 NVStage.tick("预热·位图表 \(warmIdx)/\(list.count) · \(el)ms")
+                NVTrace.mark("warm-step", "\(warmIdx)/\(list.count) · \(el)ms · "
+                             + "facts \(Int(warmTFacts * 1000))ms · studio \(Int(warmTStudio * 1000))ms · "
+                             + "matches \(Int(warmTMatch * 1000))ms")
+                warmTFacts = 0; warmTStudio = 0; warmTMatch = 0
             }
             if warmIdx % 512 == 0, !warmIsCurrent(token) { flushPartial(); return }
             // 旧表已经算过的直接跳过（片单只多了几部的时候，这一步几乎整库都跳过）
             if reused > 0, masks[it.id] != nil { continue }
+            // 4.428：建表到底贵在哪一段，别再猜了 —— 每 512 条把三段耗时写进留痕。
+            let tA = CFAbsoluteTimeGetCurrent()
             _ = it.facts
+            warmTFacts += CFAbsoluteTimeGetCurrent() - tA
+            let tB = CFAbsoluteTimeGetCurrent()
+            _ = it.studio
+            warmTStudio += CFAbsoluteTimeGetCurrent() - tB
+            let tC = CFAbsoluteTimeGetCurrent()
             var m: UInt64 = 0
             for c in VaultCategory.allCases where c != .favorite {
                 // 4.424：**「欧美TVB」这一位也不能留空。**
@@ -842,6 +854,7 @@ struct VideoItem: Identifiable, Hashable {
             }
             // 中文合集永远不占欧美TVB那一位（4.396 的口径，跟着写进位表）
             if it.tags.contains(VideoItem.eutvbPackTag) { m &= ~VaultCategory.eutvb.bit }
+            warmTMatch += CFAbsoluteTimeGetCurrent() - tC
             masks[it.id] = m
             fresh[it.id] = m
             if fresh.count >= 1024 {
@@ -853,8 +866,10 @@ struct VideoItem: Identifiable, Hashable {
             // 每 128 条睡 8 毫秒，整库多花不到两秒，换来的是界面全程能点能滑。
             if warmIdx % 128 == 0 { Thread.sleep(forTimeInterval: 0.008) }
             if warmIdx % 512 == 0, !warmIsCurrent(token) { flushPartial(); return }
-            // 4.427：每 4096 条把已经算出来的写进盘。写盘在后台队列上，不占这条线程。
-            if warmIdx % 4096 == 0 { flushPartial() }
+            // 4.427：每 512 条把已经算出来的写进盘（4.428 从 4096 收紧到 512 ——
+            // 普通启动只活一两分钟，4096 的粒度在 1432 条这种库上一次都轮不到）。
+            // 写盘在后台队列上、不回读校验，不占这条线程。
+            if warmIdx % 512 == 0 { flushPartial() }
         }
         Self.mergeMasks(fresh)
         Self.maskLock.lock()

@@ -293,7 +293,11 @@ enum ZoneMaskDisk {
         lastSavedCount = 0
     }
 
-    static func save(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
+    /// `verify=false` 是给「建表途中每几百条增量存一次」用的：
+    /// 那种存法要的是「进度别丢」，不是「当场证明格式」—— 每次回读一遍等于把表解码两遍，
+    /// 两万多条上就是白烧几十秒。收尾那次仍旧走 `verify=true`。
+    static func save(masks: [String: UInt64], ids: [String], catalogReady: Bool,
+                     verify: Bool = true) {
         // 空表不写：这一轮还没算，写下去只会把好的那份盖掉。
         if masks.isEmpty { lastSaveNote = "这一轮没有可写的位"; return }
         // 不许用一张全 0 位的表盖掉盘上那份好的：片单拿到手但条目还没喂全时算出来的就是全 0。
@@ -325,6 +329,11 @@ enum ZoneMaskDisk {
             lastSaveNote = "两个位置都写不进去"
             return
         }
+        guard verify else {
+            lastSaveNote = "增量存了 \(masks.count) 行（未回读）"
+            lastSavedCount = masks.count
+            return
+        }
         // 写完立刻回读校验 —— 「存上了但读不回来」以前是隐形的，现在当场就能看见。
         if let back = readBinary(from: url, quiet: true), back.masks.count == masks.count, back.schema == schema {
             lastSaveNote = "已存 \(masks.count) 行（回读校验通过）"
@@ -335,9 +344,10 @@ enum ZoneMaskDisk {
     }
 
     /// 后台存一份 —— 两万多条的编码不便宜，别占着调用方的线程。
-    static func saveAsync(masks: [String: UInt64], ids: [String], catalogReady: Bool) {
+    static func saveAsync(masks: [String: UInt64], ids: [String], catalogReady: Bool,
+                          verify: Bool = true) {
         DispatchQueue.global(qos: .utility).async {
-            save(masks: masks, ids: ids, catalogReady: catalogReady)
+            save(masks: masks, ids: ids, catalogReady: catalogReady, verify: verify)
         }
     }
 

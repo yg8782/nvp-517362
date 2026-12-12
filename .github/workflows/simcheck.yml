@@ -231,7 +231,16 @@ jobs:
           UDID="${{ steps.sim.outputs.udid }}"
           APP=$(ls -d build/Build/Products/Release-iphonesimulator/*.app | head -1)
           echo "app: $APP"
-          xcrun simctl install "$UDID" "$APP"
+          # 4.428：**这一轮不许重装。**
+          # 实测（4.427 那份报告）：重装会换一个新的数据容器 —— 两次启动的 Documents
+          # 路径完全不同，上一轮落盘那份位图表和厂牌缓存全被扔掉。
+          # 于是「第二次开机快不快」这条**永远验不出来**，而它正是这一版要证明的事。
+          # 现在沿用上一轮装好的那份（数据也一并沿用），第二次启动才读得到盘上的缓存。
+          if xcrun simctl listapps "$UDID" 2>/dev/null | grep -q "com.nightvault.player"; then
+            echo "已经装过，沿用上一轮的数据容器（不重装）"
+          else
+            xcrun simctl install "$UDID" "$APP"
+          fi
           DATA=$(xcrun simctl get_app_container "$UDID" com.nightvault.player data 2>/dev/null || echo "")
           if [ -n "$DATA" ]; then
             mkdir -p "$DATA/Library/Caches"
