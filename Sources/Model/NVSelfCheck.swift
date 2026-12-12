@@ -25,6 +25,10 @@ final class NVSelfCheck: ObservableObject {
 
     private var tourDone = false
 
+    /// 压测会把厂牌缓存的「这次读 / 上次存」两句话改成「压测后已清空」，
+    /// 报告就再也没法回答「这一版到底读没读到盘上那份」。压测之前先抄一份。
+    private var diskNotesBeforeStress: (load: String, save: String)?
+
     private init() {}
 
     private var stalls: [NVStallHit] { NVStallWatcher.shared.stalls }
@@ -501,6 +505,7 @@ final class NVSelfCheck: ObservableObject {
         // ⚠️ 探针**不要停也不要重启**：`start()` 会把已记下的卡顿清空，
         // 前面十四个区量到的那些就全丢了。这里只记下标，跑完从这一格往后取。
         let stressBefore = NVStallWatcher.shared.stalls.count
+        diskNotesBeforeStress = (StudioDisk.lastLoadNote, StudioDisk.lastSaveNote)
         let stressLines = await runStress24k(store: store)
         stressLines.forEach { lines.append($0) }
         _ = stressBefore
@@ -610,7 +615,11 @@ final class NVSelfCheck: ObservableObject {
         out += "\n"
         out += "  官网总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪（欧美TVB 走兜底匹配）")\n"
         // 4.425：厂牌 / 场景解析也落盘了。第一次开机快不快，就看这两行。
-        out += "  厂牌缓存落盘：这次读 \(StudioDisk.lastLoadNote) · 上次存 \(StudioDisk.lastSaveNote)\n"
+        // 4.427：用压测**之前**抄下的那份 —— 压测收尾会把这两句改写成「压测后已清空」，
+        // 以前报告到这里就什么也答不上来了（4.425 的报告正是如此）。
+        let diskLoad = diskNotesBeforeStress?.load ?? StudioDisk.lastLoadNote
+        let diskSave = diskNotesBeforeStress?.save ?? StudioDisk.lastSaveNote
+        out += "  厂牌缓存落盘：这次读 \(diskLoad) · 上次存 \(diskSave)\n"
         // 4.425：这一行是「格式到底对不对」的当场结案 —— 不依赖预热有没有跑完。
         out += "  落盘往返自检：\(StudioDisk.selfTest())\n"
         out += "\n【取图】成功 \(img.hits) · 失败 \(img.misses)\(kinds.isEmpty ? "" : " · \(kinds)")\n"

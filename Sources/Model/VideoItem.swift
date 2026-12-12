@@ -364,6 +364,32 @@ struct VideoItem: Identifiable, Hashable {
         return weekly ? true : it.is4KQuality
     }
 
+    /// 建位图表时用的近似版：**一个字都不碰官网总账**。
+    ///
+    /// 4.427：4.424 为了「欧美TVB 区一开就有片」，让建表循环对每一条都调 `cheapEutvb`，
+    /// 而它里面那句 `it.studio` 在冷缓存下要走 `computeStudio` —— 认厂牌、分词、
+    /// 再拿片名去总账里比一场，一条二三十毫秒。1432 条就是四十多秒，
+    /// 两万四千条就是十几分钟：**建表永远跑不完 → 位图表永远存不到盘上 →
+    /// 下一次开机照样从头算**。用户说的「第一次开机那段等待」就是这么被锁死的。
+    ///
+    /// 现在这一段只看标签（纯字符串），精确结论仍由后台补丁 `requestEutvbPatch` 覆盖。
+    /// 代价只有一处：补丁没跑完之前，「欧美TVB」区里少了那批「没有欧美标签、
+    /// 只能靠片名认出厂牌」的片；补完就齐。比「开机卡十几分钟」划算得多。
+    static func cheapEutvbNoCatalog(_ it: VideoItem) -> Bool {
+        let pre = preFlag(it)
+        if pre.pack || pre.cn || pre.jp { return false }
+        if it.tags.contains(VideoItem.eutvbPackTag) { return false }
+        if it.tags.contains(VideoItem.kakaTag) || it.tags.contains(VideoItem.packTag) { return false }
+        if it.tags.contains("115·欧美") { return true }
+        let weekly = it.tags.contains(VideoItem.weeklyTag)
+        if weekly { return true }
+        if it.surelyNot4K { return false }
+        // 标签里认得出欧美厂牌（纯字符串解析，不问总账）
+        let tagHay = it.label + " " + it.tags.joined(separator: " ")
+        if case .some = MagnetParse.studioVerdict(tagHay) { return it.is4KQuality }
+        return false
+    }
+
     /// 「这条片名是不是日系 / 中文原盘 / 中文合集」——缓存起来。
     ///
     /// 以前 `inZone` 对每一条都现算 `ChineseNative.quick`（整串扫一遍、还 lowercased），
@@ -770,11 +796,27 @@ struct VideoItem: Identifiable, Hashable {
 
         var fresh: [String: UInt64] = [:]
         var warmIdx = 0
+        // 4.427：**算到哪儿就存到哪儿。**
+        //
+        // 以前只在整库跑完之后落盘。可用户那台机器两万多条、片单还隔几分钟重建一次，
+        // 预热经常跑到一半就被下一轮顶掉 —— 于是位图表一次都没存上，
+        // 下一次开机又从第一条算起，「第一次开机那段等待」就这么被锁死了。
+        // 4.425 的模拟器现场：连开两次都卡在「表没建全」，盘上一张表都没有。
+        let warmStart = CFAbsoluteTimeGetCurrent()
+        var lastPartialSaved = reused
+        func flushPartial() {
+            guard masks.count > lastPartialSaved else { return }
+            lastPartialSaved = masks.count
+            ZoneMaskDisk.saveAsync(masks: masks, ids: ids, catalogReady: catalogReady)
+        }
         for it in list {
             // 卡在预热里要知道走到第几条了：两万多条，卡在开头和卡在末尾是两种病
             warmIdx += 1
-            if warmIdx % 512 == 0 { NVStage.tick("预热·位图表 \(warmIdx)/\(list.count)") }
-            if warmIdx % 512 == 0, !warmIsCurrent(token) { return }
+            if warmIdx % 512 == 0 {
+                let el = Int(((CFAbsoluteTimeGetCurrent() - warmStart) * 1000).rounded())
+                NVStage.tick("预热·位图表 \(warmIdx)/\(list.count) · \(el)ms")
+            }
+            if warmIdx % 512 == 0, !warmIsCurrent(token) { flushPartial(); return }
             // 旧表已经算过的直接跳过（片单只多了几部的时候，这一步几乎整库都跳过）
             if reused > 0, masks[it.id] != nil { continue }
             _ = it.facts
@@ -791,7 +833,9 @@ struct VideoItem: Identifiable, Hashable {
                 // 全是字符串和字段判断，不碰官网总账）。精确结论仍由后台补丁覆盖，
                 // 覆盖前后这一区都有片，不会空。
                 if c == .eutvb {
-                    if Self.cheapEutvb(it) { m |= c.bit }
+                    // 4.427：这里绝不能调 `cheapEutvb`（它问 `it.studio`，冷缓存下一条二三十毫秒）。
+                    // 建表是「开机第一件事」，它跑不完，位图表就永远存不到盘上。
+                    if Self.cheapEutvbNoCatalog(it) { m |= c.bit }
                     continue
                 }
                 if c.matches(it, favorites: []) { m |= c.bit }
@@ -808,7 +852,9 @@ struct VideoItem: Identifiable, Hashable {
             // 以前这段是满速死循环，两个核被它吃掉一个半，主线程画卡、响应点击只能饿着等。
             // 每 128 条睡 8 毫秒，整库多花不到两秒，换来的是界面全程能点能滑。
             if warmIdx % 128 == 0 { Thread.sleep(forTimeInterval: 0.008) }
-            if warmIdx % 512 == 0, !warmIsCurrent(token) { return }
+            if warmIdx % 512 == 0, !warmIsCurrent(token) { flushPartial(); return }
+            // 4.427：每 4096 条把已经算出来的写进盘。写盘在后台队列上，不占这条线程。
+            if warmIdx % 4096 == 0 { flushPartial() }
         }
         Self.mergeMasks(fresh)
         Self.maskLock.lock()
