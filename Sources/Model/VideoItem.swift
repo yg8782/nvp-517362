@@ -470,7 +470,10 @@ struct VideoItem: Identifiable, Hashable {
         guard !add.isEmpty else { return }
         maskLock.lock()
         for (k, v) in add { maskCache[k] = v }
-        maskGen &+= 1
+        // 4.438：**这里刻意不抬版本号。** 建表是一块一块（每 160 条）写进来的，
+        // 每块都抬一次的话，界面会跟着每帧重排整库（两万多条），
+        // 建表那几十秒就变成「能点但一直抖」。中途那批由 `zoneFilledNote`
+        // （一秒最多一次）负责刷；整表装好 / 建完 / 补丁跑完这几处才抬版本。
         maskLock.unlock()
     }
 
@@ -841,6 +844,13 @@ struct VideoItem: Identifiable, Hashable {
                 reused = kept.count
                 // 复用的这部分立刻进表：两个分块之间用户切区，不该再去现算它们
                 Self.mergeMasks(kept)
+                // 4.438：盘上这 2 万多行已经能用了，界面现在就该按它铺一次 ——
+                // 用户那台机器片单 24745 条、盘上 24704 行，剩下 41 条要算几秒；
+                // 不在这里喊一声，整面墙要等到全部算完才出现。
+                Self.maskLock.lock()
+                Self.maskGen &+= 1
+                Self.maskLock.unlock()
+                Self.postWarmDone()
             }
             NVStage.tick("预热·增量 复用 \(reused)/\(list.count)")
         }
@@ -1221,6 +1231,12 @@ struct VideoItem: Identifiable, Hashable {
             Self.maskLock.unlock()
             guard !out.isEmpty else { return }
             ZoneMaskDisk.save(masks: out, ids: ids, catalogReady: catalogReady)
+            // 4.438：脏位补完，表的口径变了（这一条路上没有建表收尾），
+            // 界面得按新表重排一次，否则补好的那几位在界面上永远不生效。
+            Self.maskLock.lock()
+            Self.maskGen &+= 1
+            Self.maskLock.unlock()
+            Self.postWarmDone()
         }
     }
 
