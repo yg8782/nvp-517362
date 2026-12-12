@@ -381,6 +381,19 @@ struct VideoItem: Identifiable, Hashable {
     /// 现在这一段只看标签（纯字符串），精确结论仍由后台补丁 `requestEutvbPatch` 覆盖。
     /// 代价只有一处：补丁没跑完之前，「欧美TVB」区里少了那批「没有欧美标签、
     /// 只能靠片名认出厂牌」的片；补完就齐。比「开机卡十几分钟」划算得多。
+    /// 建表专用的「这条算不算欧美片」——**只看标签，不问厂牌、不碰总账**。
+    ///
+    /// 4.432：`.western` 的正式判定是 `tags.contains("欧美") || !studio.isEmpty`，
+    /// 不带欧美标的每条都要跑一遍 `computeStudio`；`.eu4k` 又算一遍。
+    /// 建表（每块 160 条）里这两下就是实打实的耗时，而这两个区界面上已经撤了、
+    /// 只喂分类计数 —— 用标签判足够，精确值留给切区时的现算。
+    static func quickWesternTag(_ it: VideoItem) -> Bool {
+        if it.tags.contains("欧美") || it.tags.contains("115·欧美") { return true }
+        let hay = it.label + " " + it.tags.joined(separator: " ")
+        if case .some = MagnetParse.studioVerdict(hay) { return true }
+        return false
+    }
+
     static func cheapEutvbNoCatalog(_ it: VideoItem) -> Bool {
         let pre = preFlag(it)
         if pre.pack || pre.cn || pre.jp { return false }
@@ -1451,6 +1464,22 @@ struct VideoItem: Identifiable, Hashable {
                             // `cheapEutvbNoCatalog`，这里漏了 —— 于是每条片照样问一次总账，
                             // 1432 条四十多秒、两万四千条十几分钟，建表永远跑不完。
                             if Self.cheapEutvbNoCatalog(it) { m |= c.bit }
+                            continue
+                        }
+                        // 4.432：**「是不是欧美片」也别在建表时问厂牌。**
+                        //
+                        // `.western` 是 `tags.contains("欧美") || !studio.isEmpty`，
+                        // 不带欧美标的每条都要跑一遍 `computeStudio`（认厂牌 + 分词 + 比对），
+                        // 这是 160 条要三秒的主因之一；`.eu4k` 又把它算一遍。
+                        // 这两个区界面上早就撤了（`RootView` 的专区列表里没有），只喂分类计数，
+                        // 所以这里只看标签就够：带「欧美」标 / 标签里认得出欧美厂牌的算。
+                        // 精确结论仍然由切区时的现算与后台补丁负责，不是这里。
+                        if c == .western {
+                            if Self.quickWesternTag(it) { m |= c.bit }
+                            continue
+                        }
+                        if c == .eu4k {
+                            if Self.quickWesternTag(it), it.is4KQuality { m |= c.bit }
                             continue
                         }
                         if c.matches(it, favorites: []) { m |= c.bit }

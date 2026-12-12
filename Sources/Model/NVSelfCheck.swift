@@ -31,6 +31,10 @@ final class NVSelfCheck: ObservableObject {
     /// 外加「这一轮建表途中存过几次」—— 那是「第一次开机为什么还要等」的唯一硬指标。
     private var diskNotesBeforeStress: (load: String, save: String,
                                        maskLoad: String, maskSave: String, maskSaves: Int)?
+    /// 4.432：压测收尾会把位图表复位（`stress-*` 那批不该留在盘上），
+    /// 汇总时再读 `maskStats` 就是 0 行 —— 报告于是判「位图表几乎空的」，
+    /// 而压测前它明明已经 1432/1432 建全。抄一份压测前的，判定才有意义。
+    private var maskBeforeStress: (rows: Int, nonZero: Int, finished: Bool, complete: Bool)?
 
     private init() {}
 
@@ -172,10 +176,20 @@ final class NVSelfCheck: ObservableObject {
             // 于是**每一轮**都差那么一两秒、报告里永远写「等满 45 秒还没备齐」，
             // 而位图表其实下一秒就全了 —— 这条红字把人往「预热有 bug」上带了好几版。
             // 现在：起等 45 秒，条数多就按比例放宽（最多 120 秒）。
-            let waitTicks = min(480, max(180, store.items.count / 8))
+            let waitTicks = min(480, max(180, store.items.count / 6))
+            // 4.432：**硬顶 120 秒，但在顶到之前只看「表还在不在长」。**
+            //
+            // 原来这一行写的是「判据是有没有在推进，不是秒表到没到」，可实现还是
+            // `while waited < waitTicks` —— 到点就收，表只差几十条也照判「没备齐」。
+            // 用户那台 1432 条的样本在模拟器上要 50 秒左右，基准窗口 45 秒，
+            // 于是每一轮都差那几秒、每份报告都顶着一条红字，把人往「预热有 bug」上带。
+            // 现在：基准窗口到了之后，只要最近 10 秒里表还在长，就继续等（最多 120 秒）；
+            // 真停了才收，那时写的「表停在 N 条」才是真的停。
+            let hardCap = 480
             var lastRows = 0
             var grewTicks = 0
-            while waited < waitTicks {
+            var stoppedAt = 0
+            while waited < hardCap {
                 if VideoItem.warmInFlight || VideoItem.warmStudiosRunning { sawWarm = true; idle = 0 }
                 // 4.377/427：判据从 `warmAllDone` 换成 `warmStudiosSettled`。
                 // 前者只有「阶段二正常跑完」才置 true；阶段二被顶掉 / 被拉闸就永远是 false，
@@ -183,7 +197,7 @@ final class NVSelfCheck: ObservableObject {
                 // 后者跑完、明确放弃都算有结论，报告这才说得准。
                 if VideoItem.maskComplete && VideoItem.warmStudiosSettled { break }
                 // 阶段一建全了、阶段二也不在跑、而且没人在建 —— 说明这一轮就这么结束了
-                // （没起来 / 被顶掉 / 被掐断），再等下去只是空耗 45 秒。留 3 秒容忍，
+                // （没起来 / 被顶掉 / 被掐断），再等下去只是空耗。留 3 秒容忍，
                 // 别把「下一拍才起来的预热」当成跑完了。
                 if VideoItem.maskComplete, !VideoItem.warmStudiosRunning, !VideoItem.warmInFlight {
                     idle += 1
@@ -197,16 +211,25 @@ final class NVSelfCheck: ObservableObject {
                         break
                     }
                 }
-                // 4.418：表还在长，就别判「停了」——判据是「有没有在推进」，不是「秒表到没到」。
+                // 4.418/432：表还在长，就别判「停了」——判据是「有没有在推进」，不是秒表。
                 let rowsNow = VideoItem.maskStats.rows
-                if rowsNow > lastRows { lastRows = rowsNow; grewTicks = waited }
+                if rowsNow > lastRows {
+                    lastRows = rowsNow
+                    grewTicks = waited
+                } else if waited >= waitTicks, waited - grewTicks > 40 {
+                    // 基准窗口已过，而且最近 10 秒表一条没长 —— 这才是真的停了
+                    stoppedAt = waited
+                    break
+                }
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 waited += 1
             }
-            if waited >= waitTicks {
-                let secs = Int(Double(waitTicks) * 0.25)
+            if stoppedAt > 0 || waited >= hardCap {
+                let secs = Int(Double(stoppedAt > 0 ? stoppedAt : hardCap) * 0.25)
                 let rows = VideoItem.maskStats.rows
-                if grewTicks >= waited - 8, rows > 0 {
+                if rows >= store.items.count, rows > 0 {
+                    waitNote = "表已建全（\(rows) 条，等了 \(secs) 秒）"
+                } else if grewTicks >= waited - 8, rows > 0 {
                     waitNote = "预热还在推进（\(rows)/\(store.items.count) 条，等满 \(secs) 秒）"
                 } else {
                     waitNote = "等满 \(secs) 秒还没备齐（表停在 \(rows)/\(store.items.count) 条）"
@@ -511,6 +534,8 @@ final class NVSelfCheck: ObservableObject {
         diskNotesBeforeStress = (StudioDisk.lastLoadNote, StudioDisk.lastSaveNote,
                                  ZoneMaskDisk.lastLoadNote, ZoneMaskDisk.lastSaveNote,
                                  VideoItem.maskPartialSaves)
+        let msBefore = VideoItem.maskStats
+        maskBeforeStress = (msBefore.rows, msBefore.nonZero, msBefore.finished, msBefore.complete)
         let stressLines = await runStress24k(store: store)
         stressLines.forEach { lines.append($0) }
         _ = stressBefore
@@ -587,7 +612,15 @@ final class NVSelfCheck: ObservableObject {
         }
         // 报告最上面先给结论：位图表建全没有、一区的耗时花在哪段、卡在哪个阶段。
         // 用户只发报告也要能定案，就不能让读报告的人再从二十行数字里自己推。
-        let mask = VideoItem.maskStats
+        //
+        // 4.432：**用压测前那份。** 压测收尾会把 `stress-*` 那批位图清掉、表复位，
+        // 汇总时再读就是 0 行 —— 报告于是写「位图表几乎空的（0/1432）」「没建全」，
+        // 而压测前它明明已经建全。三条红字里两条是这么来的。
+        let liveMask = VideoItem.maskStats
+        let mask = maskBeforeStress.map {
+            (rows: $0.rows, nonZero: $0.nonZero, finished: $0.finished, complete: $0.complete)
+        } ?? (rows: liveMask.rows, nonZero: liveMask.nonZero,
+              finished: liveMask.finished, complete: liveMask.complete)
         // 4.377/427：位图表是字典（一个 id 一条），片单是数组（同一个 id 可能出现两次）。
         // 「位图表 24776 / 主片单 24781」那种差 5 条，多半不是表漏了，是片单自己重了 5 条 ——
         // 拿数组条数当分母，报告就会永远说「差几条」。这里按唯一 id 算，重复的条数单独写出来。
