@@ -719,12 +719,19 @@ struct VideoItem: Identifiable, Hashable {
     /// `warmStudios` 去慢慢补 —— 它们在阶段一里，等于让「切区能不能查表」
     /// 这件事被几万次字符串+总账比对拖着。421 的「预热没跑完」就是这么来的。
     static func warmFacts(_ list: [VideoItem]) {
+        // 4.429：**建表这条链要有留痕。**
+        //
+        // 4.429 的报告里只写着「等预热 46 秒 · 表停在 0/1432」—— 建表到底没开始、
+        // 还是一开始就退了，从报告里一个字也看不出来（warm-step 一个都没打，
+        // 说明连 128 条的检查点都没到）。现在开始 / 读盘 / 退出 / 完成四处都记一句，
+        // 下一份报告一眼就能定案，不用再从二十行数字里反推。
+        NVTrace.mark("warm-start", "建表开始 · 片单 \(list.count) 条 · 总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪")")
         // 4.425：**建表之前先把厂牌 / 场景解析接回来。**
         //
         // 建位图表时 `.western` / `.eu4k` 都要问 `studio`，那一步要拿片名去官网总账
         // （3926 场）里比，一条二三十毫秒；冷缓存下两万多条就是几十秒
         // —— 这正是用户说的「第一次开机那段等待」。接回来以后全是查表。
-        Self.installStudioDisk()
+        Self.installStudioDisk(timeout: 2.0)
         // 先把在跑的那条分块预热作废，再自己建。
         // 421 报告里两条预热是同时在跑的（自检这条 + 开机那条），
         // 双核被占满，主线程切区只能排队等 CPU。
@@ -847,13 +854,27 @@ struct VideoItem: Identifiable, Hashable {
                              + "matches \(Int(warmTMatch * 1000))ms · 中途存盘 \(partialSaves) 次")
                 warmTFacts = 0; warmTMatch = 0
             }
-            if warmIdx % 128 == 0, !warmIsCurrent(token) { flushPartial(force: true); return }
+            // 4.429：**每 32 条查一次「要不要存」，而不是只在 128 的整数倍上查。**
+            //
+            // 上一版的坑：flushPartial 里有 2 秒节流，而它只在第 128/256/384 条被调用。
+            // 一轮建到 160 条就停下时，第 128 条那次正好没到 2 秒被跳过 ——
+            // 之后就再没有调用点了，一次都没存上（4.429 报告「本次中途存 0 次」就是这么来的）。
+            // 现在检查点密，时间到了就存，跟条数无关。
+            if warmIdx % 32 == 0 {
+                if !warmIsCurrent(token) {
+                    flushPartial(force: true)
+                    Self.saveStudioDisk(catalogReady: catalogReady)
+                    NVTrace.mark("warm-stop", "被新一轮预热顶掉 · 建到 \(warmIdx)/\(list.count) · 已存 \(partialSaves) 次")
+                    return
+                }
+                if CFAbsoluteTimeGetCurrent() - lastPartialAt >= 1.5 { flushPartial(force: true) }
+            }
             // 4.429：**拉闸就存盘走人，不硬撑。**
             //
             // 这一轮建的是「开机第一件事」的表，主线程那边已经卡过界、闸门拉下来了，
             // 继续在后台算下去只会把这一次启动的成果全丢掉（4.428 就是这样：建到 480 条、
             // 一条没存）。现在把已经算好的落盘再退，下一次启动就能从这里接着算。
-            if warmIdx % 128 == 0, HeavyGuard.aborted {
+            if warmIdx % 32 == 0, HeavyGuard.aborted {
                 flushPartial(force: true)
                 Self.saveStudioDisk(catalogReady: catalogReady)
                 NVTrace.mark("warm-pause", "拉闸：建到 \(warmIdx)/\(list.count) 条，已存盘 "
@@ -903,9 +924,7 @@ struct VideoItem: Identifiable, Hashable {
             // 以前这段是满速死循环，两个核被它吃掉一个半，主线程画卡、响应点击只能饿着等。
             // 每 128 条睡 8 毫秒，整库多花不到两秒，换来的是界面全程能点能滑。
             if warmIdx % 128 == 0 { Thread.sleep(forTimeInterval: 0.008) }
-            // 4.429：每 128 条把已经算出来的写进盘（里面有 2 秒的节流，不会写太密）。
-            // 写盘在后台队列上、不回读校验，不占这条线程。
-            if warmIdx % 128 == 0 { flushPartial() }
+            // 存盘由上面每 32 条的那个时间闸负责（4.429），这里不再重复触发。
         }
         Self.mergeMasks(fresh)
         Self.maskLock.lock()
@@ -915,6 +934,8 @@ struct VideoItem: Identifiable, Hashable {
         Self.maskComplete = true
         Self.warmFinished = true
         Self.factsWarmed = true
+        NVTrace.mark("warm-done", "建表跑完 \(list.count) 条 · 复用 \(reused) · 全程 "
+                     + "\(Int(((CFAbsoluteTimeGetCurrent() - warmStart) * 1000).rounded()))ms · 中途存 \(partialSaves) 次")
         // 4.425：跟分块那条一样，阶段一收尾先把厂牌缓存存一份（阶段二还会再存一次更全的）。
         Self.saveStudioDisk(catalogReady: catalogReady)
         // 落盘：下一次开机就不必再算这一遍。放后台，编码两万多条不该占预热这条线程。
@@ -1010,7 +1031,7 @@ struct VideoItem: Identifiable, Hashable {
         DispatchQueue.global(qos: .background).async {
             // 4.425：阶段二自己也接一次（幂等）——
             // 自检那条路径不经 `warmFactsInBackground`，先到的那个负责把盘上的结论读回来。
-            Self.installStudioDisk()
+            Self.installStudioDisk(timeout: 20)
             // 4.377/427：所有出口都要落一个「结论」，不然自检永远等不到那位旗子。
             var stop = ""
             /// 4.425：这一轮真的解析了多少条。为 0 说明盘上那份已经是最新的，别重写。
@@ -1250,7 +1271,7 @@ struct VideoItem: Identifiable, Hashable {
             // 位图表里 `.western` / `.eu4k` 两位都要问 `studio`，冷缓存下一条要跑
             // 官网总账比对（二三十毫秒）；盘上有上一轮的结论时，这一步就只剩查字典。
             // 读盘几百毫秒，在后台，界面不受影响。
-            Self.installStudioDisk()
+            Self.installStudioDisk(timeout: 2.0)
 
             // 4.375/425：磁盘上有一张「片单一个字都没变」的表，就别再算一遍。
             // 读回来 maskComplete 立刻成立，切区从开机第一秒就是查表 ——
@@ -1356,6 +1377,7 @@ struct VideoItem: Identifiable, Hashable {
                 // 现在只有「这一轮被新一轮顶掉」才退出；GC 压力靠 .background + 每块歇
                 // 一口气来控制，不再整段自杀。
                 if !Self.warmIsCurrent(token) { superseded = true; break }
+                let blockAt = CFAbsoluteTimeGetCurrent()
                 let end = min(i + chunk, list.count)
                 var part: [String: UInt64] = [:]
                 part.reserveCapacity(end - i)
@@ -1369,7 +1391,11 @@ struct VideoItem: Identifiable, Hashable {
                         // 4.424：这一位不再留空，写「便宜近似」（见 `warmFacts` 里同一处的说明）。
                         // 精确结论由后台补丁覆盖；覆盖之前这一区也得有片，不能是 0。
                         if c == .eutvb {
-                            if Self.cheapEutvb(it) { m |= c.bit }
+                            // 4.429：**这条路径才是真在跑的那条**（开机走的 `warmFactsInBackground`，
+                            // 每块 160 条）。4.427 只把同步版 `warmFacts` 换成了不碰总账的
+                            // `cheapEutvbNoCatalog`，这里漏了 —— 于是每条片照样问一次总账，
+                            // 1432 条四十多秒、两万四千条十几分钟，建表永远跑不完。
+                            if Self.cheapEutvbNoCatalog(it) { m |= c.bit }
                             continue
                         }
                         if c.matches(it, favorites: []) { m |= c.bit }
@@ -1391,13 +1417,19 @@ struct VideoItem: Identifiable, Hashable {
                 if !stillCurrent { return }
                 i = end
                 // 4.415：定期落一份，别等整库跑完 —— 中途被收掉也能续。
-                if i % (chunk * 4) == 0 {
+                // 4.429：**每块都存**（原来攒到 640 条一次）。1432 条的库一辈子到不了 640
+                // 的第 4 倍，报告里就成了「中途存 0 次」；存不下来，下一次开机必然从零重来。
+                if i % chunk == 0 {
                     // 4.416：这一轮没算「欧美TVB」那一位，落盘时一律记成「总账没就绪」，
                     // 否则下次开机读回来会被当成齐的，那一区永远空着。
                     Self.savePartial(list, catalogReady: false)
                 }
                 // 后台跑到哪了：卡顿探针醒来时报告里能写出「此时后台：预热·位图表 12000/24745」
                 NVStage.background("预热·位图表 \(i)/\(list.count)")
+                // 4.429：每块记一行 —— 「一块多久 × 几块 = 第一次开机要等多久」，
+                // 这个账以后在报告里直接能算，不用再猜是哪一段慢。
+                NVTrace.mark("warm-block", "\(i)/\(list.count) · 本块 \(Int(((CFAbsoluteTimeGetCurrent() - blockAt) * 1000).rounded()))ms"
+                             + " · 内存里已 \(Self.maskSnapshot().count) 行")
                 if i < list.count {
                     Thread.sleep(forTimeInterval: HeavyGuard.aborted ? 0.2 : 0.045)
                 }
@@ -1658,15 +1690,29 @@ struct VideoItem: Identifiable, Hashable {
     ///
     /// 读盘放在调用方那条后台线程上（几百毫秒），主线程不参与。
     @discardableResult
-    static func installStudioDisk() -> Int {
+    static func installStudioDisk(timeout: TimeInterval = 0) -> Int {
         // 只有一个线程读盘注入，其余线程在这里等它做完 —— 不能「看别人在装就自己先跑」：
         // 那时候缓存是空的，建表又回到一条二三十毫秒的老路上，而且两个线程同时改
         // `studiosDoneIDs` 会真的把内存写坏。
+        //
+        // 4.429：**加超时。**
+        //
+        // 4.429 的模拟器现场：两次启动都「等预热 46 秒、位图表 0/1432」——
+        // 建表一条都没算出来，连 128 条的检查点都没到。查下来这条路是同步调用，
+        // 而它在这儿 `while true` 死等另一个线程读完盘。只要那边慢一点（模拟器上读几 MB、
+        // 真机上存储更慢），建表就整段卡在这里，界面就一直走「逐条现算」。
+        // 现在最多等 `timeout` 秒：等不到就先按缓存为空往下建（慢一点也能推进），
+        // 不当场把整轮预热一起拖死。
+        let began = CFAbsoluteTimeGetCurrent()
         while true {
             studioDiskLock.lock()
             if studioDiskInstalled { studioDiskLock.unlock(); return 0 }
             if !studioDiskBusy { studioDiskBusy = true; studioDiskLock.unlock(); break }
             studioDiskLock.unlock()
+            if timeout > 0, CFAbsoluteTimeGetCurrent() - began >= timeout {
+                NVTrace.mark("studio-disk-wait", "等读盘超时 \(String(format: "%.1f", timeout))s，先按空缓存建表")
+                return 0
+            }
             Thread.sleep(forTimeInterval: 0.02)
         }
         defer {
@@ -1865,7 +1911,14 @@ struct VideoItem: Identifiable, Hashable {
     /// 还有一堆按「厂牌 + 日期」命名的散片）没有番号也没有厂牌标签，
     /// 由扫网盘那一步打上「欧美」标，这里一并收进来，欧美区才装得全。
     var isWesternContent: Bool {
-        !studio.isEmpty || tags.contains("欧美")
+        // 4.429：**先看标签，再问 `studio`。**
+        //
+        // 以前写成 `!studio.isEmpty || tags.contains("欧美")` —— 顺序反了：`||` 从左往右算，
+        // 每条片（哪怕是国产、日系）都先把 `studio` 跑一遍，才开始看那个现成的标签。
+        // 而 115 扫盘时给欧美片打的那一版标，本来就已经能回答这个问题。
+        // 现在带「欧美」标的直接返回，一条二三十毫秒的总账比对全省下；
+        // 不带的才往下问，而日系片在 `computeStudio` 第一行就短路（`looksJapanese`）。
+        tags.contains("欧美") || !studio.isEmpty
     }
 
     /// 分类副标题，跟网页主屏卡片下面那行一样

@@ -27,7 +27,10 @@ final class NVSelfCheck: ObservableObject {
 
     /// 压测会把厂牌缓存的「这次读 / 上次存」两句话改成「压测后已清空」，
     /// 报告就再也没法回答「这一版到底读没读到盘上那份」。压测之前先抄一份。
-    private var diskNotesBeforeStress: (load: String, save: String)?
+    /// 4.429：位图表那两句话也一起抄（压测收尾同样会把它改写成「压测后已清空」），
+    /// 外加「这一轮建表途中存过几次」—— 那是「第一次开机为什么还要等」的唯一硬指标。
+    private var diskNotesBeforeStress: (load: String, save: String,
+                                       maskLoad: String, maskSave: String, maskSaves: Int)?
 
     private init() {}
 
@@ -505,7 +508,9 @@ final class NVSelfCheck: ObservableObject {
         // ⚠️ 探针**不要停也不要重启**：`start()` 会把已记下的卡顿清空，
         // 前面十四个区量到的那些就全丢了。这里只记下标，跑完从这一格往后取。
         let stressBefore = NVStallWatcher.shared.stalls.count
-        diskNotesBeforeStress = (StudioDisk.lastLoadNote, StudioDisk.lastSaveNote)
+        diskNotesBeforeStress = (StudioDisk.lastLoadNote, StudioDisk.lastSaveNote,
+                                 ZoneMaskDisk.lastLoadNote, ZoneMaskDisk.lastSaveNote,
+                                 VideoItem.maskPartialSaves)
         let stressLines = await runStress24k(store: store)
         stressLines.forEach { lines.append($0) }
         _ = stressBefore
@@ -557,8 +562,10 @@ final class NVSelfCheck: ObservableObject {
         // 一次都没存上，盘上空白，下一次开机又从第一条重算，然后又被掐。
         // 以后报告里「本次中途存 N 次」是 0，就说明这条闭环还没通；大于 0，就说明
         // 下一次启动一定能从这里接着算。存盘结果（成功 / 失败原话）也写在后面。
-        out += "位图表落盘：本次中途存 \(VideoItem.maskPartialSaves) 次 · \(ZoneMaskDisk.lastSaveNote)"
-        out += " · 读盘：\(ZoneMaskDisk.lastLoadNote)\n"
+        let maskSaves = diskNotesBeforeStress?.maskSaves ?? VideoItem.maskPartialSaves
+        let maskSave = diskNotesBeforeStress?.maskSave ?? ZoneMaskDisk.lastSaveNote
+        let maskLoad = diskNotesBeforeStress?.maskLoad ?? ZoneMaskDisk.lastLoadNote
+        out += "位图表落盘：本次中途存 \(maskSaves) 次 · 上次存 \(maskSave) · 这次读 \(maskLoad)\n"
         if !prep.isEmpty {
             out += "\n【准备阶段】" + prep.map { "\($0.0) \($0.1)ms" }.joined(separator: " · ") + "\n"
             // 4.374/424：把「等预热等了多久」说清楚。
