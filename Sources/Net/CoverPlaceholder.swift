@@ -14,6 +14,61 @@ enum CoverPlaceholder {
     /// 卡片尺寸跟站点那批封面一致（2:3），客户端存盘时还会再缩一次
     static let size = CGSize(width: 480, height: 720)
 
+    // MARK: - 认出别家画的占位图
+
+    /// 片商官网 / 图床在「图还没印出来」时回的那张图 —— 认出来，别当封面用。
+    ///
+    /// 4.434：用户那屏 LTXDA 合集整片是「灰色圆角方框 + 白色文档图标 + NOW PRINTING」。
+    /// 那不是我们画的卡（我们的是暗黑金底），是 DMM 的占位图，800×538、十五 KB、
+    /// 平均亮度 182、**整张零饱和度**，从两条路进来的：
+    ///   1. 补图脚本只看「宽 ≥ 640」就收，把它当官图存进了包里；
+    ///   2. 装图时 `isBlank` 白底判据要求 mean > 218，它 182 —— 漏过去了，
+    ///      还进了本机官图库，优先级最高，把真封面全压住了。
+    ///
+    /// 判据只认这种「灰白 + 一点颜色都没有」的板子：真海报再素也有脸色、唇色、
+    /// 字幕框，16×16 采样下来饱和度不会低到 0.02 以下。全库 3601 张实测只命中那 13 张，
+    /// 最接近的一张（白底棚拍）是 0.039，离阈值还远，不会误伤。
+    static func isStubSheet(_ img: UIImage) -> Bool {
+        guard let cg = img.cgImage, let buf = sample16(cg) else { return false }
+        var lo = 255, hi = 0, sum = 0, bright = 0, total = 0
+        var satSum = 0.0
+        for i in stride(from: 0, to: buf.count, by: 4) {
+            let r = Int(buf[i]), g = Int(buf[i + 1]), b = Int(buf[i + 2])
+            let l = (r * 3 + g * 6 + b) / 10
+            lo = min(lo, l); hi = max(hi, l)
+            sum += l
+            if l > 90 { bright += 1 }
+            let mx = max(r, max(g, b)), mn = min(r, min(g, b))
+            satSum += mx > 0 ? Double(mx - mn) / Double(mx) : 0
+            total += 1
+        }
+        guard total > 0 else { return false }
+        let mean = Double(sum) / Double(total)
+        let brightRatio = Double(bright) / Double(total)
+        let meanSat = satSum / Double(total)
+        // 整张一个颜色的（纯黑块/纯白块）交给调用方原来的判据，这里只认灰白板
+        if hi - lo < 12 { return false }
+        return meanSat < 0.02 && brightRatio > 0.9 && mean > 165
+    }
+
+    /// 缩到 16×16 的 RGBA 缓冲，采样用
+    static func sample16(_ cg: CGImage) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: 16 * 16 * 4)
+        var ok = false
+        buf.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress,
+                                      width: 16, height: 16,
+                                      bitsPerComponent: 8, bytesPerRow: 64,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return }
+            ctx.interpolationQuality = .low
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+            ok = true
+        }
+        return ok ? buf : nil
+    }
+
     /// 一条片子的占位卡。studio / sceneTitle / date 都从片名里就地拆。
     static func card(title: String, studioHint: String = "", dateHint: String = "") -> UIImage {
         let studio = name(from: studioHint.isEmpty ? title : studioHint + " " + title)

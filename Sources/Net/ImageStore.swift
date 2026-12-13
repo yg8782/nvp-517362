@@ -314,6 +314,12 @@ final class ImageStore {
         return img
     }
 
+    /// 盘上这份缓存扔掉（占位图专用）
+    private func dropDisk(_ url: URL) {
+        let file = dir.appendingPathComponent(hashKey(url.absoluteString) + ".img")
+        try? FileManager.default.removeItem(at: file)
+    }
+
     /// 内存缓存按「地址 + 尺寸档」分开存：同一张图，卡片要的是 560px 的小份，
     /// 详情页要的是原图，两者不能互相顶掉（否则进详情页拿到一张糊图）。
     private static func memoryKey(_ url: URL, maxPixel: Int, jacketCrop: Bool = false) -> String {
@@ -424,7 +430,11 @@ final class ImageStore {
             Self.busy(1)
             let img: UIImage? = await Task.detached(priority: .utility) { () -> UIImage? in
                 guard let data = try? Data(contentsOf: url),
-                      let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop) else {
+                      let img = Self.decoded(data, maxPixel: maxPixel, jacketCrop: jacketCrop),
+                      // 4.434：本机这份也可能是「NOW PRINTING」那张占位图（随包封面被
+                      // 补图脚本存错过，官图库里也存过）。判出来就当没有，卡片走占位卡，
+                      // 别再让一张假封面顶在格子里。
+                      !CoverPlaceholder.isStubSheet(img) else {
                     return nil
                 }
                 Self.shared.memory.setObject(img, forKey: key as NSString, cost: Self.cost(of: img))
@@ -450,7 +460,12 @@ final class ImageStore {
             }
             // 磁盘缓存也放后台读：先看盘上那份，没有再走网络
             if let onDisk = self.cached(url, maxPixel: maxPixel, jacketCrop: jacketCrop) {
-                return onDisk
+                if !CoverPlaceholder.isStubSheet(onDisk) { return onDisk }
+                // 4.434：老版本把这版占位图当封面存进过盘，一直命中、一直显示。
+                // 撞上就删掉那份缓存，接着往下重新取。
+                self.dropDisk(url)
+                self.memory.removeObject(
+                    forKey: Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop) as NSString)
             }
             await self.gate.acquire()
             let got = await self.fetch(url, maxPixel: maxPixel, jacketCrop: jacketCrop)
@@ -458,6 +473,13 @@ final class ImageStore {
             guard let (data, img) = got else {
                 // 4.403：镜像站上没有这个番号（回的是首页 HTML），这一张就别再指着它了。
                 // 记一笔，上层下回直接走 115 自己的画面，不再拿别的站的线路硬顶。
+                CoverMirror.markMiss(url: url)
+                return nil
+            }
+            // 4.434：这张是「图还没印出来」的灰板（官网/图床缺图时回的那张），
+            // 不是封面。不显示、不入缓存，顺便把这个地址记成废的 ——
+            // 不然每划过一次就再拉一次，白白等一轮超时。
+            if CoverPlaceholder.isStubSheet(img) {
                 CoverMirror.markMiss(url: url)
                 return nil
             }

@@ -11,6 +11,38 @@
 import json, os, re, sys, subprocess
 from concurrent.futures import ThreadPoolExecutor
 
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+
+def stub_sheet(path):
+    """是不是「图还没印出来」那张占位图。
+
+    4.434：以前这里只卡宽度 < 640，结果 DMM 那版 800×538 的灰板
+    （灰底 + 白纸图标 + NOW PRINTING，十五 KB）尺寸完全合格，被当成官图
+    收进了随包封面 —— 用户那屏 LTXDA 整片 NOW PRINTING 就是这 13 张。
+    现在按内容判：整张一点颜色都没有（饱和度 ≈ 0）且又灰又亮 = 没有这张图。
+    """
+    if Image is None:
+        return False
+    try:
+        im = Image.open(path).convert("RGB")
+    except Exception:
+        return True
+    if im.size[0] < 640:
+        return True
+    im = im.resize((16, 16))
+    px = list(im.getdata())
+    sat = sum((max(q) - min(q)) / (max(q) or 1) for q in px) / len(px)
+    ls = [(r * 3 + g * 6 + b) / 10 for r, g, b in px]
+    bright = sum(1 for l in ls if l > 90) / len(ls)
+    mean = sum(ls) / len(ls)
+    if sat < 0.02 and bright > 0.9 and mean > 165:
+        return True
+    return False
+
 LIVE = sys.argv[1] if len(sys.argv) > 1 else "/var/deepbot/sessions/727390837/ws/nightvault-live"
 PAR = int(sys.argv[2]) if len(sys.argv) > 2 else 8
 OUT = os.path.join(LIVE, "jp")
@@ -90,8 +122,9 @@ def work(job):
         except Exception:
             os.unlink(tmp)
             continue
-        # 占位图是 90×122 那种小方块，宽度不够就是没有这张
-        if w < 640:
+        # 占位图有两种：90×122 的小方块（宽度不够），
+        # 和 800×538 的灰板（尺寸合格、内容是 NOW PRINTING）。两种都要扔。
+        if w < 640 or stub_sheet(tmp):
             os.unlink(tmp)
             continue
         os.replace(tmp, big)

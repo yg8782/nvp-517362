@@ -478,6 +478,14 @@ final class CoverStore: ObservableObject {
             if fresh > 0 { newPicked += fresh }
         }
 
+        // 4.434：装上新版就立刻清一次本机库里的「NOW PRINTING」占位图，别等明天。
+        // 老版本存进去的那些优先级最高，光靠"新的一天"那一轮，用户装完当晚还是整片假封面。
+        let stubKey = "cover.stubPurge.4434"
+        if !UserDefaults.standard.bool(forKey: stubKey) {
+            UserDefaults.standard.set(true, forKey: stubKey)
+            purgeWhitePosters(list)
+        }
+
         let now = Date().timeIntervalSince1970
         let lastDaily = UserDefaults.standard.double(forKey: sweepKey)
         let lastFull = UserDefaults.standard.double(forKey: fullKey)
@@ -516,7 +524,9 @@ final class CoverStore: ObservableObject {
             guard !k.isEmpty, let name = hits[k] else { continue }
             let u = dir.appendingPathComponent(name)
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: u.path),
-                  let size = attrs[.size] as? Int, size > 2000, size < 60000,
+                  // 4.434：60KB 那份门槛放过了一批 800×538 的灰板（裁完二十来 KB 才存进来），
+                  // 现在按内容判，尺寸门槛只是省读盘：真官图基本都在 100KB 以上。
+                  let size = attrs[.size] as? Int, size > 2000, size < 80000,
                   let d = try? Data(contentsOf: u),
                   let img = UIImage(data: d),
                   CoverNet.isBlank(img) else { continue }
@@ -524,7 +534,12 @@ final class CoverStore: ObservableObject {
             n += 1
             if n >= 300 { break }
         }
-        if n > 0 { bumpRev() }
+        if n > 0 {
+            // 记一笔给自检报告看：这一轮清掉了几张假封面
+            let got = UserDefaults.standard.integer(forKey: "cover.stubPurged")
+            UserDefaults.standard.set(got + n, forKey: "cover.stubPurged")
+            bumpRev()
+        }
     }
 
     /// 手动「补全所有缺封面」：把失败冷却也一起清掉，整批从头再试一遍
@@ -1920,6 +1935,9 @@ private enum CoverNet {
         // 它是张正经 JPEG、尺寸也够，只是根本不是封面 —— 4.355 起当「没有」处理，
         // 否则一片白板会长期占住那一格，看着就像加载失败。
         if mean > 218, brightRatio > 0.80 { return true }
+        // 4.434：同一个占位图还有一版 800×538 的（灰底 + 白纸图标 + NOW PRINTING），
+        // 平均亮度只有 182，上面那条 218 拦不住 —— 用户那屏整片 "NOW PRINTING" 就是它。
+        if CoverPlaceholder.isStubSheet(img) { return true }
         return false
     }
 

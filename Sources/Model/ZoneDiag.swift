@@ -320,6 +320,12 @@ enum ZoneDiag {
                        + " · 真没有（会显示占位）\(westernNoURL.count) 部"
                        + "（扫了本区 \(scanned) 部）")
         }
+        // 4.434：本机库里存过的「NOW PRINTING」假封面，这次升级清掉了多少张。
+        // 不清的话它们优先级最高，压着随包真图，用户看到的还是整片灰板。
+        let stubPurged = UserDefaults.standard.integer(forKey: "cover.stubPurged")
+        if stubPurged > 0 {
+            out.append("封面：已清掉本机库里的「NOW PRINTING」占位图 \(stubPurged) 张（这些格会重新取真图）")
+        }
         if !noCode.isEmpty || !noBundle.isEmpty || !noURL.isEmpty || westernNo.isEmpty {
             out.append("封面（日系）：番号没认出来 \(noCode.count) 部 · 随包有图 \(bundleHit) 部"
                        + " · 随包缺 \(noBundle.count) 部 · 两样都没有（会显示占位）\(noURL.count) 部"
