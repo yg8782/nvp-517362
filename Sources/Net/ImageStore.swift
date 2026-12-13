@@ -406,7 +406,50 @@ final class ImageStore {
         return raw
     }
 
+    /// 已经确认是「NOW PRINTING」占位图的地址（4.434）。
+    ///
+    /// 为什么要留名单：那批片子官网上根本没有图，每划过一次卡片就去问一次，
+    /// 一次挂到七秒超时才放手 —— 一屏十二张卡就是十二个白等。
+    /// 认出来记一笔，下回连问都不问。
+    private static let stubURLKey = "nv.stuburl.4434"
+    private static let stubLock = NSLock()
+    /// 内存里那份。卡片是在主线程问进来的，每张都读一次 UserDefaults 再造集合
+    /// 就是一屏七十次磁盘读 —— 这里只在第一次装进来，之后纯内存命中。
+    private static var stubCache: Set<String>?
+
+    private static var stubURLs: Set<String> {
+        get {
+            stubLock.lock()
+            defer { stubLock.unlock() }
+            if let c = stubCache { return c }
+            let s = Set(UserDefaults.standard.stringArray(forKey: stubURLKey) ?? [])
+            stubCache = s
+            return s
+        }
+        set {
+            var v = newValue
+            if v.count > 3000 { v = Set(Array(v).suffix(2000)) }
+            stubLock.lock()
+            stubCache = v
+            stubLock.unlock()
+            UserDefaults.standard.set(Array(v), forKey: stubURLKey)
+        }
+    }
+
+    private static func isStubURL(_ url: URL) -> Bool {
+        stubURLs.contains(url.absoluteString)
+    }
+
+    private static func rememberStubURL(_ url: URL) {
+        var s = stubURLs
+        guard !s.contains(url.absoluteString) else { return }
+        s.insert(url.absoluteString)
+        stubURLs = s
+    }
+
     func image(url: URL, maxPixel: Int = 0, jacketCrop: Bool = false) async -> UIImage? {
+        // 认过的占位图地址，不必再问一次（本地图不走这条）
+        if !url.isFileURL, Self.isStubURL(url) { return nil }
         // 4.329/378：这里以前调的是 `cached`（含读盘 + 解码）。
         // 卡片是从主线程 await 进来的，函数体前半段就在主线程上跑 ——
         // 等于每张卡都先在主线程解一次盘上的缓存图。现在前半段只查内存，
@@ -464,6 +507,7 @@ final class ImageStore {
                 // 4.434：老版本把这版占位图当封面存进过盘，一直命中、一直显示。
                 // 撞上就删掉那份缓存，接着往下重新取。
                 self.dropDisk(url)
+                Self.rememberStubURL(url)
                 self.memory.removeObject(
                     forKey: Self.memoryKey(url, maxPixel: maxPixel, jacketCrop: jacketCrop) as NSString)
             }
@@ -481,6 +525,7 @@ final class ImageStore {
             // 不然每划过一次就再拉一次，白白等一轮超时。
             if CoverPlaceholder.isStubSheet(img) {
                 CoverMirror.markMiss(url: url)
+                Self.rememberStubURL(url)
                 return nil
             }
             self.memory.setObject(img, forKey: key as NSString, cost: Self.cost(of: img))
