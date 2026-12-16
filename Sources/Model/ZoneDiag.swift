@@ -165,6 +165,14 @@ enum ZoneDiag {
 
         out.append("周更目录：\(weeklyNote.isEmpty ? "这一轮还没扫过" : weeklyNote)")
 
+        // 4.437：**扫盘进度这一行放最前面看。**
+        // 「新片进不了区」最先要确认的就是：那个目录这一轮到底扫没扫到。
+        // 没扫到就没进片单，后面筛选、位表、缓存全都不用查。
+        let scanLast = CloudLibrary.scanLastResult
+        let pending = CloudLibrary.scanPending
+        out.append("扫盘进度：\(scanLast.isEmpty ? "还没跑完过一轮" : scanLast)"
+                   + (pending.isEmpty ? "" : " · 待扫 \(pending.count) 个目录"))
+
         // 逐条过一遍：查表结论（界面就是这么筛的）和现判结论（规则本身）分开数。
         //
         // 4.416：**现判改成抽样。**

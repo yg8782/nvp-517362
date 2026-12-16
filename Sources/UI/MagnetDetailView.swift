@@ -242,8 +242,11 @@ private struct MLShotViewer: View {
     var body: some View {
         VStack(spacing: 7) {
             ZStack(alignment: .topTrailing) {
-                MLRemoteImage(url: MagnetLibrary.imageURL(id: item.id, index: shot),
-                              maxPixel: 1200, fill: true)
+                MLRemoteImage(url: shot == 0
+                                ? item.coverURL
+                                : MagnetLibrary.imageURL(id: item.id, index: shot),
+                              maxPixel: 1200, fill: true,
+                              alts: shot == 0 ? Array(item.coverCandidates.dropFirst()) : [])
                     .frame(height: shotH)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color(white: 0.1)))
                     .clipShape(RoundedRectangle(cornerRadius: 10))

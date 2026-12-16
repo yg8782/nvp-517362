@@ -69,7 +69,36 @@ struct MagnetItem: Identifiable, Hashable {
         return String(parts[1].prefix(5))
     }
 
-    var coverURL: URL? { MagnetLibrary.imageURL(id: id, index: 0) }
+    /// 站上那份图（由后台每天抓帖时一并存下来）
+    var siteCoverURL: URL? { MagnetLibrary.imageURL(id: id, index: 0) }
+
+    /// 卡片封面。
+    ///
+    /// 4.437：**站上没有这一帖的图时，别再硬请求那张不存在的图。**
+    /// 本机自己抓的当天新帖 `imgN == 0`（站上那份 json 是机房抓的，抓不动这家站），
+    /// 可封面照样去请求 `<id>_0.webp`；那台站对不存在的路径回的是首页 HTML（状态 200），
+    /// 解不出图 → 卡片永远灰底占位。用户说的「每日更新的片子封面不显示」就是这一条，
+    /// 跟图在不在、网络通不通都没关系。
+    /// 现在：站上有图就用站上的；没有就退回帖子里那张原图。
+    var coverURL: URL? {
+        if imgN > 0 { return siteCoverURL }
+        if let u = URL(string: fallback),
+           fallback.lowercased().hasPrefix("http") { return u }
+        return siteCoverURL
+    }
+
+    /// 取图顺序：站上图 → 原帖图床 → 自家按番号铺的那张。
+    /// 站上偶尔有图没生成、缓存里是脏的那一份（那台站会把首页 HTML 当图回），
+    /// 所以第一张拿不到时还要有得换，不能直接摆占位。
+    var coverCandidates: [URL] {
+        var out: [URL] = []
+        if imgN > 0, let u = siteCoverURL { out.append(u) }
+        if fallback.lowercased().hasPrefix("http"), let u = URL(string: fallback) { out.append(u) }
+        if !num.isEmpty { out += MagnetLibrary.codeCoverURLs(code: num) }
+        if let u = siteCoverURL { out.append(u) }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.absoluteString).inserted }
+    }
 
     init?(json: [String: Any]) {
         func s(_ k: String) -> String {
@@ -147,6 +176,30 @@ final class MagnetLibrary: ObservableObject {
     nonisolated static func imageURL(id: String, index: Int) -> URL? {
         guard !id.isEmpty else { return nil }
         return URL(string: "\(site)/img/\(id)_\(index).webp?v=\(imageRev)")
+    }
+
+    /// 按番号去自家站上那张铺好的官方图（服务端把站内已有的海报按 `<番号>_s.jpg`
+    /// 又铺了一份，一个地址就命中）。
+    ///
+    /// 为什么磁力库要用它：本机今天现抓的新帖，站上既没有 `<id>_0.webp`、
+    /// 帖子里也可能一张图都没有，这时候只剩这条能拿到封面。
+    nonisolated static func codeCoverURLs(code: String) -> [URL] {
+        let c = code.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard c.count >= 3,
+              c.allSatisfy({ ($0.isLetter && $0.isASCII)
+                             || ($0.isNumber && $0.isASCII)
+                             || $0 == "-" || $0 == "_" }) else { return [] }
+        // 按番号铺好的那批图在「片单库」那个站上（vault.host），不在磁力库这个站上；
+        // 磁力库这个域名也留一条，万一哪天真搬过去了不用再改。
+        var bases = [Defaults.siteBase, site].filter { !$0.isEmpty }
+        var out: [URL] = []
+        for b in bases {
+            let base = b.hasSuffix("/") ? String(b.dropLast()) : b
+            for name in ["\(c)_s.jpg?c=1", "\(c).jpg?c=1"] {
+                if let u = URL(string: "\(base)/cvcode/\(name)") { out.append(u) }
+            }
+        }
+        return out
     }
 
     @Published private(set) var items: [MagnetItem] = []

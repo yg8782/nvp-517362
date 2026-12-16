@@ -621,8 +621,10 @@ struct VideoItem: Identifiable, Hashable {
 
     private static var zoneFillRunning: Set<String> = []
 
-    static func fillZoneInBackground(_ c: VaultCategory, list: [VideoItem], missing: Int) {
-        guard missing > 0, !list.isEmpty else { return }
+    /// - Parameter force: 连「表里有这一条、但这一位没置」的也一起重判一遍。
+    static func fillZoneInBackground(_ c: VaultCategory, list: [VideoItem],
+                                     missing: Int, force: Bool = false) {
+        guard missing > 0 || force, !list.isEmpty else { return }
         // 这三格不吃主片单（各有自己的数据源），补了也是空的
         if c == .magnet || c == .xxxclub || c == .sophia { return }
         let key = c.rawValue
@@ -639,12 +641,23 @@ struct VideoItem: Identifiable, Hashable {
             var filled = 0
             var lastPost = CFAbsoluteTimeGetCurrent()
             for it in list {
-                if base[it.id] != nil { continue }
+                // 4.437：**「表里有这一条」不等于「这一位算对了」。**
+                //
+                // 老写法 `if base[it.id] != nil { continue }` 只看有没有这一行：
+                // 一部片先按普通 LTX 归了区、位表里建了 LTX 那一位，后来扫盘把它归进
+                // 「LTXDA 合集」（或补上了合集标），这一格的那一位始终是 0 ——
+                // 表里有它，所以这里永远跳过；界面上「查表 519、列表 7 部」那种对不上
+                // 有一半就是它。用户说的「新片压根没进这个区」正是这一条。
+                // 现在：这一位已经是 1 的直接过；只有这一位是 0 的才重判（force 时）。
+                if let bits = base[it.id] {
+                    if bits & c.bit != 0 { continue }
+                    if !force { continue }
+                }
                 guardCount += 1
                 if c == .eutvb {
                     if cheapEutvb(it) { add[it.id] = (base[it.id] ?? 0) | c.bit; filled += 1 }
                 } else if c.matches(it, favorites: []) {
-                    add[it.id] = c.bit
+                    add[it.id] = (base[it.id] ?? 0) | c.bit
                     filled += 1
                 }
                 if add.count >= 256 {

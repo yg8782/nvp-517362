@@ -452,7 +452,8 @@ struct MLCard: View {
 
     private var cover: some View {
         ZStack(alignment: .topLeading) {
-            MLRemoteImage(url: item.coverURL, maxPixel: 800, fill: true)
+            MLRemoteImage(url: item.coverURL, maxPixel: 800, fill: true,
+                          alts: Array(item.coverCandidates.dropFirst()))
 
             LinearGradient(colors: [.black.opacity(0.45), .clear, .black.opacity(0.25)],
                            startPoint: .top, endPoint: .bottom)
@@ -522,9 +523,19 @@ struct MLRemoteImage: View {
     let url: URL?
     var maxPixel: Int = 900
     var fill: Bool = false
+    /// 第一张拿不到时按顺序再试的地址（站上没图 / 缓存是脏的那一份时靠它兜底）
+    var alts: [URL] = []
 
     @State private var image: UIImage?
     @State private var failed = false
+
+    private var chain: [URL] {
+        var list: [URL] = []
+        if let url, url.absoluteString.lowercased().hasPrefix("http") { list.append(url) }
+        list += alts.filter { $0.absoluteString.lowercased().hasPrefix("http") }
+        var seen = Set<String>()
+        return list.filter { seen.insert($0.absoluteString).inserted }
+    }
 
     var body: some View {
         ZStack {
@@ -542,26 +553,38 @@ struct MLRemoteImage: View {
             }
         }
         .clipped()
-        .task(id: url?.absoluteString ?? "") {
+        .task(id: chain.map(\.absoluteString).joined(separator: "|")) {
             await load()
         }
     }
 
     @MainActor
     private func load() async {
-        guard let url else { failed = true; return }
+        let list = chain
+        guard !list.isEmpty else { failed = true; return }
         // 4.329/378：这里以前是 `cached` —— 主线程同步读盘 + 解码，一张 8~30ms。
         // 首屏六百张卡挨个走一遍，就是十几秒点不动。「进去就卡死」就是它。
         // 现在主线程只查内存，盘上那份由 image() 在后台读。
-        if let hit = ImageStore.shared.cachedMemory(url, maxPixel: maxPixel) {
-            image = hit
-            return
+        for u in list {
+            if let hit = ImageStore.shared.cachedMemory(u, maxPixel: maxPixel) {
+                image = hit
+                failed = false
+                return
+            }
         }
         image = nil
         failed = false
-        let got = await ImageStore.shared.image(url: url, maxPixel: maxPixel)
-        image = got
-        failed = (got == nil)
+        // 4.437：一张失败就换下一张，别直接摆占位。
+        // 每日新抓的那批站上没图、那台站还会把首页 HTML 当图回（200），
+        // 老写法只试一张，于是整批新片全是灰底。
+        for u in list {
+            if let got = await ImageStore.shared.image(url: u, maxPixel: maxPixel) {
+                image = got
+                failed = false
+                return
+            }
+        }
+        failed = true
     }
 }
 

@@ -9,6 +9,25 @@ let cnSubtitleWords = [
     "中英双字", "中英字幕", "中文字幕版", "中文版", "chs", "cht"
 ]
 
+/// 片单落盘队列。
+///
+/// 为什么放在类型外面：`CloudLibrary` 整个类是 @MainActor 隔离的，
+/// 里面的静态队列 / 计数在后台闭包里碰不到；这两样必须能被后台直接访问。
+private let nvCloudSaveQueue = DispatchQueue(label: "nv.cloud115.save", qos: .utility)
+
+/// 只写「最新那一版」片单：先拍快照的慢、后拍快照的快的时侯，别让旧的那份后写完盖回去。
+private final class NVSaveCounter: @unchecked Sendable {
+    static let shared = NVSaveCounter()
+    private let lock = NSLock()
+    private var written = 0
+    func mark(_ seq: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard seq > written else { return false }
+        written = seq
+        return true
+    }
+}
+
 /// 115 自动片库（纯客户端挂载）。
 ///
 /// 干的活：把你在 App 里挂载的 115 目录扫成片单，按 Lada / LTX / 真 4K 分好类，
@@ -353,13 +372,30 @@ final class CloudLibrary {
         }
     }
 
+    /// 落盘（编码挪到后台）。
+    ///
+    /// 4.437：两万四千条编成 JSON 一两秒，原来全在主线程上；扫盘每扫完一个目录就存一次，
+    /// 主线程连着被按住 → 看门狗拉闸 → 后面的目录整轮跳过（新片进不来）。
+    /// 现在主线程只拍一张快照，编码和写盘交给串行队列，并且只写最新那一版，
+    /// 免得旧快照后写完把新的盖回去。
     private func save() {
-        if let data = try? JSONEncoder().encode(nodes) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: stampKey)
         dataRev &+= 1
+        let snapshot = nodes
+        let k = key
+        let stamp = stampKey
+        CloudLibrary.saveSeq &+= 1
+        let seq = CloudLibrary.saveSeq
+        nvCloudSaveQueue.async {
+            guard NVSaveCounter.shared.mark(seq) else { return }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: k)
+            }
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: stamp)
+        }
     }
+
+    /// 快照序号（只在主线程读写）
+    private static var saveSeq = 0
 
     // MARK: - 片单缓存（列表不重算）
 
@@ -838,6 +874,35 @@ final class CloudLibrary {
     /// 周更目录」，可那个文件夹就在根目录里列着（用户 12-09 的诊断报告里两句话自相矛盾）。
     /// 结果就是「欧美TVB」这一区一条都不多。
     /// 现在把「用户最在意的那几个专区目录」排到队首：掐也先掐没分区的杂物。
+    /// 按目录整块镜像成一格的那几格：周更落地目录 / 卡卡 / LTXDA 合集 /
+    /// 欧美TVB 中文合集 / 索菲娅。
+    ///
+    /// 这几格的片**只可能来自「网盘里那个文件夹扫没扫」**，没有第二条来源。
+    /// 所以批活闸拉下来也必须先把它们扫完 —— 跳过去就等于这一格永远不更新新片。
+    nonisolated static func isKeyMirrorFolder(_ name: String) -> Bool {
+        isWeeklyFolder(name) || isKakaSeries(name) || isLtxLadaPack(name)
+            || isEutvbPack(name) || isSophiaFolder(name)
+    }
+
+    /// 上一轮扫盘的结论（给诊断报告直接引一行）：扫完几个目录、哪几个还没扫。
+    static var scanLastResult: String {
+        get { UserDefaults.standard.string(forKey: "nv.115.scan.last.v1") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "nv.115.scan.last.v1") }
+    }
+
+    /// 上一轮没扫到的目录名（断点续扫，落盘）。
+    /// 一轮被掐断时不至于每轮都从队首重头来，排到后面的目录永远轮不到。
+    static var scanPending: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "nv.115.scan.pending.v1") ?? [] }
+        set {
+            if newValue.isEmpty {
+                UserDefaults.standard.removeObject(forKey: "nv.115.scan.pending.v1")
+            } else {
+                UserDefaults.standard.set(newValue, forKey: "nv.115.scan.pending.v1")
+            }
+        }
+    }
+
     static func scanPriority(_ name: String) -> Int {
         if isWeeklyFolder(name) { return 0 }
         if isKakaSeries(name) { return 1 }
@@ -1018,12 +1083,21 @@ final class CloudLibrary {
         }
     }
 
-    static func quality(_ name: String) -> (String, Int) {
+    nonisolated static func quality(_ name: String) -> (String, Int) {
         let s = name.lowercased()
         if s.contains("4k") || s.contains("2160") || s.contains("uhd") { return ("4K", 3) }
         if s.contains("1080") { return ("1080P", 2) }
         if s.contains("720") || s.contains("_hd") || s.contains("-hd") { return ("720P", 1) }
         return ("", 2)
+    }
+
+    /// 一条文件名的三段解析（清标题 / 认番号 / 判画质），全部是纯函数。
+    ///
+    /// 4.437：扫盘时「两万多条 × 三条正则」原先全在主线程上跑，主线程一被按住，
+    /// 看门狗就把批活闸拉下来，排在后面的目录整轮被跳过 —— 用户那格
+    /// 「LTXDA 合集」的新片永远进不来，根子就在这儿。现在这三段先在后台算好。
+    nonisolated static func parseRow(_ name: String) -> (title: String, code: String, res: String) {
+        (cleanTitle(name), codeOf(name), quality(name).0)
     }
 
     nonisolated static func qualityRank(_ res: String) -> Int {
@@ -1442,7 +1516,10 @@ final class CloudLibrary {
     /// - Parameter quick: true = 只入档不探分辨率（回前台 / 进页面时用，秒出一版）
     /// - Returns: 这一轮新加进来的部数
     @discardableResult
-    func scan(quick: Bool = false) async -> Int {
+    /// - Parameter force: 人手动点了「同步片库」时为 true。
+    ///   这一趟不看批活闸、所有目录都扫（只多让路），用户就在等结果，
+    ///   不能因为前面卡过一下就把一半目录跳过去。
+    func scan(quick: Bool = false, force: Bool = false) async -> Int {
         guard !scanning else { return 0 }
         scanning = true
         defer { scanning = false }
@@ -1728,7 +1805,18 @@ final class CloudLibrary {
             // （`HeavyGuard` 一拉闸就 break），于是它永远轮不到 —— 界面还写「根目录里没找到
             // 周更目录」，可它就在根目录里列着（用户诊断报告里那两句话自相矛盾）。
             // 现在用户最在意的那几个专区目录排最前，掐也先掐没分区的杂物。
+            // 4.437：**断点续扫。**
+            //
+            // 以前每轮都从「周更 → 卡卡 → LTXDA 合集 → …」重头排一遍，而这一轮随时会被
+            // 批活闸掐断（`HeavyGuard` 一拉就 break）。于是每轮只有队首那一两个目录真正扫到，
+            // 排在后面的「LTXDA 合集」永远轮不到 —— 用户把新片丢进那个文件夹，
+            // 界面里能看见，专区里永远没有，片单总数也一直不动。
+            // 现在把上一轮没扫到的目录排到最前面：哪怕一次只扫得动两个，几轮下来也会轮完。
+            let pendingNames = Set(CloudLibrary.scanPending)
             targets = targets.enumerated().sorted { l, r in
+                let lpPending = pendingNames.contains(l.element.name)
+                let rpPending = pendingNames.contains(r.element.name)
+                if lpPending != rpPending { return lpPending }
                 let lp = CloudLibrary.scanPriority(l.element.name)
                 let rp = CloudLibrary.scanPriority(r.element.name)
                 if lp != rp { return lp < rp }
@@ -1749,25 +1837,36 @@ final class CloudLibrary {
                 scanned: targets.map { ($0.name, CloudLibrary.plan(for: $0.name)?.zone ?? "") },
                 skipped: skippedFolders)
 
+            // 4.437：这一轮真正扫完的目录名，以及被批活闸跳过的。
+            // 扫完一轮后「没扫到的」会落盘成 pending，下一轮从它们接着扫。
+            var scannedNames: [String] = []
+
             for t in targets {
                 // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
                 // 这个类是 @MainActor 的，扫的时候每一部片的标题清洗 / 认番号都占着主线程；
                 // 停下来最多是这一轮少发现几部新片，下次进「115 库」手动同步一样能补上。
                 //
-                // 4.435：**周更目录这一格例外。** 它已经排在队首（scanPriority 0），
-                // 可用户那台机器上一轮连它都没轮到 —— 闸在它之前就被别处的活拉下了，
-                // 报告天天写「设备忙，周更目录还没轮到」，进 115 库手动同步也照撞。
-                // 现在哪怕闸已拉，只要周更目录还没扫过，就先把这一格扫完再停（别的照旧不扫）。
-                let weeklyTarget = CloudLibrary.isWeeklyFolder(t.name)
+                // 4.435：**周更目录这一格例外。**
+                // 4.437：**按目录整块镜像的那几格全部例外**（周更 / 卡卡 / LTXDA 合集 /
+                // 欧美TVB 中文合集 / 索菲娅）。
+                //
+                // 为什么必须这样：用户天天盯着的那几格全部是「网盘里那个文件夹的镜像」，
+                // 新片进不进得来只取决于这个目录扫没扫。而旧写法闸一拉就 break，
+                // 排在队首之外的目录永远轮不到 —— 用户 12-17 那两份报告里，
+                // 「LTXDA 合集」列表 7 部、查表 519 部，新丢进文件夹的片一条都没进来，
+                // 就是因为它排在周更、卡卡后面，每轮都在它前面被掐断。
+                // 现在：关键目录哪怕闸已拉也扫完（最多多花几秒），其余目录跳过、
+                // 记进 pending，下一轮排到最前面接着扫。
+                let keyMirror = CloudLibrary.isKeyMirrorFolder(t.name)
                     || weeklyLooseCIDs.contains(t.cid)
-                if HeavyGuard.aborted {
-                    if weeklyTarget && !scannedWeekly {
-                        NVTrace.note("scan-weekly-force · 批活闸已拉，仍先把周更目录「\(t.name)」扫完再停")
+                if HeavyGuard.aborted && !force {
+                    if keyMirror {
+                        NVTrace.note("scan-key-force · 批活闸已拉，仍把「\(t.name)」扫完（关键专区目录）")
                     } else {
-                        NVTrace.note("scan-abort · 批活闸已拉，这一轮不再扫「\(t.name)」")
+                        NVTrace.note("scan-defer · 批活闸已拉，这一轮先跳过「\(t.name)」，下一轮从它接着扫")
                         aborted = true
                         scanInterrupted = true
-                        break
+                        continue
                     }
                 }
                 progressText = "正在扫「\(t.name)」…"
@@ -1799,6 +1898,7 @@ final class CloudLibrary {
                 }
                 var freshHere = 0
                 var touched = 0
+                scannedNames.append(t.name)
                 // 这一轮扫的目录是不是「卡卡欧美中文字幕」那个文件夹：
                 // 是的话，里面所有片都归到那一格，不看片名也不逐条降级
                 let kakaFolder = CloudLibrary.isKakaSeries(t.name)
@@ -1830,7 +1930,21 @@ final class CloudLibrary {
                 // 周更目录每 40 条让一次（别的一律 120）：这一格是「闸拉了也要扫完」的那一个，
                 // 让得勤一点，主线程才不会被它自己按住。
                 let yieldEvery = weeklyFolder ? 40 : 120
-                for (file, folderName) in files {
+                // 4.437：**三段正则先在后台算好。**
+                // 以前「两万多条 × 清标题 / 认番号 / 判画质」全在主线程逐条跑；
+                // 主线程一被按住 2 秒，看门狗就拉闸，排在后面的目录整轮被跳过 ——
+                // 用户那格「LTXDA 合集」的新片永远进不来，第一张多米诺骨牌就是这里。
+                // 现在后台算完，主线程只剩字典赋值。
+                let fileNames = files.map { $0.0.name }
+                let parsedRows = await Task.detached(priority: .utility) {
+                    fileNames.map { CloudLibrary.parseRow($0) }
+                }.value
+                for (fileIndex, pair) in files.enumerated() {
+                    let file = pair.0
+                    let folderName = pair.1
+                    let parsed = fileIndex < parsedRows.count
+                        ? parsedRows[fileIndex]
+                        : CloudLibrary.parseRow(file.name)
                     fileTick += 1
                     if fileTick % yieldEvery == 0 { await Task.yield() }
                     // 兜底扫的落地目录（云下载 / 最近接收…）：整盘东西太杂，
@@ -1915,9 +2029,9 @@ final class CloudLibrary {
                         // 只改真正变了的字段：片名、认出来的番号、画质角标、体积、所在目录。
                         // 归区（cat）除了上面那几个整块目录，别的不动 —— 免得把
                         // 用户手挑过的分区冲掉。
-                        let nowTitle = CloudLibrary.cleanTitle(file.name)
-                        let nowCode = CloudLibrary.codeOf(file.name)
-                        let (nowRes, _) = CloudLibrary.quality(file.name)
+                        let nowTitle = parsed.title
+                        let nowCode = parsed.code
+                        let nowRes = parsed.res
                         var v = collected[file.pickcode] ?? old
                         var renamed = false
                         if !nowTitle.isEmpty, nowTitle != old.title {
@@ -1947,10 +2061,10 @@ final class CloudLibrary {
                         }
                         continue
                     }
-                    let title = CloudLibrary.cleanTitle(file.name)
-                    let code = CloudLibrary.codeOf(file.name)
+                    let title = parsed.title
+                    let code = parsed.code
                     // 文件名里写的画质先拿来当角标用；真实宽高后面再问 115 校正
-                    let (resName, _) = CloudLibrary.quality(file.name)
+                    let resName = parsed.res
                     // 归类先按「来源」走（h 还没探，不猜是不是 4K），
                     // 免得新片先蹦到 4K 区、探完又跳回来
                     // 卡卡这一格：folder 固定记成卡卡那个目录名——
@@ -2007,6 +2121,22 @@ final class CloudLibrary {
                     save()
                     progressText = "「\(t.name)」新增 \(freshHere) 部 · 本轮共新增 \(added) 部"
                 }
+            }
+
+            // 4.437：这一轮没扫到的目录留给下一轮（排到最前面）。
+            // 一轮被掐断时不再「永远从头排」，扫不完的会接力；全扫完就清空记录。
+            let left = targets.map(\.name).filter { !scannedNames.contains($0) }
+            CloudLibrary.scanPending = left
+            CloudLibrary.scanLastResult = "这一轮扫完 \(scannedNames.count)/\(targets.count) 个目录"
+                + (scannedNames.isEmpty ? ""
+                   : "（" + scannedNames.prefix(6).joined(separator: "、") + "）")
+                + (left.isEmpty ? " · 全部扫完"
+                   : " · 下一轮先扫：" + left.prefix(6).joined(separator: "、"))
+            if !left.isEmpty {
+                NVTrace.note("scan-pending · 这一轮扫了 \(scannedNames.count)/\(targets.count) 个目录，"
+                             + "下一轮先扫：" + left.prefix(6).joined(separator: "、"))
+            } else if !scannedNames.isEmpty {
+                NVTrace.note("scan-done · 这一轮 \(targets.count) 个目录全扫完了")
             }
         } catch {
             progressText = "扫描中断：\(error.localizedDescription)"

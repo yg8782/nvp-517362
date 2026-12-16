@@ -325,6 +325,9 @@ final class AppStore: ObservableObject {
     /// 现在只有签名对得上才用缓存，对不上就当场重算。
     private var filterCacheSig: String = ""
     private var filterDirty = true
+    /// 上一次给每个区做过「整区重判」时的片库版本（4.437）。
+    /// 片库一动（扫进新片、改了归区），进到哪个区就把那个区重判一次。
+    private var zoneFillRev: [VaultCategory: Int] = [:]
     /// 本地封面文件的「在不在」也缓存一下：以前每张卡每帧都去碰一次文件系统
     private var localCoverExists: [String: Bool] = [:]
     /// 按「专区 + 筛选条件」分开缓存。
@@ -2132,6 +2135,20 @@ final class AppStore: ObservableObject {
             list = out
             if missing > 0 {
                 VideoItem.fillZoneInBackground(category, list: pool, missing: missing)
+            } else {
+                // 4.437：**片库版本变了就得重判这一位。**
+                //
+                // 「没有缺行」只说明每条在表里都有一行，不说明**这一位**算对了。
+                // 一部片可能先按普通 LTX 建过位，后来扫盘把目录归成「LTXDA 合集」，
+                // 那一位还是 0 —— 界面看着「查表 519 部、列表只出 7 部」，
+                // 新丢进文件夹的片一条都进不了区，就是这条。
+                // 每一版片单、每个区强制重判一次（后台，补完自己刷新）。
+                let rev = CloudLibrary.shared.dataRevision
+                if zoneFillRev[category] != rev {
+                    zoneFillRev[category] = rev
+                    VideoItem.fillZoneInBackground(category, list: pool,
+                                                   missing: 1, force: true)
+                }
             }
         case .favorite:
             list = favoriteItems()

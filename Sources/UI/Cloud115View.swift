@@ -690,7 +690,8 @@ struct Cloud115LibraryView: View {
                 return
             }
             syncStage = "同步中"
-            let added = await CloudLibrary.shared.scan()
+            // 手动同步：这一趟所有目录都扫，不看批活闸（人就在等结果）
+            let added = await CloudLibrary.shared.scan(force: true)
             await store.reload()
             refreshFreeText()
             syncStage = ""
