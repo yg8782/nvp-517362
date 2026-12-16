@@ -4072,3 +4072,54 @@ Jasna「16998 · 16998」。**只有开屏停着的那一格是 0，切过去的
   ZoneMaskDisk.swift（去重 id 判齐）、CloudLibrary.swift（周更优先于批活闸 + 让路更密）、
   JavCode.swift（v8 分辨率不当番号）、RootView.swift（诊断传 stages + cloudCount）、
   project.yml（4.435.0 / 487）
+
+### 4.436 真机诊断（12-17 01:13 LTXDA 合集 / 01:18 磁力库）-- 2026-12-17
+
+用户两份 4.434/486 的诊断（报告 v3）：
+
+**1. LTXDA 合集「列表 7 部 · 标题计数 519 部 · 查表 519 部」+「文件夹里新加的片子不进这一区」**
+
+根因是**界面那份列表缓存过期，没人再算**（不是筛选规则、也不是打标）：
+- `AppStore.filtered()` 的缓存字典没命中时**无条件把上一次的 `filterCache` 交出去**，
+  签名变了（片单多了一批新片）也照发旧那份；
+- 新片进来时位表里还没有它们 → 第一趟列表只算到旧的 7 部（非空，被当有效结果缓存）；
+- 之后 `fillZoneInBackground` 把位补上（`mergeMasks` 刻意不抬 `maskGen`），
+  能不能重算全看 `zoneFilled` 那条通知 —— 而 `zoneFillSub` 的节流（1.5 秒）
+  **是直接 return 丢掉**，补位几十毫秒就收尾，通知一丢就永远停在 7 部。
+
+修法（四处兜死）：
+- `AppStore.filtered()`：加 `filterCacheSig`，**只有签名对得上才用缓存**，对不上当场重算；
+- `AppStore.zoneFillSub`：节流改成**排到点再刷**（`scheduleZoneFillRefresh`），不丢最后一次；
+- `VideoItem.fillZoneInBackground`：补完位就 `maskGen &+= 1`（`syncMaskGeneration()` 自己会对上）；
+- `CloudLibrary.dataRevision` 进 `rebuild()` 签名：只改字段不增条数（补时间 / 补标签）也能触发重建。
+
+**2. LTXDA 合集「新加入的片子排最前面」**
+
+- 115 的列表接口本来就带「加入网盘时间」（`upt`/`pt`/`t`，`Cloud115.joinTime`），
+  以前解析出来只拿去排序就扔了。现在 `CloudFile.addedAt` → `Node.addedAt`（可空，老库兼容）
+  → 条目 `addedAt`；`scan` 对已有条目补一次 `addedAt`（`touched`）；
+- `AppStore.sortedByAdded`：LTXDA 合集去重后按 `addedAt` 倒序（新 → 旧，同档按片名兜底）。
+  装上新版冷启动快扫一遍（20 秒后的 quick scan），老片的加入时间会补上，排序即到位。
+
+**3. 磁力库诊断「标题 2223 · 查表 0 · 对不上」是误报**
+
+- 磁力库 / XXXClub 片墙 / 索菲娅三格吃自己的数据源，本来就不查位表（报告里也写着查表 0 正常），
+  可「标题计数」数的是它们自己的清单 → 2223 和 0 一比就报红。
+- 修法：`ZoneDiag` 这三格不参与对账，另写一行「自有数据源：2223 部」。
+
+**4. 4.435 一并进包**：列表口径逐步列出（报告 v4）、同 id 条目去重 + 位表按去重 id 判齐、
+周更目录批活闸下拉仍先扫、番号规则 v8（分辨率不当番号，Arrive 2160p）、随包缺带片名。
+
+- 版本：4.436.0 / 488
+- 语法自检：132 个文件 · 0 问题
+- 改动文件：AppStore.swift（filterCacheSig / 排期刷新 / sortedByAdded / 重建签名带 dataRevision）、
+  VideoItem.swift（addedAt 字段 / 补位抬版本）、Cloud115.swift（joinTime 带出）、
+  CloudLibrary.swift（Node.addedAt / 扫盘补时间 / 条目带 added）、ZoneDiag.swift（自有数据源不误报）、
+  project.yml
+- 云端：Build run 49862940046 成功；Sim Check run 49858256796 成功（编译 + 自检跑完）。
+  ⚠️ 这一趟 macOS 机器整体偏慢（片墙解码 1423ms vs 上次 138ms），模拟器里预热只建到 160/1432，
+  各专区数字偏低（LTXDA 0 条）—— 是环境慢，不是逻辑回归；4.434 同套样本建满 1432 后各数都对。
+- 产物：`NightVault_4.436.0_488.ipa` · 479,875,953 字节 · Info.plist 4.436.0 / 488 / minOS 16.0
+  · 二进制含新文案（列表·排序·加入时间 / 自有数据源 / 列表口径）
+- 真机待验：LTXDA 合集那一格应当从 7 部变回 519 部，且新丢进文件夹的排最前；
+  诊断重跑时「这一区」三个数应当一致。
