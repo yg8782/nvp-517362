@@ -705,6 +705,15 @@ struct VideoItem: Identifiable, Hashable {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: zoneFilledNote, object: nil)
             }
+            // 4.437.2：一轮最多过六千条。整库两万多条时，被这一刀切掉的剩下那些
+            // 以前再没有人来接着补（补完不抬 rev，界面也不会再点这里）——
+            // 于是「后面那半库永远补不上」。这一轮真有进展就自己排下一轮；
+            // 一轮下来一条都没补到，说明剩下的本来就都不属于这一区，停。
+            if guardCount >= 6000, filled > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    fillZoneInBackground(c, list: list, missing: 1, force: true)
+                }
+            }
         }
     }
 

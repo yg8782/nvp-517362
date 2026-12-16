@@ -2133,22 +2133,27 @@ final class AppStore: ObservableObject {
                 }
             }
             list = out
-            if missing > 0 {
-                VideoItem.fillZoneInBackground(category, list: pool, missing: missing)
-            } else {
-                // 4.437：**片库版本变了就得重判这一位。**
-                //
-                // 「没有缺行」只说明每条在表里都有一行，不说明**这一位**算对了。
-                // 一部片可能先按普通 LTX 建过位，后来扫盘把目录归成「LTXDA 合集」，
-                // 那一位还是 0 —— 界面看着「查表 519 部、列表只出 7 部」，
-                // 新丢进文件夹的片一条都进不了区，就是这条。
-                // 每一版片单、每个区强制重判一次（后台，补完自己刷新）。
-                let rev = CloudLibrary.shared.dataRevision
-                if zoneFillRev[category] != rev {
-                    zoneFillRev[category] = rev
-                    VideoItem.fillZoneInBackground(category, list: pool,
-                                                   missing: 1, force: true)
-                }
+            // 4.437：**片库版本变了就得重判这一位。**
+            //
+            // 「没有缺行」只说明每条在表里都有一行，不说明**这一位**算对了。
+            // 一部片可能先按普通 LTX 建过位，后来扫盘把目录归成「LTXDA 合集」，
+            // 那一位还是 0 —— 界面看着「查表 519 部、列表只出 7 部」，
+            // 新丢进文件夹的片一条都进不了区，就是这条。
+            //
+            // ⚠️ 4.437.2：**这一条不能只在「没有缺行」时才走。**
+            // 4.437.1 的写法是 `if missing > 0 { 普通补 } else { 强制重判 }`，
+            // 于是「表还没建全（missing > 0）＋ 已有的行位是 0」这一种最要命的组合
+            // 两边都不管：普通补跳过位为 0 的行、强制重判又轮不到。
+            // 模拟器自检就是这么炸的：位表 1432/1432 行建全，12 个区里 11 个是 0 条。
+            // 现在改成「这一版片单、这个区还没强制重判过」就强制重判一次，
+            // 缺行照旧一起补（force 那条路本来就涵盖缺行）。
+            let rev = CloudLibrary.shared.dataRevision
+            let needForce = zoneFillRev[category] != rev
+            if needForce { zoneFillRev[category] = rev }
+            if missing > 0 || needForce {
+                VideoItem.fillZoneInBackground(category, list: pool,
+                                               missing: max(missing, needForce ? 1 : 0),
+                                               force: needForce)
             }
         case .favorite:
             list = favoriteItems()
