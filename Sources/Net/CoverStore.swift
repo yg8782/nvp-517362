@@ -1251,10 +1251,20 @@ final class CoverStore: ObservableObject {
                                                      pickcode: job.pickcode,
                                                      vendorFirst: job.vendorFirst,
                                                      aspect: job.aspect)
-                let saved = outcome.0
-                let how = outcome.1
+                let saved = outcome.name
+                let how = outcome.how
 
                 guard let self else { return }
+                // 官网原图的标记回主线程写：补图是在后台跑的，
+                // 直接在那边改 Set，主界面正在读同一个 Set → 运行时 trap（4.437d 模拟器崩溃就在这）。
+                if outcome.official != 0 {
+                    self.markVendorOfficial(job.key)
+                    if outcome.official == 2 {
+                        self.markVendorWide(job.key)
+                    } else {
+                        self.markVendorPortrait(job.key)
+                    }
+                }
                 self.queued.remove(job.key)
                 self.tryCount += 1
                 if saved != nil, how == "站点" {
@@ -1749,13 +1759,32 @@ private enum CoverNet {
         return URLSession(configuration: cfg)
     }()
 
+    /// 补一张封面的结果。
+    ///
+    /// ⚠️ 4.437e：这个函数是**在后台跑**的（从主线程 await 进来，一挂起就换到并发队列）。
+    /// 以前它直接 `CoverStore.shared.markVendorOfficial(...)` 改封面库里的 Set，
+    /// 主界面同一时刻正在读那个 Set（设置页数官网原图张数、卡片问这张是不是官图），
+    /// 一个读一个写 → Swift 运行时当场 trap（模拟器自检里就是 `crash-signal 5`，
+    /// 栈顶 `markVendorOfficial`）。现在这里只**带回结论**，写库一律回主线程做。
+    struct Outcome {
+        var name: String?
+        var how: String
+        /// 0 = 不是官网原图 · 1 = 官网竖版正面 · 2 = 官网横版拼图（已裁右半存成竖版）
+        var official: Int = 0
+        init(_ name: String?, _ how: String, official: Int = 0) {
+            self.name = name
+            self.how = how
+            self.official = official
+        }
+    }
+
     /// 找到 → 下载 → 缩放 → 存成本地 jpg。
-    /// 返回 (文件名, 来自哪一级)；第二个值也当失败原因用，界面直接照抄。
+    /// 返回 Outcome（文件名 + 来自哪一级 + 是不是官网原图）；how 也当失败原因用，界面直接照抄。
     static func install(key: String, code: String, title: String,
                         sites: [String], dir: URL?, codeSites: [String] = [],
                         pickcode: String = "", vendorFirst: Bool = false,
-                        aspect: CGFloat = 2.0 / 3.0) async -> (String?, String) {
-        guard let dir else { return (nil, "存储目录不可用") }
+                        aspect: CGFloat = 2.0 / 3.0) async -> Outcome {
+        guard let dir else { return Outcome(nil, "存储目录不可用") }
 
         // 第 0 优先（只有日本带番号的条目走这条）：片商官网 / DMM 的大图。
         // 自家站那批是 360×540 的缩略图，大屏上看着就是糊；二手站转的还带着水印。
@@ -1794,15 +1823,9 @@ private enum CoverNet {
             }
             if let name = got {
                 CoverNet.vendorOK()
-                CoverStore.shared.markVendorOfficial(key)
-                // 存的是竖版（已经裁好正面）：把「横版官图」这个标记撤掉，
-                // 卡片就不会再拿这张竖图去裁一次右半。
-                if wide {
-                    CoverStore.shared.markVendorWide(key)
-                } else {
-                    CoverStore.shared.markVendorPortrait(key)
-                }
-                return (name, "官网")
+                // 这里只带回「这张是官网原图、横的竖的」，由调用方回主线程写进封面库。
+                // 存的是竖版（已经裁好正面）就把「横版官图」标记给 1，卡片不会再裁一次右半。
+                return Outcome(name, "官网", official: wide ? 2 : 1)
             }
             // 只有「网络真的不通」才记一笔。番号官网本来就没图的那种不算，
             // 否则几部冷门片就能把整批打进静默，静默期全部退到二手修复图。
@@ -1835,11 +1858,11 @@ private enum CoverNet {
                 if aspect < 1.1, CoverStore.looksLikeJacketPair(img),
                    let face = portraitFace(img) {
                     if let name = save(face, key: key, dir: dir, keepOriginal: true, aspect: aspect) {
-                        return (name, "站点·正面")
+                        return Outcome(name, "站点·正面")
                     }
                 }
                 if let name = save(img, key: key, dir: dir, aspect: aspect) {
-                    return (name, "站点")
+                    return Outcome(name, "站点")
                 }
             }
         }
@@ -1853,7 +1876,7 @@ private enum CoverNet {
            let data = await download(url), let img = UIImage(data: data),
            img.size.width >= 300, img.size.height >= 300, !isBlank(img),
            let name = save(img, key: key, dir: dir, aspect: aspect) {
-            return (name, "公开站")
+            return Outcome(name, "公开站")
         }
 
         // 最后才画品牌占位卡（只对 115 库自己的条目）。
@@ -1874,7 +1897,7 @@ private enum CoverNet {
         if !pickcode.isEmpty, let frame = CloudFrameCover.existing(pickcode),
            let img = UIImage(contentsOfFile: frame.path),
            let name = save(img, key: key, dir: dir, aspect: aspect, allowDup: true) {
-            return (name, "115画面")
+            return Outcome(name, "115画面")
         }
 
         if !pickcode.isEmpty {
@@ -1886,13 +1909,13 @@ private enum CoverNet {
                 // 占位卡只是「先顶一下」，别让它成为终点：立刻把这条排进截帧队列，
                 // 截到自己的画面下一轮刷新就换上来。
                 await CloudFrameQueue.shared.request(pickcode)
-                return (name, "占位卡")
+                return Outcome(name, "占位卡")
             }
         }
         if vendorFirst, CoverStore.officialOnly {
-            return (nil, "官网没有这部原图")
+            return Outcome(nil, "官网没有这部原图")
         }
-        return (nil, sites.isEmpty && codeSites.isEmpty ? "公开站没找到这部" : "站上和公开站都没有")
+        return Outcome(nil, sites.isEmpty && codeSites.isEmpty ? "公开站没找到这部" : "站上和公开站都没有")
     }
 
     /// 整张一个颜色的图（纯黑占位块、纯白块）＝ 没有封面。
