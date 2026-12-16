@@ -497,6 +497,18 @@ struct VideoItem: Identifiable, Hashable {
         maskLock.unlock()
     }
 
+    /// 按位「或」合并。
+    ///
+    /// 补位（fillZoneInBackground）一定要用这一条：那边一拍快照就循环几秒，
+    /// 期间建表 / 补丁可能已经给同一条写好了别的位；直接覆盖会把那些位抹掉，
+    /// 抹掉的那一格下次仍然「表里有这一条、这一位是 0」，又回到新片进不了区的老路。
+    private static func mergeMasksOr(_ add: [String: UInt64]) {
+        guard !add.isEmpty else { return }
+        maskLock.lock()
+        for (k, v) in add { maskCache[k] = (maskCache[k] ?? 0) | v }
+        maskLock.unlock()
+    }
+
     private static func stashMask(_ id: String, _ m: UInt64) {
         maskLock.lock()
         if maskCache.count < 120_000 || maskCache[id] != nil { maskCache[id] = m }
@@ -661,7 +673,7 @@ struct VideoItem: Identifiable, Hashable {
                     filled += 1
                 }
                 if add.count >= 256 {
-                    mergeMasks(add)
+                    mergeMasksOr(add)
                     add.removeAll(keepingCapacity: true)
                     Thread.sleep(forTimeInterval: 0.008)
                     // 4.416：刷新**按时间节流**。
@@ -678,7 +690,7 @@ struct VideoItem: Identifiable, Hashable {
                 // 一轮最多补六千条，剩下的下一轮接着来（别一口气占满后台）
                 if guardCount >= 6000 { break }
             }
-            mergeMasks(add)
+            mergeMasksOr(add)
             maskLock.lock()
             zoneFillRunning.remove(key)
             // 4.436：**补完就把位表版本号抬一格。**
