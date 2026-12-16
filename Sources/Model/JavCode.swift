@@ -36,7 +36,10 @@ enum JavCode {
     /// 「番号紧跟中文/日文标题」的名字整个认不出番号（用户那格 LTXDA 519 部里有 3 条在前 40
     /// 就撞上了，实际一整片黑卡）。同时支持 `ADN00598` 这种连写、`IPX-3271080P` 这种画质粘连。
     /// 这里抬号是为了让老库按新规则整份重算一遍番号 —— 不然库里存的空番号永远空着。
-    static let rulesVersion = "v7"
+    /// v8（2026-12-17）：`空格隔开`那条路把「词 + 分辨率」认成了番号 ——
+    /// `Arrive 2160p` 这种片名解出 `ARRIVE-2160`，报告里就挂出一个查无此片的「随包缺」。
+    /// 现在后面紧跟 P / I 的、以及 2160 / 1080 这类分辨率数字，一律不当番号。
+    static let rulesVersion = "v8"
 
     // MARK: - 词表
 
@@ -94,6 +97,12 @@ enum JavCode {
         "OUTDOOR", "INDOOR", "PRIVATE", "PUBLIC", "FIRSTTIME",
         "CASTING", "AUDITION", "INTERVIEW", "BACKSTAGE", "BTS", "BEHIND",
         "XXX", "XXXX",
+    ]
+
+    /// 分辨率数字：出现在「词 + 空格 + 数字」那种写法里时，这串数字是画质不是番号
+    /// （`Arrive 2160p` → 别解成 ARRIVE-2160）。
+    private static let resolutionTails: Set<String> = [
+        "2160", "1440", "1080", "720", "576", "480", "360", "240"
     ]
 
     private static let videoExts: Set<String> = [
@@ -232,6 +241,15 @@ enum JavCode {
                 // 不是番号。带连字符 / 连写的真番号不走这条路，不受影响。
                 guard !englishHeads.contains(head) else { continue }
                 guard num.count <= 5 else { continue }
+                // 4.435：画质不是番号。`Arrive 2160P` 会被认成 `ARRIVE-2160`（查遍
+                // DMM / 镜像 / 免账号站都没有这部片，报告里却挂成「随包缺」）。
+                // 后面紧跟 P / I 的是分辨率；2160 / 1080 这类数字本身也不当尾号。
+                let end = m.range.location + m.range.length
+                if end < ns.length {
+                    let nx = ns.substring(with: NSRange(location: end, length: 1))
+                    if nx == "P" || nx == "I" { continue }
+                }
+                if resolutionTails.contains(num) { continue }
                 cands.append(Cand(score: 86, pos: m.range.location, code: canon(head, num)))
             }
         }

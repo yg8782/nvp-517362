@@ -31,6 +31,32 @@ enum HomeSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// 这一区列表的「对账表」：查表命中多少 → 隐藏/搜索/画质/去重各掉多少 → 最终列表多少。
+///
+/// 4.435：诊断报告里以前只有「列表 N 部 · 查表 M 部」两个数，差一条就直接判成
+/// 「这一页的筛选没按位表取数」。可列表本来就会过一层去重（同一部片 4K/1080 两份并成一张卡），
+/// 115 库两万多条并掉七百多条是正常现象 —— 于是报告天天红字报警，查到最后什么错都没有。
+/// 现在把每一步掉多少都记下来，诊断照着念，哪一步掉了多少一眼看得见；
+/// 对不上时也能分清是「正常去重」还是「缓存没跟上 / 真没按位表」。
+struct ListStageStats: Sendable {
+    var categoryRaw: String = ""
+    var sectionRaw: String = ""
+    /// 查表（位图表）命中多少条
+    var mask: Int = 0
+    /// 过完移除名单 / 隐藏名单之后
+    var afterHidden: Int = 0
+    /// 过完搜索词之后
+    var afterQuery: Int = 0
+    /// 过完画质 / 厂牌 / 女优筛选之后
+    var afterQuality: Int = 0
+    /// 去重之后（同一部片多版本并成一张卡）
+    var afterDedupe: Int = 0
+    /// 最终列表
+    var final: Int = 0
+    var query: String = ""
+    var qualityRaw: String = ""
+}
+
 /// 全局状态：片单、分类、搜索、收藏、观看记录。
 @MainActor
 final class AppStore: ObservableObject {
@@ -306,6 +332,8 @@ final class AppStore: ObservableObject {
 
     /// 列表签名（主屏靠它判断要不要重新排队补封面）
     private(set) var listSignature: String = ""
+    /// 最近一次算出来的列表对账表（诊断报告用，见 ListStageStats）
+    private(set) var lastListStages: ListStageStats?
 
     /// 每条片子「可搜索的那一大串字」的缓存。
     /// 拼这串字要连着做六七次拼接 + 小写化，八千条就是几百万次字符操作；
@@ -777,6 +805,20 @@ final class AppStore: ObservableObject {
         var present = Set(merged.map { $0.id })
         for it in cloudItems where it.tags.contains(VideoItem.kakaTag) {
             if present.insert(it.id).inserted { merged.append(it) }
+        }
+
+        // 4.435：**同一个 id 只留一条。**
+        //
+        // 用户那台机器的片单 24748 条里有 5 条 id 撞车（同一个 pickcode 从两条线进来）。
+        // 位图表是按 id 存的字典，最多只能有 24743 行 —— 报告上「库 24748 条 · 位图表 24743 行」
+        // 看着像表少建了 5 行，其实只是重了 5 个 id。卡片列表里 id 重复还会让
+        // SwiftUI 的 ForEach 认错行。这里统一按 id 去一次重（先来的那条留着）。
+        var uniqueIDs = Set<String>()
+        uniqueIDs.reserveCapacity(merged.count)
+        let beforeUniq = merged.count
+        merged = merged.filter { uniqueIDs.insert($0.id).inserted }
+        if merged.count != beforeUniq {
+            NVTrace.note("rebuild · 同 id 条目去重 \(beforeUniq - merged.count) 条（\(merged.count) 条）")
         }
 
         // 最后一道闸：用户移除过的片，不管是从 115、MissAV、周更还是 XXXClub 进来的，
@@ -2040,6 +2082,10 @@ final class AppStore: ObservableObject {
             if !extra.isEmpty { pool = extra + items }
         }
         var list: [VideoItem]
+        // 4.435：这一趟各步各剩多少条，诊断对账用（见 ListStageStats）
+        var stage = ListStageStats()
+        stage.categoryRaw = category.rawValue
+        stage.sectionRaw = section.rawValue
 
         switch section {
         case .home:
@@ -2080,6 +2126,7 @@ final class AppStore: ObservableObject {
             list = localItems.sorted { $0.date > $1.date }
         }
         mark("分区筛选")
+        stage.mask = list.count
 
         // 移除名单：主屏各专区、新片榜、历史、收藏，连「站内现搜出来的那批」一起过一遍。
         // 以前只在 rebuild() 里过，而 missavHits 是算这一层时才并进 pool 的 ——
@@ -2089,6 +2136,7 @@ final class AppStore: ObservableObject {
             pool.removeAll { isHiddenEverywhere($0) }
             list.removeAll { isHiddenEverywhere($0) }
         }
+        stage.afterHidden = list.count
 
         let raw = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         // 搜番号 = 硬条件：番号对得上就直接在全库里捞，不再先在「当前分区」里筛一遍。
@@ -2124,6 +2172,9 @@ final class AppStore: ObservableObject {
             }
         }
 
+        stage.query = raw
+        stage.afterQuery = list.count
+
         // 画质、厂牌筛选跟网页主屏的筛选条一致；历史里不筛，避免看完的片子被藏掉。
         // 收藏页也不筛：用户亲手点了心形，就不该因为筛选条还停在别的档位而看不见。
         // 番号硬命中的那次不筛画质——库里只剩 4K 一份时，筛着 1080P 就又把它藏没了。
@@ -2147,6 +2198,8 @@ final class AppStore: ObservableObject {
         }
 
         mark("画质厂牌筛")
+        stage.qualityRaw = quality.rawValue
+        stage.afterQuality = list.count
 
         // 卡卡欧美中文字幕：按发行/上架日期 新 → 旧，最新的顶在最左边
         if section == .home && category == .kakaSub {
@@ -2248,11 +2301,14 @@ final class AppStore: ObservableObject {
             }
         }
         mark("去重")
+        stage.afterDedupe = list.count
 
         // MissAV 无码破解区：去重之后统一按发行日期 新 → 旧
         if section == .home && category == .missav {
             list = Self.sortedByRelease(list, feedOrder: missavFeedOrder)
         }
+        stage.final = list.count
+        lastListStages = stage
         return list
     }
 

@@ -630,11 +630,16 @@ struct RootView: View {
         // 4.432：把「页面上真正铺出来几张卡」也交给报告。
         // 上一版只报了分类条的计数，标题写 0 就分不清「页面真的空」还是「只有那个数字旧了」。
         let listCount = store.visibleList.count
+        // 4.435：把「列表各步掉了多少条」和 115 片库总数一起交给报告 ——
+        // 不然列表和查表差几条（去重并掉的）就一律被写成「筛选没按位表取数」。
+        let stages = store.lastListStages
+        let cloudCount: Int? = (cat == .cloud115) ? CloudLibrary.shared.count : nil
         Task { @MainActor in
             await Task.yield()
             let txt = await ZoneDiag.report(category: cat, items: items,
                                             favorites: favs, shown: shown,
-                                            listCount: listCount)
+                                            listCount: listCount,
+                                            stages: stages, cloudCount: cloudCount)
             zoneDiagText = txt
             zoneDiagBusy = false
             zoneDiagShown = true

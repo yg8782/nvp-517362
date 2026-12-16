@@ -1747,11 +1747,22 @@ final class CloudLibrary {
                 // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
                 // 这个类是 @MainActor 的，扫的时候每一部片的标题清洗 / 认番号都占着主线程；
                 // 停下来最多是这一轮少发现几部新片，下次进「115 库」手动同步一样能补上。
+                //
+                // 4.435：**周更目录这一格例外。** 它已经排在队首（scanPriority 0），
+                // 可用户那台机器上一轮连它都没轮到 —— 闸在它之前就被别处的活拉下了，
+                // 报告天天写「设备忙，周更目录还没轮到」，进 115 库手动同步也照撞。
+                // 现在哪怕闸已拉，只要周更目录还没扫过，就先把这一格扫完再停（别的照旧不扫）。
+                let weeklyTarget = CloudLibrary.isWeeklyFolder(t.name)
+                    || weeklyLooseCIDs.contains(t.cid)
                 if HeavyGuard.aborted {
-                    NVTrace.note("scan-abort · 批活闸已拉，这一轮不再扫「\(t.name)」")
-                    aborted = true
-                    scanInterrupted = true
-                    break
+                    if weeklyTarget && !scannedWeekly {
+                        NVTrace.note("scan-weekly-force · 批活闸已拉，仍先把周更目录「\(t.name)」扫完再停")
+                    } else {
+                        NVTrace.note("scan-abort · 批活闸已拉，这一轮不再扫「\(t.name)」")
+                        aborted = true
+                        scanInterrupted = true
+                        break
+                    }
                 }
                 progressText = "正在扫「\(t.name)」…"
                 // 这一轮扫的目录是不是周更落地目录（2026欧美TVB4K合集）：
@@ -1810,9 +1821,12 @@ final class CloudLibrary {
                 // 一个目录几千条时，中间不给别人机会，界面就是「点几下不动」。
                 // 每 120 条让一次，界面能接着响应，总耗时基本不变。
                 var fileTick = 0
+                // 周更目录每 40 条让一次（别的一律 120）：这一格是「闸拉了也要扫完」的那一个，
+                // 让得勤一点，主线程才不会被它自己按住。
+                let yieldEvery = weeklyFolder ? 40 : 120
                 for (file, folderName) in files {
                     fileTick += 1
-                    if fileTick % 120 == 0 { await Task.yield() }
+                    if fileTick % yieldEvery == 0 { await Task.yield() }
                     // 兜底扫的落地目录（云下载 / 最近接收…）：整盘东西太杂，
                     // 只收认得出 8 大厂牌、或者认得出是她本人的片，
                     // 其余的连 seenIDs 都不记，别让它们干扰对账。

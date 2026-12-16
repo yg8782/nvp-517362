@@ -149,9 +149,16 @@ enum ZoneMaskDisk {
         if let raw = readBinary(from: primaryURL) ?? readBinary(from: fallbackURL) {
             let p = raw
             // 半张表（只存了一部分 id）不能当「整张对得上」用。
-            var coversAll = p.masks.count >= ids.count
+            //
+            // 4.435：**按去重后的 id 数比。** 片单里同一个 pickcode 偶尔会重（用户那台 24748 条里重了 5 条），
+            // 而位图表是按 id 存的字典，行数最多就是去重后的 24743 —— 拿 `p.masks.count >= ids.count`
+            // 去比永远差 5 行，`exact` 永远是 false，于是每次开机都写「片单变过，按 id 复用」、
+            // 再把那几条重算一遍。改成跟去重后的 id 集合比，表齐了就是齐了。
+            let uniqIDs = Set(ids)
+            let dupNote = uniqIDs.count < ids.count ? "（去重 id \(uniqIDs.count) · 同 id \(ids.count - uniqIDs.count) 条）" : ""
+            var coversAll = p.masks.count >= uniqIDs.count
             if coversAll {
-                for id in ids where p.masks[id] == nil { coversAll = false; break }
+                for id in uniqIDs where p.masks[id] == nil { coversAll = false; break }
             }
             let hashOK = (p.count == ids.count && p.hash == hash(ids))
             let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
@@ -168,7 +175,7 @@ enum ZoneMaskDisk {
                               exact: coversAll, dirtyBits: dirty)
             }
             let exact = hashOK && coversAll
-            lastLoadNote = "读到 \(p.masks.count) 行 / 片单 \(ids.count) 条"
+            lastLoadNote = "读到 \(p.masks.count) 行 / 片单 \(ids.count) 条\(dupNote)"
                 + (exact ? " · 指纹对得上" : (hashOK ? " · 片单多了几条" : " · 片单变过，按 id 复用"))
                 + " · \(ms)ms"
             return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
@@ -267,8 +274,9 @@ enum ZoneMaskDisk {
         }
         var reused = p.masks
         if dirty != 0 { reused = reused.mapValues { $0 & ~dirty } }
-        var coversAll = reused.count >= ids.count
-        if coversAll { for id in ids where reused[id] == nil { coversAll = false; break } }
+        let uniq = Set(ids)
+        var coversAll = reused.count >= uniq.count
+        if coversAll { for id in uniq where reused[id] == nil { coversAll = false; break } }
         lastLoadNote = "旧格式迁过来 \(reused.count) 行"
         // 迁完立刻按新格式存一份，下次就不用再走这条老路。
         saveAsync(masks: reused, ids: ids, catalogReady: p.catalogReady)

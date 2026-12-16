@@ -18,7 +18,10 @@ enum ZoneDiag {
     /// 光看措辞分辨不出来（两个版本都用「现判抽样」这几个字）。有了这行，
     /// 下一份报告头写着 v3 就说明新代码真在包里，没写就是包没换上。
     /// v3：封面那栏按「欧美片无番号（正常）/ 日系没番号（真问题）」分家算。
-    static let reportSchema = 3
+    /// v4：加了「列表口径」一行（查表 → 隐藏 → 搜索 → 画质/厂牌 → 去重 → 列表），
+    ///     列表和查表差几条先说清是哪一步掉的，只有真对不上才报「对不上」；
+    ///     115 库那行带上片库总数；随包缺的番号后面带片名。
+    static let reportSchema = 4
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -40,7 +43,9 @@ enum ZoneDiag {
                        items: [VideoItem],
                        favorites: Set<String>,
                        shown: Int,
-                       listCount: Int) async -> String {
+                       listCount: Int,
+                       stages: ListStageStats? = nil,
+                       cloudCount: Int? = nil) async -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let verBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         #if canImport(UIKit)
@@ -86,7 +91,8 @@ enum ZoneDiag {
             build(category: category, items: items, favorites: favorites, shown: shown,
                   listCount: listCount, removedIDs: removedIDs,
                   version: version, build: verBuild, device: device, weeklyNote: weekly,
-                  cachedCovers: cachedCovers, wallCovers: wallCovers)
+                  cachedCovers: cachedCovers, wallCovers: wallCovers,
+                  stages: stages, cloudCount: cloudCount)
         }.value
     }
 
@@ -104,7 +110,9 @@ enum ZoneDiag {
                        device: String,
                        weeklyNote: String,
                        cachedCovers: Set<String>,
-                       wallCovers: Set<String>) -> String {
+                       wallCovers: Set<String>,
+                       stages: ListStageStats? = nil,
+                       cloudCount: Int? = nil) -> String {
         var out: [String] = []
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
@@ -119,8 +127,17 @@ enum ZoneDiag {
 
         // 库 / 位图表这一层：切区慢、区里多片少片，都先看这几行。
         let stats = VideoItem.maskStats
-        out.append("库 \(items.count) 条 · 位图表 \(stats.rows) 行"
-                   + (stats.complete ? "（已建全）" : "（没建全，切区时逐条现算）")
+        // 4.435：**位图表是按 id 存的一张字典。** 片单里同一个 pickcode 重了的话
+        // （用户那台 24748 条里重了 5 条），行数最多就是去重后的 24743 ——
+        // 只报「库 24748 · 表 24743」会让人以为表少建了 5 行，其实只是重了 5 个 id。
+        let uniqueIDs = Set(items.map { $0.id }).count
+        let dupIDs = max(0, items.count - uniqueIDs)
+        out.append("库 \(items.count) 条"
+                   + (dupIDs > 0 ? "（去重 id \(uniqueIDs) · 同 id \(dupIDs) 条）" : "")
+                   + " · 位图表 \(stats.rows) 行"
+                   + (stats.complete
+                      ? (stats.rows < uniqueIDs ? "（建全了，比去重 id 少 \(uniqueIDs - stats.rows) 条）" : "（已建全）")
+                      : "（没建全，切区时逐条现算）")
                    + " · 从磁盘读回：\(VideoItem.maskFromDisk ? "是" : "否")")
         out.append("规则 schema \(ZoneMaskDisk.schema)"
                    + " · 目录总账：\(stats.hasCatalog ? "就绪" : "没就绪")"
@@ -220,18 +237,60 @@ enum ZoneDiag {
                    + "（其中查表说进的 \(maskChecked) 条）"
                    + " · 位表第 \(VideoItem.maskGeneration) 版"
                    + (big ? "（整库太大，现判按两头抽样）" : ""))
+        // 4.435：**把「列表是怎么从查表数变成现在这个数」一步步摆出来。**
+        //
+        // 以前只看「列表 ≠ 查表」就判红（「这一页的筛选没按位表取数」），可列表本来就会过
+        // 一层去重（同一部片 4K / 1080 并成一张卡）。115 库两万多条里并掉七百多条是正常的，
+        // 报告却天天红字报警 —— 查下去什么错都没有。现在各步掉多少条直接写出来，
+        // 只有「对不上、又说不清是哪一步」的才报警。
+        let st = stages.flatMap {
+            ($0.sectionRaw == "home" && $0.categoryRaw == category.rawValue) ? $0 : nil
+        }
+        let notHome = (stages != nil && stages!.sectionRaw != "home")
+        if let st {
+            let hiddenAway = st.mask - st.afterHidden
+            let queryAway = st.afterHidden - st.afterQuery
+            let qualAway = st.afterQuery - st.afterQuality
+            let dedupeAway = st.afterQuality - st.afterDedupe
+            out.append("列表口径：查表 \(st.mask) → 隐藏 -\(hiddenAway) → 搜索 -\(queryAway)"
+                       + (st.query.isEmpty ? "" : "（「\(st.query)」）")
+                       + " → 画质/厂牌 -\(qualAway)"
+                       + (st.qualityRaw == "all" ? "" : "（\(st.qualityRaw)）")
+                       + " → 去重 -\(dedupeAway) → 列表 \(st.final)")
+        }
         // 三个数不一样，就是三种不同的病，别让人再去猜：
-        //   列表 ≠ 查表 → 页面上的筛选没跟着位表走（真问题）
+        //   列表 ≠ 查表 → 先看是去重 / 隐藏 / 搜索 / 画质正常筛掉的，还是真没按位表取数
         //   标题 ≠ 查表 → 只是那个计数还没算完（不挡看片）
-        if listCount != maskHit || shown != maskHit {
-            var why: [String] = []
-            if listCount != maskHit {
-                why.append("列表和查表对不上：这一页的筛选没按位表取数")
+        var mismatchNotes: [String] = []
+        var mismatchReal = false
+        if shown != maskHit {
+            mismatchNotes.append("标题那格是分类条的计数，它和列表不是一条路（4.432 起取不到会当场数，不该再差）")
+            mismatchReal = true
+        }
+        if listCount != maskHit {
+            if notHome {
+                mismatchNotes.append("当前不在「片库」分区（\(stages?.sectionRaw ?? "?")），列表是那一页自己的，和专区查表不可比")
+            } else if let st, st.final == listCount, st.mask == maskHit {
+                mismatchNotes.append("列表与查表差 \(abs(maskHit - listCount)) 条 = 去重 \(st.afterQuality - st.afterDedupe)"
+                                     + " + 隐藏 \(st.mask - st.afterHidden)"
+                                     + " + 搜索 \(st.afterHidden - st.afterQuery)"
+                                     + " + 画质/厂牌 \(st.afterQuery - st.afterQuality)"
+                                     + " —— 正常（去重是同一部片多版本并成一张卡），不是筛选出错")
+            } else if let st, st.final == listCount, st.mask != maskHit {
+                mismatchNotes.append("列表是按位表 \(st.mask) 条那版算的，这一趟查表是 \(maskHit) 条"
+                                     + "（差 \(abs(maskHit - st.mask)) 条，是算完之后位表又补过的；切一下区重算就一致，不算筛选出错）")
+            } else {
+                mismatchNotes.append("列表和查表对不上：这一页的筛选没按位表取数")
+                mismatchReal = true
             }
-            if shown != maskHit {
-                why.append("标题那格是分类条的计数，它和列表不是一条路（4.432 起取不到会当场数，不该再差）")
-            }
-            out.append("对不上： " + why.joined(separator: "；") + "。把这一行发我就能定位。")
+        }
+        if !mismatchNotes.isEmpty {
+            out.append((mismatchReal ? "对不上： " : "对账：") + mismatchNotes.joined(separator: "；")
+                       + (mismatchReal ? "。把这一行发我就能定位。" : ""))
+        }
+        if category == .cloud115 {
+            out.append("115 片库：\(cloudCount ?? 0) 部（这一页按文件夹浏览，不按专区位筛；"
+                       + "上面「列表」是主页那一套的筛选结果）")
         }
         // 列表会过移除名单，诊断的「查表」不过 —— 差出来的那批就在这儿。
         if !removedIDs.isEmpty || removedInZone > 0 {
@@ -310,7 +369,10 @@ enum ZoneDiag {
                     else { westernNoURL.append(label) }
                 }
             } else {
-                if !bundled { noBundle.append(label) }
+                if !bundled {
+                    // 4.435：光给番号没法补图（刚才 ARRIVE-2160 就查不到是谁），把片名一起带上
+                    noBundle.append(label + "（" + String(it.displayTitle.prefix(36)) + "）")
+                }
                 if !bundled, !cached, !own { noURL.append(label) }
             }
         }
