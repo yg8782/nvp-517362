@@ -879,20 +879,20 @@ final class CloudLibrary {
     ///
     /// 这几格的片**只可能来自「网盘里那个文件夹扫没扫」**，没有第二条来源。
     /// 所以批活闸拉下来也必须先把它们扫完 —— 跳过去就等于这一格永远不更新新片。
-    nonisolated static func isKeyMirrorFolder(_ name: String) -> Bool {
+    static func isKeyMirrorFolder(_ name: String) -> Bool {
         isWeeklyFolder(name) || isKakaSeries(name) || isLtxLadaPack(name)
             || isEutvbPack(name) || isSophiaFolder(name)
     }
 
     /// 上一轮扫盘的结论（给诊断报告直接引一行）：扫完几个目录、哪几个还没扫。
-    static var scanLastResult: String {
+    nonisolated static var scanLastResult: String {
         get { UserDefaults.standard.string(forKey: "nv.115.scan.last.v1") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "nv.115.scan.last.v1") }
     }
 
     /// 上一轮没扫到的目录名（断点续扫，落盘）。
     /// 一轮被掐断时不至于每轮都从队首重头来，排到后面的目录永远轮不到。
-    static var scanPending: [String] {
+    nonisolated static var scanPending: [String] {
         get { UserDefaults.standard.stringArray(forKey: "nv.115.scan.pending.v1") ?? [] }
         set {
             if newValue.isEmpty {
