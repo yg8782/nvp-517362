@@ -453,7 +453,8 @@ struct MLCard: View {
     private var cover: some View {
         ZStack(alignment: .topLeading) {
             MLRemoteImage(url: item.coverURL, maxPixel: 800, fill: true,
-                          alts: Array(item.coverCandidates.dropFirst()))
+                          alts: Array(item.coverCandidates.dropFirst()),
+                          captionTop: item.num, caption: item.cardTitle)
 
             LinearGradient(colors: [.black.opacity(0.45), .clear, .black.opacity(0.25)],
                            startPoint: .top, endPoint: .bottom)
@@ -525,6 +526,10 @@ struct MLRemoteImage: View {
     var fill: Bool = false
     /// 第一张拿不到时按顺序再试的地址（站上没图 / 缓存是脏的那一份时靠它兜底）
     var alts: [URL] = []
+    /// 全都没图时，卡面上写什么（番号 / 片名）。
+    /// 以前是一张灰底 + 一个「图片」小图标，六百张里有一半长这样，根本看不出是哪部片。
+    var captionTop: String = ""
+    var caption: String = ""
 
     @State private var image: UIImage?
     @State private var failed = false
@@ -545,9 +550,27 @@ struct MLRemoteImage: View {
                     .resizable()
                     .aspectRatio(contentMode: fill ? .fill : .fit)
             } else if failed {
-                Image(systemName: "photo")
-                    .font(.system(size: 18))
-                    .foregroundColor(Theme.dim.opacity(0.4))
+                if caption.isEmpty && captionTop.isEmpty {
+                    Image(systemName: "photo")
+                        .font(.system(size: 18))
+                        .foregroundColor(Theme.dim.opacity(0.4))
+                } else {
+                    // 没有真图就把番号和片名写上去：图的活儿等站上补齐，
+                    // 但「是哪部片」现在就该看得出来，别摆一张灰底。
+                    VStack(spacing: 5) {
+                        if !captionTop.isEmpty {
+                            Text(captionTop)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(Theme.gold.opacity(0.9))
+                        }
+                        Text(caption)
+                            .font(.system(size: 10))
+                            .foregroundColor(Theme.dim.opacity(0.85))
+                            .lineLimit(3)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 8)
+                }
             } else {
                 ProgressView().scaleEffect(0.7).tint(Theme.gold.opacity(0.7))
             }

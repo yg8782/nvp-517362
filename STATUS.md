@@ -4123,3 +4123,62 @@ Jasna「16998 · 16998」。**只有开屏停着的那一格是 0，切过去的
   · 二进制含新文案（列表·排序·加入时间 / 自有数据源 / 列表口径）
 - 真机待验：LTXDA 合集那一格应当从 7 部变回 519 部，且新丢进文件夹的排最前；
   诊断重跑时「这一区」三个数应当一致。
+
+### 4.437 真机反馈（12-17 06:04）：「新片压根没进 LTXDA 区」+「磁力库每日更新没封面」 -- 2026-12-17
+
+用户原话：**「115 库中 LTX 与 LADA 合集文件夹新加入的片子能看到，但到了 LTXDA 合集区就看不到，
+直白的说就是新加入的片子压根都没进这个区」**、**「磁力库每日更新的片子封面还是不显示」**。
+
+#### 1. 新片为什么进不了区：三段链，全都断在「扫盘」这一步
+
+① **扫盘每轮都被批活闸掐断，而且每轮都从队首重头扫**
+- `HeavyGuard` 只要主线程被按住 2 秒就拉闸（这台 iPad 上几乎是必然，两万多条扫一遍很重），
+  旧代码 `if HeavyGuard.aborted { break }`；4.435 只给「周更目录」开了豁免。
+- 目录顺序是 周更(0) → 卡卡(1) → **LTXDA 合集(2)** → TVB(3) → 索菲娅(4) → 其它(5)，
+  所以闸一拉，LTXDA 合集永远轮不到 —— 用户报告里那句「这一轮扫盘没跑完」不是偶发，是每次。
+- 新片只可能来自「那个文件夹扫没扫」，目录没扫 = 片单里没有 = 专区里没有。
+
+② **位表里「有这一行」不等于「这一位算对了」—— 老条目永远补不到**
+- `computeFiltered` 里 `missing` 只数「id 不在表里」；
+  `fillZoneInBackground` 里 `if base[it.id] != nil { continue }` 更是直接跳过。
+- 一部片先按普通 LTX 建了位，后来目录归并成 `115·LTX&LADA合集`，
+  那一位始终是 0，而两条路都当它「已经有了」→ 永远进不了区。
+  这就是「查表 519 部、列表 7 部」对不上的另一半。
+
+③ **两万多条的三段正则 + 整库 JSON 编码全在主线程**
+- 每轮扫盘都在主线程逐条跑 清标题 / 认番号 / 判画质，扫完一个目录还要在
+  主线程 `JSONEncoder().encode(24k 条)` 落盘 —— ①的闸就是这么被自己按下的。
+
+**修法（五处）**
+- `CloudLibrary.scan()`：新增 `force` 参数（手动同步传 true，全部目录都扫，不看闸）；
+  闸已拉时**按目录整块镜像的那几格一律扫完**（周更 / 卡卡 / LTXDA 合集 / 欧美TVB 中文合集 / 索菲娅），
+  其余目录 `continue` 跳过、记进 pending，不再 `break`。
+- 新增 `CloudLibrary.isKeyMirrorFolder()` / `scanPending`（落盘 `nv.115.scan.pending.v1`）：
+  **断点续扫** —— 上一轮没扫到的目录下一轮排最前面，一次只扫得动两个也能几轮轮完。
+- 新增 `CloudLibrary.scanLastResult`：这一轮扫完 X/Y、下一轮先扫哪几个，写进诊断。
+- 扫盘解析（`parseRow`）挪后台 `Task.detached`；`save()` 改成「主线程拍快照 + 串行队列编码」，
+  且只写最新那一版（`NVSaveCounter`）。主线程不再被这两段按住。
+- `AppStore.computeFiltered`：片库版本（`dataRevision`）一变，进到哪个区就给那个区
+  `fillZoneInBackground(missing:1, force:true)` 重判一次；补位里「这一位是 0 的」不再被跳过，
+  合并改 `mergeMasksOr`（按位或，不会抹掉别的专区位）。
+
+#### 2. 磁力库每日更新的片子没有封面：站的锅 + 客户端的锅
+
+- 站上那份 `<id>_0.webp` 是后台抓帖时存下来的；**本机今天现抓的那批 `imgN = 0`**，
+  但 `coverURL` 照样去请求这张不存在的图。
+- 那台站是单页站：请求不存在的路径回**首页 HTML（状态 200）**，解不出图 → 卡片永远灰底。
+- 而帖子里明明有原图（`fallback`，`forumPost` 已经抓到了），界面一个字都没用上。
+
+**修法**
+- `MagnetItem.coverURL`：站上有图用站上的；没有就退回帖子原图（`fallback`）。
+- 新增 `MagnetItem.coverCandidates`：站上图 → 原帖图床 → 按番号在片单库取（`/cvcode/CODE_s.jpg`）。
+- `MLRemoteImage` 支持 `alts`：第一张失败按顺序换下一张，不再第一张失败就摆占位；
+  卡片、详情页主图都接上。
+
+- 版本：4.437.0 / 489
+- 语法自检：132 个文件 · 0 问题
+- 改动文件：CloudLibrary.swift（关键目录豁免 / 断点续扫 / parseRow 后台 / save 异步 / force）、
+  AppStore.swift（片库版本变 → 整区重判）、VideoItem.swift（force 补位 + mergeMasksOr）、
+  MagnetLibrary.swift（封面候选 + 按番号取图）、MagnetLibraryView.swift（MLRemoteImage alts）、
+  MagnetDetailView.swift（主图 alts）、ZoneDiag.swift（扫盘进度行）、Cloud115View.swift（手动同步 force）、
+  project.yml
