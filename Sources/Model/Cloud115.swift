@@ -8,6 +8,10 @@ struct CloudFile: Identifiable, Hashable {
     let isVideo: Bool
     /// 这个文件所在的目录 id（115 的 cid）。找同目录字幕要用它
     var folderID: String = ""
+    /// 这个文件在 115 里「加入网盘」的时间（unix 秒，0 = 这趟接口没给）。
+    /// 4.436：LTXDA 合集这类按目录收的专区要「新加进来的排最前面」，
+    /// 115 的列表接口本来就带这个时间（`upt` / `pt` / `t`），以前解析出来只拿去排序就扔了。
+    var addedAt: Int = 0
 
     var id: String { pickcode }
 
@@ -794,7 +798,9 @@ final class Cloud115: @unchecked Sendable {
                     if Cloud115.isVideoName(name) || (item["class"] as? String) == "AVI" {
                         var f = CloudFile(pickcode: pc, name: name, size: size, isVideo: true)
                         f.folderID = (item["cid"] as? String) ?? cid
-                        rows.append((f, Cloud115.joinTime(item)))
+                        let ts = Cloud115.joinTime(item)
+                        f.addedAt = ts
+                        rows.append((f, ts))
                         newFiles += 1
                     }
                 } else if let sub = item["cid"] as? String, !sub.isEmpty {

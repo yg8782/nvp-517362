@@ -41,6 +41,11 @@ struct VideoItem: Identifiable, Hashable {
     /// 实际文件就是 1080。真高度在这儿，它说了算，谁标什么都不好使。
     var pxH: Int = 0
 
+    /// 这部片「加入 115 网盘」的时间（unix 秒，0 = 不知道）。
+    /// 4.436：LTXDA 合集这种按目录整块镜像的区，新丢进文件夹的片要排最前面。
+    /// 115 的列表接口自带这个时间，扫盘时记在 Node 上，这里带着用来排序。
+    var addedAt: Int = 0
+
     /// 这条片在官网核过的系列名 / 官网场景 id（片墙索引给的）。
     /// 片子自己说得出身份，就不用再去片名里猜 —— 猜错了用户点 Vixen 会串进别家的片。
     var seriesHint: String = ""
@@ -66,7 +71,8 @@ struct VideoItem: Identifiable, Hashable {
             "tags": tags, "res": res, "play": playPath, "embed": embedURL,
             "source": source, "label": label, "dur": duration, "page": pageURL,
             "actress": actress, "actressAll": actressAll, "size": sizeBytes,
-            "sitecover": siteCover, "series": seriesHint, "vg": vgHint
+            "sitecover": siteCover, "series": seriesHint, "vg": vgHint,
+            "h": pxH, "added": addedAt
         ]
         return VideoItem(json: json) ?? self
     }
@@ -78,7 +84,8 @@ struct VideoItem: Identifiable, Hashable {
          "date": date, "tags": tags, "res": res, "play": playPath, "embed": embedURL,
          "source": source, "label": label, "dur": duration, "page": pageURL,
          "actress": actress, "actressAll": actressAll, "size": sizeBytes,
-         "sitecover": siteCover, "series": seriesHint, "vg": vgHint]
+         "sitecover": siteCover, "series": seriesHint, "vg": vgHint,
+         "h": pxH, "added": addedAt]
     }
 
     /// 只有外站页面，只能内嵌播放
@@ -629,14 +636,16 @@ struct VideoItem: Identifiable, Hashable {
             var add: [String: UInt64] = [:]
             add.reserveCapacity(1024)
             var guardCount = 0
+            var filled = 0
             var lastPost = CFAbsoluteTimeGetCurrent()
             for it in list {
                 if base[it.id] != nil { continue }
                 guardCount += 1
                 if c == .eutvb {
-                    if cheapEutvb(it) { add[it.id] = (base[it.id] ?? 0) | c.bit }
+                    if cheapEutvb(it) { add[it.id] = (base[it.id] ?? 0) | c.bit; filled += 1 }
                 } else if c.matches(it, favorites: []) {
                     add[it.id] = c.bit
+                    filled += 1
                 }
                 if add.count >= 256 {
                     mergeMasks(add)
@@ -657,7 +666,17 @@ struct VideoItem: Identifiable, Hashable {
                 if guardCount >= 6000 { break }
             }
             mergeMasks(add)
-            maskLock.lock(); zoneFillRunning.remove(key); maskLock.unlock()
+            maskLock.lock()
+            zoneFillRunning.remove(key)
+            // 4.436：**补完就把位表版本号抬一格。**
+            //
+            // 用户那份 LTXDA 报告：查表 519 部、列表只有 7 部 —— 差的 512 部就是这一轮
+            // 刚扫进文件夹的新片。位是补进来了，可这一路（mergeMasks）刻意不抬版本号，
+            // 界面那份列表缓存只有收到 zoneFilled 通知才会重算；那条通知一秒最多一次、
+            // 两秒内还会被直接丢掉 —— 丢掉一次，列表就永远停在补位前那 7 部上。
+            // 抬一格版本号，`AppStore.syncMaskGeneration()` 下次取列表时会自己对上。
+            if filled > 0 { maskGen &+= 1 }
+            maskLock.unlock()
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: zoneFilledNote, object: nil)
             }
@@ -2319,6 +2338,7 @@ struct VideoItem: Identifiable, Hashable {
         self.seriesHint = (json["series"] as? String) ?? ""
         self.vgHint = (json["vg"] as? String) ?? ""
         self.pxH = VideoItem.parseSize(json["h"])
+        self.addedAt = VideoItem.parseSize(json["added"])
     }
 
     private static func parseSize(_ raw: Any?) -> Int {

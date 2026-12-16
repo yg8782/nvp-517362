@@ -263,11 +263,16 @@ enum ZoneDiag {
         //   标题 ≠ 查表 → 只是那个计数还没算完（不挡看片）
         var mismatchNotes: [String] = []
         var mismatchReal = false
-        if shown != maskHit {
+        // 4.436：磁力库 / XXXClub 片墙 / 索菲娅这三格**吃自己的数据源**，
+        // 压根不查位图表（查表恒 0 —— 报告里本来也写着「查表 0 正常」）。
+        // 可「标题计数」那格数的是它们自己的清单（磁力库 2223 部），
+        // 拿 2223 和查表 0 一比就报「对不上」，纯属误报。这三格不比。
+        let ownSourceZone = (category == .magnet || category == .xxxclub || category == .sophia)
+        if shown != maskHit && !ownSourceZone {
             mismatchNotes.append("标题那格是分类条的计数，它和列表不是一条路（4.432 起取不到会当场数，不该再差）")
             mismatchReal = true
         }
-        if listCount != maskHit {
+        if listCount != maskHit && !ownSourceZone {
             if notHome {
                 mismatchNotes.append("当前不在「片库」分区（\(stages?.sectionRaw ?? "?")），列表是那一页自己的，和专区查表不可比")
             } else if let st, st.final == listCount, st.mask == maskHit {
@@ -291,6 +296,12 @@ enum ZoneDiag {
         if category == .cloud115 {
             out.append("115 片库：\(cloudCount ?? 0) 部（这一页按文件夹浏览，不按专区位筛；"
                        + "上面「列表」是主页那一套的筛选结果）")
+        }
+        if ownSourceZone {
+            // 这三格的部数在它自己的清单里（磁力库 / 片墙 / 索菲娅），
+            // 标题那格的数就是它，跟位表无关 —— 写出来省得再对着「查表 0」猜。
+            out.append("自有数据源：\(shown) 部（这一区不按位表筛，"
+                       + "上面「列表」是主页那一套的筛选结果，不是这一页铺的卡）")
         }
         // 列表会过移除名单，诊断的「查表」不过 —— 差出来的那批就在这儿。
         if !removedIDs.isEmpty || removedInZone > 0 {

@@ -40,6 +40,10 @@ final class CloudLibrary {
         /// 这个文件在 115 里所在目录的 cid。压制组常把 .srt/.ass 跟片放一个目录，
         /// 找「同目录配套字幕」要靠它。老版本存下来的库里没有这个字段，取不到就当空。
         var cid: String? = nil
+        /// 这个文件在 115 里「加入网盘」的时间（unix 秒）。
+        /// 4.436：LTXDA 合集这种按目录整块镜像的专区，用户要「新加进来的排最前面」。
+        /// 老库里没有这个字段 → 可空，解码照旧；下次扫盘会从 115 的列表接口补上。
+        var addedAt: Int? = nil
 
         var is4K: Bool { h >= 2000 || res.uppercased().contains("4K") }
 
@@ -363,6 +367,8 @@ final class CloudLibrary {
     /// `videoItems` 之前是每来一次就现场把八千多条全转一遍（每条还要跑番号、
     /// 中字识别、免登录查询），而进一次 115 库页会连着转三遍——这就是那一顿卡。
     private var dataRev = 0
+    /// 片库内容动了多少版（主库重建签名要用：只改字段不增条数时也得重建）
+    var dataRevision: Int { dataRev }
     private var itemsRev = -1
     private var itemsCache: [VideoItem] = []
     /// 每次从磁盘载入片库 +1：后台算完番号回来时用它核对「这期间片库没被换过」
@@ -1925,6 +1931,13 @@ final class CloudLibrary {
                             v.folder = t.name
                         }
                         if !file.folderID.isEmpty, file.folderID != old.cid { v.cid = file.folderID }
+                        // 4.436：老库里没记「加入时间」的，这趟扫到就补上（补一次就够）。
+                        // LTXDA 合集按这个时间倒序排，不补的话老片永远沉在最后。
+                        if (v.addedAt ?? 0) == 0, file.addedAt > 0 {
+                            v.addedAt = file.addedAt
+                            collected[file.pickcode] = v
+                            touched += 1
+                        }
                         if renamed || nowCode != old.code || v.res != old.res || v.size != old.size {
                             collected[file.pickcode] = v
                             touched += 1
@@ -1983,7 +1996,8 @@ final class CloudLibrary {
                                                     cat: zone, res: resName, size: file.size, date: "",
                                                     folder: folderLabel,
                                                     h: 0, src: src,
-                                                    cid: file.folderID.isEmpty ? t.cid : file.folderID)
+                                                    cid: file.folderID.isEmpty ? t.cid : file.folderID,
+                                                    addedAt: file.addedAt > 0 ? file.addedAt : nil)
                     added += 1
                     freshHere += 1
                 }
@@ -2556,7 +2570,10 @@ final class CloudLibrary {
                 "label": n.cat == CloudLibrary.eutvbPackCat ? VideoItem.eutvbPackTag
                        : (n.cat == CloudLibrary.packCat ? "LTXDA 合集" : n.cat),
                 "dur": 0,
-                "size": Int(n.size)
+                "size": Int(n.size),
+                // 4.436：115 里的「加入网盘时间」带给条目 —— LTXDA 合集按它倒序排，
+                // 新丢进文件夹的片排最前面。
+                "added": n.addedAt ?? 0
             ]
             return VideoItem(json: json)
         }

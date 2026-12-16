@@ -316,6 +316,14 @@ final class AppStore: ObservableObject {
     /// （标题栏数字、筛选条数字、网格本身各问一遍），滚动时这个开销是卡顿的主要来源之一。
     /// 现在只在真正影响筛选的东西变了之后重算一次。
     private var filterCache: [VideoItem] = []
+    /// 上面那份列表是按哪个签名算出来的。
+    ///
+    /// 4.436：以前「缓存字典里没命中」就无条件把 `filterCache` 交出去 ——
+    /// 签名变了（片单多了一批新片）也照样发旧那份。用户那份 LTXDA 报告
+    /// 「列 表 7 部 / 查表 519 部」就是它：扫盘新加进文件夹的 512 部，
+    /// 位表已经认得，界面那份列表却还是补位前算好的 7 部。
+    /// 现在只有签名对得上才用缓存，对不上就当场重算。
+    private var filterCacheSig: String = ""
     private var filterDirty = true
     /// 本地封面文件的「在不在」也缓存一下：以前每张卡每帧都去碰一次文件系统
     private var localCoverExists: [String: Bool] = [:]
@@ -488,9 +496,19 @@ final class AppStore: ObservableObject {
                 guard self.section == .home else { return }
                 // 后台补位是一批一批来的（每 256 条一次），一秒最多刷一次；
                 // 这里再兜一道：两次重排至少隔 1.5 秒，别让补位把界面拖成幻灯片。
+                //
+                // 4.436：**节流不能把最后那一次丢掉。** 以前「还不到 1.5 秒」直接 return，
+                // 而补位一般在几十毫秒内就收尾 —— 通知被丢掉一次，界面那份列表就永远
+                // 停在补位前那一批上（LTXDA 报告：列表 7 部 / 查表 519 部）。
+                // 现在改成排到点再刷：隔多久就等多久，保证最后一定会重算一次。
                 let now = CFAbsoluteTimeGetCurrent()
-                if now - self.lastZoneFillRefresh < 1.5 { return }
+                let wait = 1.5 - (now - self.lastZoneFillRefresh)
+                if wait > 0 {
+                    self.scheduleZoneFillRefresh(after: wait)
+                    return
+                }
                 self.lastZoneFillRefresh = now
+                self.zoneFillRefreshPending = false
                 self.filterDirty = true
                 self.filterCacheDict.removeAll(keepingCapacity: true)
                 self.objectWillChange.send()
@@ -703,7 +721,11 @@ final class AppStore: ObservableObject {
             "\(input.local.count)", "\(input.weekly.count)",
             "\(input.xxx.count)", "\(input.hidden.count)",
             input.local.first?.id ?? "", input.local.last?.id ?? "",
-            input.remote.first?.id ?? "", input.remote.last?.id ?? ""
+            input.remote.first?.id ?? "", input.remote.last?.id ?? "",
+            // 4.436：115 片库的版本号也进签名。只改字段不增条数时（比如扫盘给老片
+            // 补上「加入网盘时间」、按目录补标签）条数没变，以前这一句就直接跳过重建，
+            // 主库那份还是旧的。
+            "\(CloudLibrary.shared.dataRevision)"
         ].joined(separator: "|")
         if sig == lastBuildSig, !items.isEmpty { return }
         lastBuildSig = sig
@@ -2032,12 +2054,14 @@ final class AppStore: ObservableObject {
         if !filterDirty {
             if let hit = filterCacheDict[sig] {
                 filterCache = hit
+                filterCacheSig = sig
                 return hit
             }
-            return filterCache
+            if filterCacheSig == sig { return filterCache }
         }
         let list = computeFiltered()
         filterCache = list
+        filterCacheSig = sig
         // 4.432：**空结果不缓存。**
         //
         // 表还在装的时候算出来的空列表，签名跟后来一模一样，版本号又因为
@@ -2306,6 +2330,16 @@ final class AppStore: ObservableObject {
         // MissAV 无码破解区：去重之后统一按发行日期 新 → 旧
         if section == .home && category == .missav {
             list = Self.sortedByRelease(list, feedOrder: missavFeedOrder)
+        }
+
+        // 4.436：**LTXDA 合集按「加入 115 的时间」新 → 旧。**
+        //
+        // 这一格是 115 里「LTX与LADA无码破解合集」那个文件夹的镜像 ——
+        // 用户的口径是「新丢进文件夹的片子排在前面」。以前这一区不排序，
+        // 列表顺序就是片库合并后的原顺序（4K 在前、同档按片名），新片不知道沉在哪。
+        // 现在按 115 列表接口给的加入时间倒序，新加的永远排在最前。
+        if section == .home && category == .ltxLadaPack {
+            list = Self.sortedByAdded(list)
         }
         stage.final = list.count
         lastListStages = stage
@@ -2596,6 +2630,24 @@ final class AppStore: ObservableObject {
     /// 绝不能让没日期的片排在最前面冒充新片。
     /// 当前年份：只在启动时问一次 Calendar（「月份-日期」这种日期要拿它补年份）
     private static let currentYear: Int = Calendar.current.component(.year, from: Date())
+
+    /// 按「加入 115 网盘的时间」新 → 旧 排一次（LTXDA 合集这类按目录镜像的区）。
+    ///
+    /// 4.436：时间从 115 的列表接口来（`upt` / `pt` / `t`，见 `Cloud115.joinTime`），
+    /// 扫盘时记在 `Node.addedAt` 上、随条目带进 `VideoItem.addedAt`。
+    /// 没这个时间的老条目（0）沉到最后，再按片名兜底，保证每次打开顺序都一样。
+    private static func sortedByAdded(_ list: [VideoItem]) -> [VideoItem] {
+        guard list.count > 1 else { return list }
+        NVStage.enter("列表·排序·加入时间")
+        var idx = Array(0..<list.count)
+        idx.sort { a, b in
+            let ka = list[a].addedAt
+            let kb = list[b].addedAt
+            if ka != kb { return ka > kb }
+            return list[a].title < list[b].title
+        }
+        return idx.map { list[$0] }
+    }
 
     /// 按「发行日期 新 → 旧」整表排一次。
     /// 以前是把 dateKey 塞在比较器里现算——一次排序几万次比较，
@@ -2892,6 +2944,22 @@ final class AppStore: ObservableObject {
     /// 每画一次就是 25 × 三千多条 = 十万次匹配 —— 用户点「切换」那一下卡成不动，
     /// 主要就是这儿。现在按专区缓存一份，片子/收藏变了才重算。
     private var lastZoneFillRefresh: CFAbsoluteTime = 0
+    /// 节流窗口里被推迟的那次刷新（4.436，见 zoneFillSub）
+    private var zoneFillRefreshPending = false
+    
+    private func scheduleZoneFillRefresh(after delay: TimeInterval) {
+        guard !zoneFillRefreshPending else { return }
+        zoneFillRefreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, delay)) { [weak self] in
+            guard let self else { return }
+            self.zoneFillRefreshPending = false
+            guard self.section == .home else { return }
+            self.lastZoneFillRefresh = CFAbsoluteTimeGetCurrent()
+            self.filterDirty = true
+            self.filterCacheDict.removeAll(keepingCapacity: true)
+            self.objectWillChange.send()
+        }
+    }
     private var catCountCache: [String: Int] = [:]
     /// 上一次「按哪一版位表」数的专区条数。
     ///
