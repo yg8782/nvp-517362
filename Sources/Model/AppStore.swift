@@ -2381,7 +2381,13 @@ final class AppStore: ObservableObject {
         // 用户的口径是「新丢进文件夹的片子排在前面」。以前这一区不排序，
         // 列表顺序就是片库合并后的原顺序（4K 在前、同档按片名），新片不知道沉在哪。
         // 现在按 115 列表接口给的加入时间倒序，新加的永远排在最前。
-        if section == .home && category == .ltxLadaPack {
+        // 4.445：**不再限定「首页那一栏」。**
+        //
+        // 用户从「115 库」这一栏点进 LTXDA 合集时 `section` 不是 `.home`，
+        // 排序整个被跳过 —— 同一个区从首页进去是按加入时间排、从 115 库进去就按片库原顺序，
+        // 新片沉在后面，看着还是「没进来」。这一格是网盘目录的镜像，
+        // 不管从哪个入口进都该按加入时间新 → 旧。
+        if category == .ltxLadaPack {
             list = Self.sortedByAdded(list)
         }
         stage.final = list.count
@@ -2463,11 +2469,15 @@ final class AppStore: ObservableObject {
                 // 所以优先留 owner，再比画质/体积。
                 let keepOld = packCoverBlocked.contains(out[at].id)
                 let keepNew = packCoverBlocked.contains(it.id)
+                let newestAdded = max(out[at].addedAt, it.addedAt)
+                let newestSeen = max(out[at].firstSeen, it.firstSeen)
                 if keepOld && !keepNew {
                     out[at] = it
                 } else if keepOld == keepNew, Self.keepBetter(it, than: out[at]) {
                     out[at] = it
                 }
+                if out[at].addedAt < newestAdded { out[at].addedAt = newestAdded }
+                if out[at].firstSeen < newestSeen { out[at].firstSeen = newestSeen }
             } else {
                 pos[key] = out.count
                 out.append(it)
@@ -2511,7 +2521,12 @@ final class AppStore: ObservableObject {
             let k = zoneFilmKey(it)
             guard !k.isEmpty else { out.append(it); continue }
             if let at = pos[k] {
+                // 同 `dedupeByIdentity`：时间并到留下的那张卡上，别让新片的加入时间丢掉
+                let newestAdded = max(out[at].addedAt, it.addedAt)
+                let newestSeen = max(out[at].firstSeen, it.firstSeen)
                 if keepZoneBetter(it, than: out[at]) { out[at] = it }
+                if out[at].addedAt < newestAdded { out[at].addedAt = newestAdded }
+                if out[at].firstSeen < newestSeen { out[at].firstSeen = newestSeen }
             } else {
                 pos[k] = out.count
                 out.append(it)
@@ -2559,7 +2574,18 @@ final class AppStore: ObservableObject {
                 continue
             }
             if let at = pos[k] {
+                // 4.445：**合并时把「加入网盘时间 / 首次进库时间」并到留下的那张卡上。**
+                //
+                // 用户往「LTX与LADA无码破解合集」里丢了一部新片，可同一番号库里早就有
+                // 4K 老版本 —— `keepBetter` 按画质让老卡留下了，新丢进来的那份被并掉。
+                // 片子确实在库里（报告里查表 614 就是证据），可留下的是老卡、老卡的
+                // addedAt 还是几年前那个数，一按加入时间倒序就沉回几百名之后，
+                // 用户看到的就是「新加入的片子压根没进来」。时间取两者最新，卡还是那一张。
+                let newestAdded = max(out[at].addedAt, it.addedAt)
+                let newestSeen = max(out[at].firstSeen, it.firstSeen)
                 if Self.keepBetter(it, than: out[at]) { out[at] = it }
+                if out[at].addedAt < newestAdded { out[at].addedAt = newestAdded }
+                if out[at].firstSeen < newestSeen { out[at].firstSeen = newestSeen }
             } else {
                 pos[k] = out.count
                 out.append(it)
@@ -2686,10 +2712,21 @@ final class AppStore: ObservableObject {
         // 4.442：没有「加入网盘时间」的那批（115 老接口 / 转存常给 0）用「第一次进库时间」兜底。
         // 以前一律按 0 沉到最后 —— 用户刚丢进文件夹的新片就排在几百张卡之后，
         // 打开这一区只看得到开头那几排老片，报的就是「新片压根没进来」。
+        // 4.445：**优先用「本机第一次扫到它的时间」，115 那个时间只做兜底。**
+        //
+        // 4.436 起这一区按 115 列表接口给的 `upt` / `pt` 排，可那个时间是
+        // **文件原来被上传的时间**，不是「用户什么时候把它丢进这个文件夹」——
+        // 合集目录里的片大半是从别处转存进来的，upt 保留着几年前的原始时间。
+        // 于是用户今天刚丢进去的新片，时间戳是 2022 年，按倒序一排列在几百张卡之后，
+        // 打开这一区根本看不到 —— 他连着几次报「新加入的片子压根没进来」就是这里。
+        //
+        // 真正能表达「什么时候进来的」只有本机这条：扫盘第一次见到它时记的 `seenAt`
+        // （见 `CloudLibrary` 扫盘入库那段），随条目带成 `firstSeen`。
+        // 老库里的片子没有这个字段（0），再退回 115 那个时间兜底 —— 顺序不变。
         func key(_ i: Int) -> Int {
             let v = list[i]
-            if v.addedAt > 0 { return v.addedAt }
-            return v.firstSeen > 0 ? v.firstSeen : 0
+            if v.firstSeen > 0 { return v.firstSeen }
+            return v.addedAt > 0 ? v.addedAt : 0
         }
         var ks = [Int](repeating: 0, count: list.count)
         for i in 0..<list.count { ks[i] = key(i) }

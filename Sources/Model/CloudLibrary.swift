@@ -861,10 +861,55 @@ final class CloudLibrary {
         if WesternScene.westernFolder(f) {
             return FolderPlan(cat: "115·欧美", src: "欧美", zone: "欧美TVB")
         }
+        // 4.445：日系无码 / 破解那一路的落地目录。
+        //
+        // 用户 115 里这类目录名五花八门：「神木丽无码破解合集」「HEYZO 无码合集」「日本无码」
+        // 「无码流出」「MDON系列 4K原档合集」「JUX_766 原盘」…… 以前 `plan` 一条都认不出
+        // （只认 ltx / jasna / lada / 4k无码 / 有码破解）。**认不出 = 这个目录整个不扫**，
+        // 里面的片永远进不了任何专区 —— 用户报的「115 库对应专区文件夹全都重新设置、
+        // 新片子进不去对应专区」，大头就是这一批（他那份诊断里认不出的是 658 个目录）。
+        if isJapaneseRawFolder(f) {
+            return FolderPlan(cat: "115·无码破解", src: "日本无码", zone: "无码破解")
+        }
         // 名字里带「国产 / 大陆 / 国内」的目录：首页早把国产那一格撤了，
         // 扫进来没有任何地方显示（以前就是这一条，让他 115 库里堆了三千多条国产）。
         // 和「认不出的目录」一样处理：不扫。
         return nil
+    }
+
+    /// 日系无码 / 破解那一路的落地目录（用户网盘里这类目录名很不统一）。
+    ///
+    /// 判据是「宁可漏、不许误收」：剧集 / 动画 / 游戏 / 纪录片 / 教程这些目录名里
+    /// 也会出现「原盘」「合集」，收进来就是几千条杂物，把预热和扫盘一起拖死。
+    /// 所以先排掉这些，再只认明确的日系信号。
+    nonisolated static func isJapaneseRawFolder(_ name: String) -> Bool {
+        let s = name.lowercased().replacingOccurrences(of: " ", with: "")
+        for bad in ["电视剧", "剧集", "连戏剧", "港剧", "粤语", "综艺", "动画", "动漫",
+                    "剧场版", "游戏", "模拟器", "rom", "纪录片", "有声", "评书", "漫画",
+                    "教材", "中医", "课程", "教程", "演唱会", "短剧", "电影"] {
+            if s.contains(bad) { return false }
+        }
+        // 国产那一路不是日系无码（首页也没有国产格，收进来没地方显示）
+        for cn in ["国产", "大陆", "国内", "麻豆", "91", "探花", "约炮", "抖音", "快手", "电报"] {
+            if s.contains(cn) { return false }
+        }
+        for key in ["无码", "無碼", "破解", "流出", "fc2", "heyzo", "carib", "1pondo",
+                    "10musume", "东京热", "一本道", "加勒比"] {
+            if s.contains(key) { return true }
+        }
+        // 「原档 / 原盘」歧义大（港片、DVD 原盘也叫这个名），得再带个日系信号才收：
+        // 要么写 4K/FHD/1080，要么目录名里有番号样式（jux_766、mdon-025 这种）。
+        if s.contains("原档") || s.contains("原盤") || s.contains("原盘") {
+            if s.contains("4k") || s.contains("fhd") || s.contains("1080") { return true }
+            if let r = s.range(of: "[a-z]{2,5}[-_]?\\d{3,5}", options: .regularExpression) {
+                let hit = String(s[r])
+                // dvd2017 / bd1080 这种是碟号不是番号
+                if !hit.hasPrefix("dvd") && !hit.hasPrefix("bd") && !hit.hasPrefix("iso") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     static func sourceOf(_ name: String) -> String? {
@@ -1699,9 +1744,21 @@ final class CloudLibrary {
             CloudLibrary.mirrorSyncLog[key] = "刚启动，先让界面稳住，这一轮没补扫"
             return 0
         }
-        guard !scanningOne else {
-            CloudLibrary.mirrorSyncLog[key] = "正在补扫别的目录（或全盘扫在跑），这一轮跳过"
-            return 0
+        // 4.445：全盘扫在跑时**排队等它结束再补**，不再直接放弃。
+        //
+        // 报告里那句「全盘扫在跑 / 正在补别的目录，这次没扫」就是这个分支：
+        // 用户进这一区时后台正巧在全盘扫（二十几个目录要跑一会儿），这一区这一轮就压根没补 ——
+        // 他连着几次报「新加进去的片子没进来」，有一半撞在这个窗口上。
+        // 现在最多等 30 秒，全盘扫一结束立刻补这一个目录（只列一个目录，1～3 次请求）。
+        if scanningOne || scanning {
+            let deadline = Date().addingTimeInterval(30)
+            while (scanningOne || scanning) && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            if scanningOne || scanning {
+                CloudLibrary.mirrorSyncLog[key] = "全盘扫还在跑（等了 30 秒），这一轮没补，下一轮补"
+                return 0
+            }
         }
         if let t = CloudLibrary.mirrorSyncAt[key],
            Date().timeIntervalSince(t) < minGap {
