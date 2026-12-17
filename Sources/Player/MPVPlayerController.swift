@@ -226,6 +226,14 @@ final class MPVPlayerController: UIViewController {
     private var loadStartedAt: Double = 0
     private var rescueStage = 0
     private var pictureSeen = false
+    /// 首帧出现的时刻 + 已经打过的里程碑（3s / 10s）。
+    /// 4.443.1：崩溃留痕里最后一步是 `first-frame` 的那一台，死的其实是
+    /// 「出画之后那几秒」——重建渲染管线、UI 刷新、解码队列刚满，全挤在这一段。
+    /// 过去这段只留一行 first-frame 就没有下文了，等于把最危险的一段留成黑箱。
+    private var firstFrameAt: Double = 0
+    private var frameMilestones: Set<Int> = []
+    /// 首帧后「算过关」的定时确认（12 秒），只挂一次
+    private var stableCheckScheduled = false
     /// 量到（或手动裁）之后回话给界面，把设置里的那三根滑杆填成实际的数
     var fillCropReport: ((Double, Double, Double) -> Void)?
 
@@ -351,7 +359,13 @@ final class MPVPlayerController: UIViewController {
             mpv_set_option_string(handle, "hwdec", "no")
         }
         // 软解时留出主线程和渲染线程的余量；A10X 六核全占反而会跟界面抢核
-        mpv_set_option_string(handle, "vd-lavc-threads", "4")
+        // L3（最保守档）：解码线程减半 —— A10X 六核被软解吃满时，渲染线程反而抢不到核，
+        // 首帧之后的崩溃常常就是渲染侧被挤到超时。这个数只影响软解。
+        let bootLevel = PlayGuard.safeLevel
+        mpv_set_option_string(handle, "vd-lavc-threads", bootLevel >= 3 ? "2" : "4")
+        if bootLevel >= 1 {
+            NVTrace.mark("kernel-guard", "起播保守档 L\(bootLevel)（上次死在起播/首帧）")
+        }
 
         // 缓存：网络 HLS 稳一点。缓存给足，拖进度才不用每次都等上游
         // 三档由用户在「播放内核」里选：省内存 / 标准 / 多缓存。
@@ -432,7 +446,9 @@ final class MPVPlayerController: UIViewController {
         // 4K/2K 原档继续 bilinear（缩小最省），1080p 及以下换 bicubic（要放大，bilinear 会糊）。
         // 设置 → 播放内核里指定了具体算法（bilinear / bicubic / lanczos）就直接用它，不再自动切。
         let scalerChoice = KernelSettings.scaler
-        let startScaler = scalerChoice == .auto ? "bilinear" : scalerChoice.rawValue
+        // 保守档一律 bilinear 起步：重建管线的那一下是首帧崩溃的头号嫌疑
+        let startScaler = bootLevel >= 2 ? "bilinear"
+            : (scalerChoice == .auto ? "bilinear" : scalerChoice.rawValue)
         mpv_set_option_string(handle, "scale", startScaler)
         mpv_set_option_string(handle, "cscale", startScaler)
         mpv_set_option_string(handle, "tscale", "oversample")
@@ -585,6 +601,9 @@ final class MPVPlayerController: UIViewController {
         pictureSeen = false
         loadStartedAt = Date().timeIntervalSince1970
         rescueStage = 0
+        firstFrameAt = 0
+        frameMilestones.removeAll()
+        stableCheckScheduled = false
         if cropDetectRunning { stopCropDetect() }
         composeVideoFilters()
         applyFillGeometry()
@@ -606,6 +625,9 @@ final class MPVPlayerController: UIViewController {
         pendingSeekAfterLoad = pos.isFinite && pos > 1 ? pos : nil
         pictureSeen = false
         loadStartedAt = Date().timeIntervalSince1970
+        firstFrameAt = 0
+        frameMilestones.removeAll()
+        stableCheckScheduled = false
         command("loadfile", args: [url.absoluteString, "replace"])
         setPaused(false)
     }
@@ -838,8 +860,44 @@ final class MPVPlayerController: UIViewController {
     /// 设置里手动指定了算法（bilinear / bicubic / lanczos）就不再做这个自动判断，
     /// 用户选什么就是什么——选了 lanczos 就是明知道费性能也要锐。
     private var scalerApplied = ""
+    /// 首帧之后那一段「观察期」。
+    ///
+    /// 4.443 用户报的 `crash-signal 11 · 最后一步 first-frame`：画面上来了才被信号打死。
+    /// 那几秒里同时发生的三件事 —— 按真实分辨率重建渲染管线、尺寸变化触发 UI 刷新、
+    /// 解码/渲染队列刚填满 —— 全靠一行 first-frame 记着，死了也分不出是哪一件。
+    /// 现在：12 秒后进度真的在走，才认这一关过了；中间再加两个里程碑留痕。
+    private func scheduleStableCheck(w: Int, h: Int) {
+        guard !stableCheckScheduled else { return }
+        stableCheckScheduled = true
+        let tag = "\(w)x\(h)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.pictureSeen else { return }
+            let pos = max(self.state.time, self.getDouble("time-pos"))
+            guard pos > 1.0 else {
+                NVTrace.mark("player-warmup", "首帧后 12 秒但进度没走 · \(tag)")
+                return
+            }
+            NVTrace.mark("player-stable", "首帧后 12 秒 · 进度 \(String(format: "%.1f", pos))s · \(tag)")
+            // 这一关过了，把保守档降一级（死循环那台不会再被一崩到底）
+            PlayGuard.warmedUp()
+            // 用户正常退出播放页时留下的旗现在可以收了（只是「死在起播」的判定旗）
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.pictureSeen else { return }
+            NVTrace.mark("player-stable", "首帧后 30 秒 · 档 L\(PlayGuard.safeLevel) · \(tag)")
+        }
+    }
+
     private func applyScalerIfNeeded(width: Int) {
         guard width > 0 else { return }
+        // 4.443.1：保守档（L2/L3）不切缩放算法。
+        // 切这一下会让 mpv 重建整条视频渲染管线 —— 首帧之后的崩溃里它嫌疑最大，
+        // 而保守档本来就是要「能看」不要「最清」。
+        if PlayGuard.safeLevel >= 2 { return }
+        // 首帧刚出来那 5 秒也不切：等管线彻底稳了再说。
+        // 以前是「ticker 第一次看到宽高就切」，正好撞在出画那一瞬间。
+        if !pictureSeen || firstFrameAt <= 0 { return }
+        if Date().timeIntervalSince1970 - firstFrameAt < 5 { return }
         let manual = KernelSettings.scaler
         let want = manual == .auto ? (width >= 1800 ? "bilinear" : "bicubic") : manual.rawValue
         guard want != scalerApplied else { return }
@@ -1017,11 +1075,16 @@ final class MPVPlayerController: UIViewController {
                     KernelSettings.clearBlackScreenRecord()
                     // 首帧留痕：下次异常退出时，从「建内核完成」到「真有画面」
                     // 中间卡没卡、卡多久，一眼能分开
-                    NVTrace.mark("first-frame", "\(w)x\(h)")
-                    // 真出画面了：起播这一关过了，下一部不用再背「省内存起步」这份保守
-                    PlayGuard.arm(false)
-                    PlayGuard.armSafe(false)
-                    PlayGuard.leavePlayer()
+                    self.firstFrameAt = Date().timeIntervalSince1970
+                    self.frameMilestones.removeAll()
+                    NVTrace.mark("first-frame", "\(w)x\(h) · 档 L\(PlayGuard.safeLevel)")
+
+                    // ⚠️ 4.443.1：这里**不再**一出画面就把三面旗全收掉。
+                    // 用户报的 `crash-signal 11 · 最后一步 first-frame` 就是出画之后才死的；
+                    // 旧逻辑在首帧把 entered / slim / safe 全清 → 下一轮还按默认档起播 → 再崩。
+                    // 现在就等「首帧后稳定播 12 秒」再降级（见 scheduleStableCheck）：
+                    // 这 12 秒里要是被信号打死，留痕会写着 first-frame，下一轮自动往保守档挪一级。
+                    self.scheduleStableCheck(w: w, h: h)
                     // 画质增强已下线：画面出来之后不再补挂任何滤镜
                 }
             } else if self.loadStartedAt > 0 {
@@ -1115,6 +1178,16 @@ final class MPVPlayerController: UIViewController {
                     self.lastCapturedSubText = line
                     let at = self.state.time > 0 ? self.state.time : t
                     self.onEmbeddedSubText?(line, at)
+                }
+            }
+            // 首帧后的里程碑（3 秒 / 10 秒）。崩在这一段时，留痕能指到具体哪一秒，
+            // 不用再只看到一行 first-frame 猜到底死在哪。
+            if self.firstFrameAt > 0 {
+                let el = Date().timeIntervalSince1970 - self.firstFrameAt
+                for ms in [3, 10] where el >= Double(ms) && !self.frameMilestones.contains(ms) {
+                    self.frameMilestones.insert(ms)
+                    NVTrace.mark("first-frame+\(ms)s",
+                                 "\(self.state.videoWidth)x\(self.state.videoHeight) · 掉帧 \(self.state.dropFrames)/\(self.state.decoderDropFrames)")
                 }
             }
             if changed { self.emit() }

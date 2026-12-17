@@ -128,7 +128,34 @@ enum PlayGuard {
     /// 还是闪，下一条留痕会直接写着 crash-signal，我们照着那条降。
     private static let safeKey = "nv.play.safe"
 
-    static var safe: Bool { UserDefaults.standard.bool(forKey: safeKey) }
+    static var safe: Bool { safeLevel >= 2 }
+
+    /// 起播保守等级。0 = 默认（gpu-next + 硬解）；1 = 只收内存；2 = 老渲染后端 + 软解；
+    /// 3 = 最保守（老后端 + 软解 + 不切缩放算法 + 解码线程减半）。
+    ///
+    /// 为什么要有等级：4.443 用户报的这条留痕是
+    /// 「crash-signal 11 · 最后一步 first-frame」——**画面已经出来了**才被信号打死。
+    /// 而老逻辑在首帧那一刻就把 entered / slim / safe 三面旗全收掉，
+    /// 于是下一轮启动判定「上次死得不算起播」，又按 gpu-next + 硬解起播，再崩一次，
+    /// 死循环 —— 用户看到的就是「新版和旧版毛病一样」。
+    /// 现在：首帧**不算过关**，得稳定播一段（MPVPlayerController 里 12 秒）才降级；
+    /// 而且降级是「一级一级往下」，不再一刀切回默认。
+    private static let levelKey = "nv.play.safe.level"
+
+    static var safeLevel: Int {
+        get {
+            let d = UserDefaults.standard
+            // 老版本只写过一个布尔 safe（=老后端+软解），迁移成 2
+            if d.object(forKey: levelKey) == nil, d.bool(forKey: safeKey) { return 2 }
+            return max(0, min(3, d.integer(forKey: levelKey)))
+        }
+        set {
+            let v = max(0, min(3, newValue))
+            UserDefaults.standard.set(v, forKey: levelKey)
+            // 兼容老代码/老诊断里读的布尔
+            UserDefaults.standard.set(v >= 2, forKey: safeKey)
+        }
+    }
 
     /// 上一次异常退出停在起播这一段吗？
     static func evaluate(lastLine line: String, crashLine: String = "") {
@@ -137,21 +164,50 @@ enum PlayGuard {
                      "west-pick-start", "west-pick-done", "west-cloud-done",
                      "ui-build-start", "ui-build-done", "ui-l0", "ui-l1", "ui-l2",
                      "surface-branch", "gesture-built", "cloud-fetch-start",
-                     "kernel-build-queued", "kernel-build-start", "kernel-build-done"]
+                     "kernel-build-queued", "kernel-build-start", "kernel-build-done",
+                     // ↓ 4.443.1 补：画面已经出来之后才死的那一类
+                     "kernel-cache", "first-frame", "player-stable"]
         // 标记优先：进过播放页还没好好出来 = 就是死在起播这一段。
         // 字面匹配留着兜底（标记之前的老记录没有旗）。
         let inPlayer = diedInPlayer || steps.contains(where: { line.contains($0) })
         arm(inPlayer)
-        // 信号打死 + 死在这一段 → 这一轮直接走安全起播
+        // 信号打死 + 死在这一段 → 这一轮往更保守那档挪
         let signalled = crashLine.contains("crash-signal") || crashLine.contains("crash-exception")
-        UserDefaults.standard.set(inPlayer && signalled, forKey: safeKey)
+        if inPlayer, signalled {
+            // 0/1 → 2（老后端 + 软解）；2 → 3（再收一层）
+            let cur = safeLevel
+            safeLevel = cur >= 2 ? min(3, cur + 1) : 2
+            NVTrace.mark("play-guard", "上一轮死在起播/首帧 → 这一轮保守档 L\(safeLevel)")
+        } else if !inPlayer, safeLevel > 2 {
+            // 上一轮好好地活到了其它地方（不是起播死的），把最保守那档收回来一层，
+            // 但 2 档（老后端+软解）留着不动 —— 那是「这台机器默认档会崩」的结论。
+            safeLevel = 2
+        }
         // 337：同一份现场也用来判断「要不要先上轻量播放页」
         NVLiteUI.evaluate(lastLine: line, crashLine: crashLine)
     }
 
-    /// 出画面了就解除，别一直背着这份保守。
+    /// 首帧之后稳定播了一段才调：这时候才把「很保守」那档往下收回一层。
+    /// 12 秒这个数不是拍脑袋：4.443 首帧崩的那台，崩点就在出画后重建渲染管线那几秒。
+    static func warmedUp() {
+        let cur = safeLevel
+        if cur >= 3 { safeLevel = 2 }
+        else if cur == 1 { safeLevel = 0 }
+        // L2 故意不动：这一档是「默认档在这台机器上首帧会崩」的结论，
+        // 这次本来就是靠它才稳住 12 秒的，不能反过来拿它当证据把档收回去。
+        // 想回默认，设置页那颗「恢复默认起播档」自己点。
+        arm(false)
+    }
+
+    /// 出画面了就解除，别一直背着这份保守（老调用点保留，实际按等级走）。
     static func armSafe(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: safeKey)
+        if on { safeLevel = max(2, safeLevel) } else if safeLevel >= 2 { return }
+    }
+
+    /// 设置页那颗「恢复默认起播」：用户自己确认这台机器默认档没事了，就清回 L0。
+    static func resetToDefault() {
+        safeLevel = 0
+        arm(false)
     }
 }
 
@@ -604,7 +660,7 @@ enum NVTrace {
         }
         d.set(true, forKey: K.alive)
         // 插一条分界线：下次报错时一眼看出哪些是这一轮留下的
-        mark("launch", PlayGuard.slim ? "起播走省内存档" : "")
+        mark("launch", "起播档 L\(PlayGuard.safeLevel)" + (PlayGuard.slim ? " · 省内存" : ""))
         startWatch()
         // 正常启动 20 秒后也镜像一份到 Documents：
         // 不卡的时候用户同样能到「文件 → 我的 iPad → 夜匣」把它取出来。
@@ -660,7 +716,10 @@ enum NVTrace {
     /// 整份留痕（给「复制」按钮用）
     static func report() -> String {
         let head = "上次异常退出停在：\(lastLine)\n"
-        let guardLine = PlayGuard.slim ? "这一轮起播：省内存档（上次死在起播）\n" : ""
+        let lv = PlayGuard.safeLevel
+        let guardLine = lv >= 2
+            ? "这一轮起播：保守档 L\(lv)（老渲染后端 + 软解，上次死在起播/首帧）\n"
+            : (PlayGuard.slim ? "这一轮起播：省内存档（上次死在起播）\n" : "")
         guard let url = fileURL,
               let text = try? String(contentsOf: url, encoding: .utf8) else {
             return head + guardLine + "（本机没有留痕文件）"

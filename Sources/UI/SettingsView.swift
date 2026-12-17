@@ -1482,6 +1482,14 @@ struct SettingsView: View {
 private struct NVTraceCard: View {
     @State private var copied = ""
 
+    private var playGuardNote: String {
+        let lv = PlayGuard.safeLevel
+        if lv >= 3 { return "这一轮起播：最保守档 L3（老渲染后端 + 软解 + 解码线程减半）——上次死在起播/首帧" }
+        if lv >= 2 { return "这一轮起播：保守档 L2（老渲染后端 + 软解）——上次死在起播/首帧" }
+        if PlayGuard.slim { return "这一轮起播：省内存档（上次停在起播那一段）" }
+        return "这一轮起播：按你选的缓存档"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(NVTrace.lastLine)
@@ -1493,9 +1501,21 @@ private struct NVTraceCard: View {
                 .foregroundColor(Theme.dim.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(PlayGuard.slim ? "这一轮起播：省内存档（上次停在起播那一段）" : "这一轮起播：按你选的缓存档")
+            Text(playGuardNote)
                 .font(.system(size: 11))
                 .foregroundColor(Theme.dim.opacity(0.6))
+            if PlayGuard.safeLevel >= 2 {
+                Button {
+                    PlayGuard.resetToDefault()
+                    copied = "已恢复默认档，下一部片起播生效"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { copied = "" }
+                } label: {
+                    Text("恢复默认起播档（这几部还是放不出来再点回去）")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Theme.gold.opacity(0.92))
+                }
+                .buttonStyle(.plain)
+            }
             HStack(spacing: 14) {
                 Button {
                     UIPasteboard.general.string = NVTrace.report()
