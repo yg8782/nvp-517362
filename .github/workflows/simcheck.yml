@@ -366,7 +366,7 @@ jobs:
           # 4.420：只看「合计 > 0」放过了 4.419 那版 —— 当时只有磁力库 15 条 +
           # 索菲娅 6 条撑住了合计，日系各区清一色 0 条，包照样被判通过。
           # 现在按「固定样本里一定有的那几区」逐区断言。
-          must = {"jasna", "ltx", "cloud115"}
+          must = {"jasna", "ltx", "cloud115", "ltxLadaPack"}
           got = {z["id"]: z.get("items", 0) for z in zones}
           bad = {k: got.get(k, 0) for k in must if got.get(k, 0) <= 0}
           print("关键分区:", {k: got.get(k, 0) for k in sorted(must)})

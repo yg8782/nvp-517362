@@ -2122,6 +2122,26 @@ final class AppStore: ObservableObject {
             // 两万四千条光锁就几十毫秒；而且在主线程上。
             // 表里还没有的条目（预热没轮到）**不在主线程现算**：先跳过，
             // 交给 `fillZoneInBackground` 在后台补，补一批刷一次。
+            if category.isFolderMirror {
+                // 4.438：**目录镜像区不走位表。**（`VaultCategory.isFolderMirror`）
+                //
+                // LTXDA 合集这一格用户报了三次「新丢进文件夹的片压根不进区」。根子不在
+                // 归区规则，而在「表里这一行在位是 0」—— 老表是这部片还叫普通 LTX 时建的位，
+                // 后来的补位又要靠「片库版本变 → 进区重判」才轮到，用户不进这一区就一直不补；
+                // 读盘接回来的表更是照表直答（查表 519、列表 7 部）。
+                // 可这几区的判据本来就是 `tags.contains(目录标)`，纯字符串，两万多条几毫秒，
+                // 比查表还便宜。所以这里直接按标签算：扫盘把标打上，这一刻就进区，
+                // 不用等预热、不用等补位、更不怕盘上那张表是旧的。
+                list = pool.filter { category.matches($0, favorites: favorites) }
+                // 位表这一位仍然在后台补上（诊断「位=1」、以及别处要用这一位的地方），
+                // 但界面不等它 —— 每版片单只补一次。
+                let rev = CloudLibrary.shared.dataRevision
+                if zoneFillRev[category] != rev {
+                    zoneFillRev[category] = rev
+                    VideoItem.fillZoneInBackground(category, list: pool,
+                                                   missing: 0, force: true)
+                }
+            } else {
             let snap = VideoItem.maskSnapshot()
             var out: [VideoItem] = []
             out.reserveCapacity(pool.count)
@@ -2154,6 +2174,7 @@ final class AppStore: ObservableObject {
                 VideoItem.fillZoneInBackground(category, list: pool,
                                                missing: max(missing, needForce ? 1 : 0),
                                                force: needForce)
+            }
             }
         case .favorite:
             list = favoriteItems()

@@ -277,6 +277,10 @@ struct VideoItem: Identifiable, Hashable {
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
     func inZone(_ c: VaultCategory, favorites: Set<String>) -> Bool {
         if c == .favorite { return favorites.contains(id) }
+        // 4.438：目录镜像区（LTXDA 合集 / 卡卡中字 / 欧美TVB 中文合集）按标签直判，
+        // 不问位表 —— 见 `isFolderMirror`。位表里这位是 0 也好、表里根本没这行也好，
+        // 只要扫盘把目录标打上了，这一条就在区里。
+        if c.isFolderMirror { return c.matches(self, favorites: favorites) }
         // 4.397：中文合集永远不进「欧美TVB」区 —— 这一条**不看位图表**。
         //
         // 4.396 只改了 matches，可老用户盘上那份位图表是 4.3xx 建的，
@@ -329,6 +333,8 @@ struct VideoItem: Identifiable, Hashable {
     func inZone(_ c: VaultCategory, favorites: Set<String>,
                 snapshot: [String: UInt64]) -> Bool {
         if c == .favorite { return favorites.contains(id) }
+        // 4.438：目录镜像区按标签直判，位表不参与（见 `isFolderMirror`）。
+        if c.isFolderMirror { return c.matches(self, favorites: favorites) }
         if c == .eutvb {
             let pre = Self.preFlag(self)
             if pre.pack || pre.cn { return false }
@@ -513,6 +519,44 @@ struct VideoItem: Identifiable, Hashable {
         maskLock.lock()
         if maskCache.count < 120_000 || maskCache[id] != nil { maskCache[id] = m }
         maskLock.unlock()
+    }
+
+    /// 把「按目录整块镜像」那三区的位，按标签对齐一次。
+    ///
+    /// 为什么还要这一层：4.438 起这三区（LTXDA 合集 / 卡卡中字 / 欧美TVB 中文合集）
+    /// 在界面上已经**直接按标签判**，位表坏了也不影响出片。但位表里那一位还得跟上 ——
+    /// 诊断报告里的「位=1 几条」、以及别处按位取的地方都要看它。盘上那张表里的这一位
+    /// 常常是旧的（这部片当时还叫普通 LTX，按旧目录建的位），所以开机读到表就对齐一遍。
+    ///
+    /// 只补不清：标签有就置位。清位做不到「稳妥」——标签本身也可能是一轮没扫全的结果，
+    /// 清掉会让本来该在区里的片消失，那比多一条更难受。
+    static func reconcileMirrorBits(_ list: [VideoItem]) {
+        guard !list.isEmpty else { return }
+        let base = maskSnapshot()
+        let pairs: [(VaultCategory, String)] = [
+            (.ltxLadaPack, packTag), (.kakaSub, kakaTag), (.eutvbPack, eutvbPackTag)
+        ]
+        var add: [String: UInt64] = [:]
+        for it in list {
+            var bits = base[it.id] ?? 0
+            var touched = false
+            for (c, tag) in pairs where it.tags.contains(tag) && bits & c.bit == 0 {
+                bits |= c.bit
+                touched = true
+            }
+            if touched { add[it.id] = bits }
+        }
+        guard !add.isEmpty else { return }
+        mergeMasksOr(add)
+        maskGen &+= 1
+        let ids = list.map { $0.id }
+        let snap = maskSnapshot()
+        let ready = maskHasCatalog
+        ZoneMaskDisk.saveAsync(masks: snap, ids: ids, catalogReady: ready, verify: false)
+        NVStage.background("目录镜像位对齐 \(add.count) 条")
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: zoneFilledNote, object: nil)
+        }
     }
 
     /// 磁盘上那张表覆盖够不够全 —— 不到四分之三就别当成全表用。
@@ -870,6 +914,9 @@ struct VideoItem: Identifiable, Hashable {
                 // 这条 return 前面没有建表收尾，不喊这一声，界面就一直拿着
                 // 「表还没读回来时算出来的那份空结果」（LTXDA 区 0 部就是这么来的）。
                 Self.postWarmDone()
+                // 4.438：盘上这张表里「按目录镜像」那三区（LTXDA 合集 / 卡卡 / 欧美TVB 中文合集）
+                // 的位可能是按旧目录建的，这里后台按标签对齐一遍。界面不等它。
+                Self.reconcileMirrorBits(list)
                 // ⚠️ `factsWarmed` 这一格**不能**跟着置真：它表示「facts 全备好了」，
                 // 读盘只备了位图。切区命中位图时压根不碰 facts，不置真没有任何代价；
                 // 置真了反而会让别处以为 facts 能用，读到没算过的条目。
@@ -1415,6 +1462,8 @@ struct VideoItem: Identifiable, Hashable {
                 // 这条分支直接 return，不喊的话界面停在上一步算出来的空结果上
                 // —— 用户报的「MissAV 界面 0 部 / 查表 1715 部」就是这个。
                 Self.postWarmDone()
+                // 4.438：读盘接回来的表里「目录镜像」那三位可能是旧的，后台对齐一遍（只补不清）。
+                Self.reconcileMirrorBits(list)
                 NVStage.background("预热·读盘 \(snap.masks.count)/\(list.count)")
                 // 4.415：从旧 schema 迁过来的表，只缺「规则真正改了的那几位」。
                 // 界面从第一秒就能用（其它十三个区一个没错），缺的那一位在后台补，
@@ -2510,6 +2559,27 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     case favorite
 
     var id: String { rawValue }
+
+    /// 「按目录整块镜像」的区：判据只有一个标签（扫网盘时按文件夹名打的那个）。
+    ///
+    /// 4.438：这几个区**不再问位表**。
+    ///
+    /// 用户前后报了三次「115 里合集文件夹新丢进去的片，压根不进 LTXDA 区」。查下来
+    /// 每一条链子其实都通，唯独位表那一关靠不住：
+    ///   · 老表是这部片还叫普通 LTX 那会儿建的位，后来目录归进合集会补位 —— 但补位要
+    ///     「片库版本变 → 进区重判」那条路走到，用户不进那个区就永远没人补；
+    ///   · 读盘接回来的表里这一位是 0，界面又「表里有这一行就照表」（`inZone`），
+    ///     于是查表说 519、列表只有 7 部。
+    /// 可这几个区的判定本身是 `tags.contains(一个字符串)` —— 两万多条扫一遍也就几毫秒，
+    /// 比查表还便宜，根本没有缓存它的必要。位表在这一层纯属多一道会坏的门。
+    ///
+    /// 现在：标签是判据，位表只是「诊断和别处要用这一位」时的副本。
+    var isFolderMirror: Bool {
+        switch self {
+        case .ltxLadaPack, .kakaSub, .eutvbPack: return true
+        default: return false
+        }
+    }
 
     /// 这一格在「条目属于哪些区」那张位图里占的位。
     /// 一次切区要把整库过一遍，逐条跟十几个 case 比 `contains` 太贵；

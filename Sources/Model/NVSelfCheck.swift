@@ -388,7 +388,8 @@ final class NVSelfCheck: ObservableObject {
                 }
                 let from115 = store.items.filter { $0.source == "115" }.count
                 pageNote = "合集 \(list.count) 条（库里带合集标 \(tagged.count) · 位=1 \(inMask)"
-                    + " · 表里没这行 \(absent) · 主片单 \(store.items.count) · 115 源 \(from115)）"
+                    + " · 表里没这行 \(absent) · 主片单 \(store.items.count) · 115 源 \(from115)"
+                    + " · 判据=目录标签直判 \(VaultCategory.ltxLadaPack.isFolderMirror ? "开" : "关")，位表只作参考）"
             case .eutvbPack:
                 pageNote = "合集 \(list.count) 条"
             default:
