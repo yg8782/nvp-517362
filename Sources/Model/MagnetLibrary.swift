@@ -177,6 +177,8 @@ struct MagnetDiagSnapshot {
     var backfillFloor = ""
     /// 补空档那天到今天还差几天（0 = 中间没有洞）
     var gapDays = 0
+    /// 具体缺哪几天（最多列 8 天）—— 只说「还缺 3 天」看不出是哪三天
+    var gapDayList: [String] = []
 }
 
 /// 筛选条上一个厂牌
@@ -451,8 +453,15 @@ final class MagnetLibrary: ObservableObject {
     private static let backfillKey = "nv.magnet.backfill.day"
     /// 版块列表最多翻到第几页（一页 20 帖，12 页 = 240 帖，够覆盖十几天的缺口）
     private static let backfillMaxPages = 12
-    /// 每趟最多进几帖（一帖最多 20 秒；再多就占着屏幕空转了）
-    private static let backfillPostsPerRun = 8
+    /// 每趟最多进几帖。
+    ///
+    /// 4.452：**8 帖太少了。** 12-18 的报告写着「已追到 2026-12-15 · 中间还缺 3 天」，
+    /// 而一天版块上十几帖，一轮 8 帖连一天都补不满，用户每次进来只往前挪半天，
+    /// 看到的永远是「新片不全」。现在上限提到 40 帖，真正收工与否交给时间预算
+    /// （`backfillBudget`）—— 快的话一轮就能把几天补完，慢的话到点就收手，不占着屏幕空转。
+    private static let backfillPostsPerRun = 40
+    /// 一轮补空档最多花多少秒（超出就停，进度已经记下了，下次进来接着补）
+    private static let backfillBudget: TimeInterval = 55
 
     /// 补空档的「进度该推到哪儿」——纯函数，自检直接量它。
     ///
@@ -492,7 +501,7 @@ final class MagnetLibrary: ObservableObject {
     /// 每次最多补 8 帖，补不完下次进来接着补 —— 不占着屏幕空转，也不把论坛点狠了。
     /// - Returns: 这一趟补进来的条数
     @discardableResult
-    func backfillGap(force: Bool = false) async -> Int {
+    func backfillGap(force: Bool = false, deadline: Date? = nil) async -> Int {
         guard autoDaily || force, !crawling else { return 0 }
         let today = Self.todayString()
         let floor = UserDefaults.standard.string(forKey: Self.backfillKey) ?? latestDay
@@ -504,6 +513,7 @@ final class MagnetLibrary: ObservableObject {
         defer { crawling = false }
         crawlNote = "正在补 \(floor) 之后的新帖…"
         NVTrace.step("磁力库·补空档 \(floor)→\(today)")
+        let stop = deadline ?? Date().addingTimeInterval(Self.backfillBudget)
 
         // 4.446：整趟共用一个网页内核（同 crawlToday）
         let crawler = MagnetCrawler()
@@ -547,8 +557,12 @@ final class MagnetLibrary: ObservableObject {
         var seen = Set(items.map { $0.shortHash })
         var fresh: [MagnetItem] = []
         var handled = Set<String>()   // 取到磁力的 / 库里已有的 / 这条压根建不出条目，都算这一天处理过了
+        var stopped = false
         for t in picked.prefix(Self.backfillPostsPerRun) {
-            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 20,
+            // 4.452：到点就收手。已经取到的先算数（`handled` 里的那些会推进 floor），
+            // 没取到的留到下一轮 —— 界面不能一直被这一趟占着。
+            if Date() >= stop { stopped = true; break }
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 14,
                                                      reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
@@ -596,6 +610,7 @@ final class MagnetLibrary: ObservableObject {
         let shared = await MagnetIngest.push(fresh, day: today)
         crawlNote = "补上 \(fresh.count) 帖（\(fresh.last?.day ?? "")～\(fresh.first?.day ?? "")）"
             + " · 已追到 \(covered) · 最新 \(latestDay)"
+            + (stopped ? " · 这一趟到点收手，下次进来接着补" : "")
             + (shared.isEmpty ? "" : " · \(shared)")
         NVTrace.step("磁力库·补空档 +\(fresh.count)")
         return fresh.count
@@ -723,7 +738,25 @@ final class MagnetLibrary: ObservableObject {
         await crawlToday()
         // 站上那份停在哪天，就把那天到今天之间缺的补上来（设备自己翻版块）。
         // 以前只补「今天」这一帖一批，中间空掉的十天永远补不上。
-        if Date() < budgetEnd, latestDay < Self.todayString() { await backfillGap() }
+        //
+        // 4.452：**一轮不够就接着来。** 现场报告「已追到 12-15 · 中间还缺 3 天」——
+        // 缺口是按天算的，而一天版块上十几帖；以前一轮只进 8 帖、进一次也就跑一轮，
+        // 用户点好几次才往前挪一天。现在在同一个预算内连着补，补完或到点为止：
+        // 快的机器一次进页面就能把几天补满，慢的也能一次多挪几天。
+        var rounds = 0
+        var backfilled = 0
+        while Date() < budgetEnd, latestDay < Self.todayString(), rounds < 4 {
+            let floorBefore = backfillFloor
+            let got = await backfillGap()
+            backfilled += got
+            rounds += 1
+            // 这一轮一条没补到、进度也没动：版块上确实没新帖 / 卡在验证页，别连着打
+            if got == 0, backfillFloor == floorBefore { break }
+        }
+        if rounds > 1 {
+            let tail = "这次连补 \(rounds) 轮 · +\(backfilled) 帖 · 已追到 \(backfillFloor)"
+            crawlNote = crawlNote.isEmpty ? tail : crawlNote + " · " + tail
+        }
         // 站上没存图、帖子里也没取到的那批：回帖子里再取一次封面
         if Date() < budgetEnd { await repairCovers() }
         NVTrace.step("")
@@ -928,6 +961,18 @@ final class MagnetLibrary: ObservableObject {
             f.dateFormat = "yyyy-MM-dd"
             if let d = f.date(from: s.backfillFloor) {
                 s.gapDays = max(0, Calendar.current.dateComponents([.day], from: d, to: Date()).day ?? 0)
+            }
+            // 4.452：把「缺的到底是哪几天」列出来。以前只有个数，用户（和我）看到
+            // 「中间还缺 3 天」还得自己数；列出来才知道是 12-16～12-18 还是中间断了一截。
+            if s.gapDays > 0, let from = f.date(from: s.backfillFloor) {
+                var cal = Calendar(identifier: .gregorian)
+                cal.locale = Locale(identifier: "en_US_POSIX")
+                let today0 = f.date(from: Self.todayString()) ?? Date()
+                for n in 1...min(s.gapDays, 8) {
+                    guard let dd = cal.date(byAdding: .day, value: n, to: from) else { break }
+                    if dd > today0 { break }
+                    s.gapDayList.append(f.string(from: dd))
+                }
             }
         }
         if !latestDay.isEmpty {

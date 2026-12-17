@@ -215,6 +215,20 @@ struct VideoItem: Identifiable, Hashable {
     /// 于是诊断里永远写「从磁盘读回：否」—— 哪怕表和缓存明明都是从盘上接过来的。
     /// 这个标志要回答的是「这张表有没有从盘上继承过来」，不是「此刻这一轮是不是纯读盘」。
     private(set) static var maskFromDisk = false
+
+    /// 建表这条链上「现在到哪一步了」——诊断里原话抄出去。
+    ///
+    /// 12-18 那份报告只写「位图表 25093 行（没建全）」，条数一条不缺却是没建全，
+    /// 到底是在跑、被顶掉、还是压根没启动，报告里一个字都看不出来。
+    /// 以后这一行会写出「缺口 2/25093 一次补齐」「被新片单顶掉（算到 8019/25093）」这种话。
+    private static var warmNoteRaw = ""
+    static var warmNote: String {
+        maskLock.lock(); defer { maskLock.unlock() }
+        return warmNoteRaw
+    }
+    static func setWarmNote(_ s: String) {
+        maskLock.lock(); warmNoteRaw = s; maskLock.unlock()
+    }
     /// 建表途中往盘上存过几次（4.429）。
     ///
     /// 这一位是给「第一次开机为什么还要等」定罪用的：
@@ -412,6 +426,33 @@ struct VideoItem: Identifiable, Hashable {
         return false
     }
 
+    /// 建位图表时「这一条属于哪些区」——**便宜版**，只看标签，不问厂牌 / 总账。
+    ///
+    /// 4.452：以前这段判定的代码直接写在预热的循环里，只有那一条路过。这一版要加
+    /// 一条「缺口很小就一次算完」的快通道，两处必须用同一套判定 —— 抽出来，谁都别再改单边。
+    static func cheapMask(_ it: VideoItem) -> UInt64 {
+        var m: UInt64 = 0
+        for c in VaultCategory.allCases where c != .favorite {
+            // 4.424：`eutvb` 这一位写「便宜近似」，精确结论由后台补丁覆盖。
+            if c == .eutvb {
+                if Self.cheapEutvbNoCatalog(it) { m |= c.bit }
+                continue
+            }
+            // 4.432：「是不是欧美片」也别在建表时问厂牌（见 `quickWesternTag`）。
+            if c == .western {
+                if Self.quickWesternTag(it) { m |= c.bit }
+                continue
+            }
+            if c == .eu4k {
+                if Self.quickWesternTag(it), it.is4KQuality { m |= c.bit }
+                continue
+            }
+            if c.matches(it, favorites: []) { m |= c.bit }
+        }
+        if it.tags.contains(VideoItem.eutvbPackTag) { m &= ~VaultCategory.eutvb.bit }
+        return m
+    }
+
     static func cheapEutvbNoCatalog(_ it: VideoItem) -> Bool {
         let pre = preFlag(it)
         if pre.pack || pre.cn || pre.jp { return false }
@@ -562,6 +603,17 @@ struct VideoItem: Identifiable, Hashable {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: zoneFilledNote, object: nil)
         }
+    }
+
+    /// 缺口小到「当场补完」就不该走分块长路。
+    ///
+    /// 4.452：现场（12-18 磁力库 v8）：条数 25093/25093、位也都不为 0，只因为片单换了一两条 id
+    /// 就不算「整张对得上」，于是走 160 条一块、每块歇 45ms 的长路 —— 两万五千条要 7 秒多，
+    /// 这期间 `maskComplete` 一直是 false，用户每切一区都在主线程现算 14 个区（就是那个卡）。
+    /// 阈值取「300 条」和「整库 2%」里大的那个：两万五千条时 300 条够宽，小库也不会误判。
+    static func smallGapFastPath(missing: Int, total: Int) -> Bool {
+        guard total > 0, missing >= 0 else { return false }
+        return missing <= max(300, total / 50)
     }
 
     /// 磁盘上那张表覆盖够不够全 —— 不到四分之三就别当成全表用。
@@ -870,6 +922,7 @@ struct VideoItem: Identifiable, Hashable {
         // 说明连 128 条的检查点都没到）。现在开始 / 读盘 / 退出 / 完成四处都记一句，
         // 下一份报告一眼就能定案，不用再从二十行数字里反推。
         NVTrace.mark("warm-start", "建表开始 · 片单 \(list.count) 条 · 总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪")")
+        setWarmNote("这一轮启动 · 片单 \(list.count) 条")
         // 4.425：**建表之前先把厂牌 / 场景解析接回来。**
         //
         // 建位图表时 `.western` / `.eu4k` 都要问 `studio`，那一步要拿片名去官网总账
@@ -1416,7 +1469,10 @@ struct VideoItem: Identifiable, Hashable {
     /// · 整份算完才写回，意味着这几秒里主屏每张卡都在走单区兜底 —— 前后叠加更糟。
     /// 分块以后：每块 240 条，算完立刻写进缓存，主屏能查表的比例一路往上涨。
     static func warmFactsInBackground(_ list: [VideoItem]) {
-        guard !list.isEmpty else { return }
+        guard !list.isEmpty else {
+            setWarmNote("片单是空的，这一轮没启动")
+            return
+        }
         let token = nextWarmToken()
         Self.warmFinished = false
         Self.maskComplete = false
@@ -1467,6 +1523,7 @@ struct VideoItem: Identifiable, Hashable {
                 // 这条分支直接 return，不喊的话界面停在上一步算出来的空结果上
                 // —— 用户报的「MissAV 界面 0 部 / 查表 1715 部」就是这个。
                 Self.postWarmDone()
+                Self.setWarmNote("盘上那张表整张对得上（\(snap.masks.count) 行），直接用了")
                 // 4.438：读盘接回来的表里「目录镜像」那三位可能是旧的，后台对齐一遍（只补不清）。
                 Self.reconcileMirrorBits(list)
                 NVStage.background("预热·读盘 \(snap.masks.count)/\(list.count)")
@@ -1530,6 +1587,46 @@ struct VideoItem: Identifiable, Hashable {
             if !already.isEmpty {
                 NVStage.tick("预热·内存续算 \(already.count)/\(list.count)")
             }
+            // 4.452：**缺口很小就不该走那条分块长路。**
+            //
+            // 现场（12-18 那份磁力库 v8 报告）：`库 25093 条 · 位图表 25093 行（没建全，切区时逐条现算）`，
+            // 落盘那行写着「片单变过，按 id 复用」。条数明明一样 —— 就是片单里换了一两条 id
+            // （磁力库新抓两帖、旧的两条清掉），表里 25092 条规定对得上。
+            // 可只要不是「一个字都不差」，就走下面的分块路：160 条一块、每块后面歇 45ms，
+            // 两万五千条 = 157 块 ≈ 7 秒多。这 7 秒里 `maskComplete` 一直是 false，
+            // 用户每切一区都在主线程现算 14 个区 —— 他说的「点不动、切区卡」就是这个。
+            // 现在先量缺口：缺的少（≤300 条，或者不到整库 2%），当场算完这几条就收尾，
+      // 表立刻算「建全」，不再让整库陪着等。
+            let missing = list.filter { !already.contains($0.id) }
+            if Self.smallGapFastPath(missing: missing.count, total: list.count) {
+                var part: [String: UInt64] = [:]
+                part.reserveCapacity(missing.count)
+                for it in missing {
+                    _ = it.facts
+                    part[it.id] = Self.cheapMask(it)
+                }
+                Self.maskLock.lock()
+                for (k, v) in part { Self.maskCache[k] = v }
+                Self.maskHasCatalog = false
+                Self.maskGen &+= 1
+                Self.maskLock.unlock()
+                Self.maskComplete = true
+                Self.warmFinished = true
+                Self.factsWarmed = true
+                Self.maskFromDisk = true
+                NVTrace.mark("warm-gap", "缺口 \(missing.count)/\(list.count) 条，一次补齐（不走分块长路）")
+                Self.setWarmNote("缺口 \(missing.count)/\(list.count) 条，一次补齐 → 全表")
+                Self.postWarmDone()
+                Self.savePartial(list, catalogReady: false)
+                Self.reconcileMirrorBits(list)
+                NVStage.tick("预热·补缺口 \(missing.count) 条 → 全表 \(list.count)")
+                _ = SophiaVault.pickCached(from: list)
+                Self.warmStudios(list, token: token, catalogReady: VixenGroupCatalog.shared.ready)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    Self.patchEutvbInBackground(list)
+                }
+                return
+            }
             // 4.415：整库重算这档子事，最怕的就是把两个核吃满、主线程饿死。
             // 块从 240 降到 160、每块后的让路从 20ms 提到 35ms，
             // 并且「主线程已经卡过一次」时再多让 200ms —— 慢一点没关系，别让人觉得卡死。
@@ -1563,38 +1660,9 @@ struct VideoItem: Identifiable, Hashable {
                     _ = it.facts
                     // 上一轮（或者刚才那一轮被顶掉之前）已经把位图算过的，不必再算一遍。
                     if !already.isEmpty, already.contains(it.id) { continue }
-                    var m: UInt64 = 0
-                    for c in VaultCategory.allCases where c != .favorite {
-                        // 4.424：这一位不再留空，写「便宜近似」（见 `warmFacts` 里同一处的说明）。
-                        // 精确结论由后台补丁覆盖；覆盖之前这一区也得有片，不能是 0。
-                        if c == .eutvb {
-                            // 4.429：**这条路径才是真在跑的那条**（开机走的 `warmFactsInBackground`，
-                            // 每块 160 条）。4.427 只把同步版 `warmFacts` 换成了不碰总账的
-                            // `cheapEutvbNoCatalog`，这里漏了 —— 于是每条片照样问一次总账，
-                            // 1432 条四十多秒、两万四千条十几分钟，建表永远跑不完。
-                            if Self.cheapEutvbNoCatalog(it) { m |= c.bit }
-                            continue
-                        }
-                        // 4.432：**「是不是欧美片」也别在建表时问厂牌。**
-                        //
-                        // `.western` 是 `tags.contains("欧美") || !studio.isEmpty`，
-                        // 不带欧美标的每条都要跑一遍 `computeStudio`（认厂牌 + 分词 + 比对），
-                        // 这是 160 条要三秒的主因之一；`.eu4k` 又把它算一遍。
-                        // 这两个区界面上早就撤了（`RootView` 的专区列表里没有），只喂分类计数，
-                        // 所以这里只看标签就够：带「欧美」标 / 标签里认得出欧美厂牌的算。
-                        // 精确结论仍然由切区时的现算与后台补丁负责，不是这里。
-                        if c == .western {
-                            if Self.quickWesternTag(it) { m |= c.bit }
-                            continue
-                        }
-                        if c == .eu4k {
-                            if Self.quickWesternTag(it), it.is4KQuality { m |= c.bit }
-                            continue
-                        }
-                        if c.matches(it, favorites: []) { m |= c.bit }
-                    }
-                    if it.tags.contains(VideoItem.eutvbPackTag) { m &= ~VaultCategory.eutvb.bit }
-                    part[it.id] = m
+                    // 4.452：判定抽成 `cheapMask` —— 跟上面那条「小缺口快通道」用同一套，
+                    // 免得以后改单边（4.427 漏改过一次，整库建表永远跑不完）。
+                    part[it.id] = Self.cheapMask(it)
                 }
                 let stillCurrent: Bool = {
                     Self.maskLock.lock(); defer { Self.maskLock.unlock() }
@@ -1635,9 +1703,11 @@ struct VideoItem: Identifiable, Hashable {
                 // 最后可能停在「表全了（前一轮收的尾）+ 阶段二一个人都没跑」——
                 // 自检写「阶段一结束后没人接着跑」，真机上则是欧美区去重永远冷缓存。
                 // 这里留一条自愈：表已经全了、阶段二又没在跑，就着这一轮把它点起来。
+                Self.setWarmNote("被新片单顶掉（算到 \(i)/\(list.count)），等新一轮接着建")
                 Self.ensureStage2(list)
                 return
             }
+            Self.setWarmNote("整库建完 \(list.count) 条")
             Self.factsWarmed = true
             // 4.416：这一轮**没有**算「欧美TVB」那一位，所以「已按总账补齐」这个旗子必须放下来，
             // 由 `patchEutvbInBackground` 补完再翻。不这么做的话，新片单进来一轮之后

@@ -201,8 +201,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.451.0"
-        CURRENT_PROJECT_VERSION: "513"
+        MARKETING_VERSION: "4.452.0"
+        CURRENT_PROJECT_VERSION: "514"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

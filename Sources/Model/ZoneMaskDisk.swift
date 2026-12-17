@@ -182,8 +182,15 @@ enum ZoneMaskDisk {
             let uniqIDs = Set(ids)
             let dupNote = uniqIDs.count < ids.count ? "（去重 id \(uniqIDs.count) · 同 id \(ids.count - uniqIDs.count) 条）" : ""
             var coversAll = p.masks.count >= uniqIDs.count
-            if coversAll {
-                for id in uniqIDs where p.masks[id] == nil { coversAll = false; break }
+            // 4.452：**缺几条要数出来。**
+            //
+            // 12-18 那份报告里条数一样（25093 / 25093）、位也都不为 0，却写「没建全」，
+            // 从报告上完全看不出到底差在哪 —— 其实是片单里换了一两条 id。
+            // 现在把「表里没有当前片单的多少条」直接写进报告，一眼就知道是不是只差几条新片。
+            var missingIDs = 0
+            for id in uniqIDs where p.masks[id] == nil {
+                coversAll = false
+                missingIDs += 1
             }
             let hashOK = (p.count == ids.count && p.hash == hash(ids))
             let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
@@ -215,7 +222,9 @@ enum ZoneMaskDisk {
             lastLoadNote = "读到 \(p.masks.count) 行 / 片单 \(ids.count) 条\(dupNote)"
                 + (hashOK ? " · 指纹对得上"
                           : (exact ? " · 片单变过但这一份全覆盖（多 \(staleRows) 行是已删片的残行，裁掉重存）"
-                                   : " · 片单变过，按 id 复用"))
+                                   : " · 片单变过，按 id 复用"
+                                     + (missingIDs > 0 ? "（缺 \(missingIDs) 条新片，只补这几条）" : "")
+                                     + (staleRows > 0 ? "（表里多 \(staleRows) 行已删片残行）" : "")))
                 + (zeroRows > 0 ? " · 其中 \(zeroRows) 行 0 位（重算）" : "")
                 + " · \(ms)ms"
             if exact, staleRows > 0 {

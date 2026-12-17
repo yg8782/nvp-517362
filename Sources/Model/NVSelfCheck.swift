@@ -778,6 +778,14 @@ final class NVSelfCheck: ObservableObject {
             + " · 中间没漏天 \((mgGap["holes"] as? Int ?? 9) == 0 ? 1 : 0)/1"
             + " · 用了 \(mgGap["rounds"] as? Int ?? 0) 轮\n"
 
+        // 4.452：位表小缺口不该走分块长路。
+        // 现场：25093 条的表只因片单换了一两条 id 就判「没建全」，160 条一块 + 45ms 让路
+        // → 7 秒多里每切一区都在现算。这里直接量那条判定本身。
+        let maskGap = Self.maskGapCheck()
+        out += "\n【位表小缺口】\n"
+        out += "  只差几条 → 当场补齐 \(maskGap["fast"] as? Int ?? 0)/1"
+            + " · 缺口大 → 仍走分块 \(maskGap["chunked"] as? Int ?? 0)/1\n"
+
         // 4.446：LTXDA 合集排序 / 去重（新片排最前 · 合并后时间不丢）
         let ltxOrder = Self.ltxdaOrderCheck(store)
         out += "\n【LTXDA 排序与去重】\n"
@@ -810,6 +818,7 @@ final class NVSelfCheck: ObservableObject {
             "frames": CloudFrameQueue.shared.statsLine,
             "magnetShare": mgShare,
             "magnetGap": mgGap,
+            "maskGap": maskGap,
             "ltxdaOrder": ltxOrder,
             "text": out
         ]
@@ -893,6 +902,18 @@ final class NVSelfCheck: ObservableObject {
             if posts.contains(where: { $0.day <= floor && !handled.contains($0.tid) }) { holes += 1 }
         }
         return ["done": floor >= today ? 1 : 0, "holes": holes, "rounds": rounds]
+    }
+
+    /// 位表「缺口很小就当场补齐」这条判定的自检。
+    ///
+    /// 两万五千条的库缺 2 条（片单换了一两条 id）必须走快通道；
+    /// 缺 2400 条（真·刚扫进一大批）必须老老实实分块，别一口气把主线程的 CPU 抢光。
+    private static func maskGapCheck() -> [String: Any] {
+        let fast = VideoItem.smallGapFastPath(missing: 2, total: 25_093) ? 1 : 0
+        let chunked = VideoItem.smallGapFastPath(missing: 2_400, total: 25_093) ? 0 : 1
+        let small = (VideoItem.smallGapFastPath(missing: 12, total: 1_432) ? 1 : 0)
+            * (VideoItem.smallGapFastPath(missing: 400, total: 1_432) ? 0 : 1)
+        return ["fast": fast * small, "chunked": chunked]
     }
 
     private static func ltxdaOrderCheck(_ store: AppStore) -> [String: Any] {

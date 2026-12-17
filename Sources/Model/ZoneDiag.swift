@@ -174,6 +174,10 @@ enum ZoneDiag {
         out.append("位图表落盘：这次读 \(ZoneMaskDisk.lastLoadNote)"
                    + " · 上次存 \(ZoneMaskDisk.lastSaveNote)")
         // 4.425：厂牌 / 场景解析这一层也落了盘。第一次开机快不快，全看这两行。
+        // 4.452：建表这条链单独一行。条数一条不缺却写「没建全」时，
+        // 这一行会告诉你到底是在跑、被顶掉、还是压根没启动 —— 不用再从二十行数字里反推。
+        out.append("建表实况：\(VideoItem.warmNote.isEmpty ? "还没启动" : VideoItem.warmNote)"
+                   + " · \(stats.finished ? "这一轮收工了" : (VideoItem.warmInFlight ? "后台跑着" : "没在跑"))")
         out.append("厂牌缓存落盘：这次读 \(StudioDisk.lastLoadNote)"
                    + " · 上次存 \(StudioDisk.lastSaveNote)")
         out.append("厂牌缓存：钉住 \(VideoItem.studioCacheCount) 个键"
@@ -403,9 +407,14 @@ enum ZoneDiag {
                            + "它就停在 \(m.latestDay)。设备本机抓的当天帖会并进来（看下一行）。")
             }
             out.append("本机抓今天：\(m.crawlNote.isEmpty ? "这轮还没跑（点「更新」会跑一轮）" : m.crawlNote)")
+            // 4.452：以前只写「还缺 N 天」，看不出是哪几天，也看不出这一版到底补齐了没有。
+            // 现在把日期直接列出来；一版比一版短就说明在往前挪，原地不动才是真卡住。
             out.append("补空档：已追到 \(m.backfillFloor.isEmpty ? "—" : m.backfillFloor)"
                        + (m.gapDays > 0
-                          ? " · 中间还缺 \(m.gapDays) 天（一轮补 8 帖、列表翻到第 12 页，多进几次磁力库会一天天往前挪到满）"
+                          ? " · 中间还缺 \(m.gapDays) 天"
+                            + (m.gapDayList.isEmpty ? "" : "（\(m.gapDayList.joined(separator: "、"))"
+                                                          + (m.gapDays > m.gapDayList.count ? " 等" : "") + "）")
+                            + " · 一轮按 55 秒预算连着补，多进几次会补齐"
                           : " · 中间没有洞"))
             out.append("封面来源：站上原图 \(m.sitePic) 部 · 只能靠帖子图床 \(m.fallbackOnly) 部"
                        + " · 两样都没有 \(m.noPic) 部（会显示占位）"
