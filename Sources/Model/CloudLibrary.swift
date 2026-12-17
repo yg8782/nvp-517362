@@ -2871,12 +2871,11 @@ final class CloudLibrary {
             if Cloud115.wafRemaining > 0 { walkAborted = true }
             return out
         }
-        let listed = l
-        for f in listed.files where f.isVideo && !Cloud115.isFragmentName(f.name) {
+        for f in l.files where f.isVideo && !Cloud115.isFragmentName(f.name) {
             out.append((withFolder(f, cid), label))
         }
         guard depth > 0 else { return out }
-        for sub in listed.folders {
+        for sub in l.folders {
             guard walkBudget > 0 else { walkShort = true; break }
             if walkAborted { walkShort = true; break }
             walkBudget -= 1

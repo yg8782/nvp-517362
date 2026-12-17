@@ -252,8 +252,10 @@ enum ZoneDiag {
             let folder = CloudLibrary.mirrorSyncFolder[key] ?? ""
             // 4.442：同一类目录可能不止一个（「LTX与LADA无码破解合集」+「LTXDA 合集」），
             // 补扫是逐个扫的，这里把每个目录的结论都摆出来。
-            let names = folder.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
-                .flatMap { $0.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) } }
+            let names: [String] = folder
+                .split(separator: "·")
+                .flatMap { String($0).components(separatedBy: "/") }
+                .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             if names.isEmpty {
                 out.append("补扫实况：网盘目录还没认到 · 这一轮还没补扫（进这一区会自动补一次）")
