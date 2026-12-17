@@ -152,6 +152,13 @@ final class MPVPlayerController: UIViewController {
     /// 现在起播只认 `didReady`（initialize 返回后才置位），逻辑上不可能再抢跑。
     private var didReady = false
     private var didLoad = false
+    /// 内核从「开始建」到「真就绪」用了多久。诊断要把这一行写出来 ——
+    /// A10X 上 2～4 秒是正常的；要是十几秒，说明这台机器建内核本身有问题，
+    /// 跟取流、片源都没关系，别再往换解码/换源上带。
+    private var kernelBuildAt: TimeInterval = 0
+    private var kernelReadyMs: Int = -1
+    /// 载入命令被内核拒了几次（core not initialized 那种）
+    private var loadRejects = 0
     /// `loadfile` 撞在「内核还没就绪 / 正在重建」的空档上时重放的次数
     private var loadRetries = 0
     private var shuttingDown = false
@@ -285,6 +292,7 @@ final class MPVPlayerController: UIViewController {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else { return }
                 NVTrace.mark("kernel-build-start")
+                self.kernelBuildAt = Date().timeIntervalSince1970
                 self.setupMPV()
                 NVTrace.mark("kernel-build-done")
                 DispatchQueue.main.async {
@@ -507,6 +515,9 @@ final class MPVPlayerController: UIViewController {
 
         // 到这一步 `mpv_initialize` 已经返回成功 —— 从这里起 `loadfile` 才会被内核接受。
         didReady = true
+        if kernelBuildAt > 0 {
+            kernelReadyMs = Int((Date().timeIntervalSince1970 - kernelBuildAt) * 1000)
+        }
 
         mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
@@ -631,6 +642,7 @@ final class MPVPlayerController: UIViewController {
         loadRetries = 0
         let rc = command("loadfile", args: [url.absoluteString, "replace"])
         if rc < 0 {
+            loadRejects += 1
             // 4.449：**内核还没就绪就先等着，别把 didLoad 留在 true 上死等。**
             // 现场那句 `core not initialized` 就是这么来的：命令发出去时内核还在初始化。
             // 这里最多补两次，每次 0.6 秒；还不行再走下面「剥参数」那条老路。
@@ -1032,6 +1044,13 @@ final class MPVPlayerController: UIViewController {
         var out: [String] = []
         if !setupFailure.isEmpty { out.append("启动失败：\(setupFailure)") }
         out.append("解码方式：\(pendingMode.title)")
+        if kernelReadyMs >= 0 {
+            out.append("内核就绪：建完用了 \(String(format: "%.1f", Double(kernelReadyMs) / 1000)) 秒"
+                       + " · 载入被拒 \(loadRejects) 次")
+        } else if didSetup {
+            out.append("内核就绪：还没建完（已经有 \(String(format: "%.1f", Date().timeIntervalSince1970 - max(kernelBuildAt, loadStartedAt))) 秒）"
+                       + " —— 画面不出来是这一步，不是片源")
+        }
         out.append("硬解实际：\(hwdecCurrent.isEmpty ? "—" : hwdecCurrent)")
         out.append("画面尺寸：\(state.videoWidth)x\(state.videoHeight)")
         out.append("进度：\(String(format: "%.1f", state.time)) / \(String(format: "%.1f", state.duration))")

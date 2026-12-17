@@ -27,7 +27,10 @@ enum ZoneDiag {
     ///     封面三样来源 / 没番号数 / 真没图的名单）。以前这区只能报「扫了本区 0 部」，
     ///     扫的是主片单，磁力条目一条都不在里面 —— 那份报告对它等于什么都没写。
     ///     位表那行也会写出「多出来的是已删片残行」，不再一律当成没建全。
-    static let reportSchema = 7
+    /// v8：磁力库多一行「补空档：已追到哪天 · 中间还缺几天」。
+    ///     以前只写「最新一天距今几天」，而最新一天靠一次抓帖就能变成今天 ——
+    ///     中间那十来天是空的也看不出来。现在这个数只认「补到哪」，往前挪才算真补上。
+    static let reportSchema = 8
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -400,6 +403,10 @@ enum ZoneDiag {
                            + "它就停在 \(m.latestDay)。设备本机抓的当天帖会并进来（看下一行）。")
             }
             out.append("本机抓今天：\(m.crawlNote.isEmpty ? "这轮还没跑（点「更新」会跑一轮）" : m.crawlNote)")
+            out.append("补空档：已追到 \(m.backfillFloor.isEmpty ? "—" : m.backfillFloor)"
+                       + (m.gapDays > 0
+                          ? " · 中间还缺 \(m.gapDays) 天（一轮补 8 帖、列表翻到第 12 页，多进几次磁力库会一天天往前挪到满）"
+                          : " · 中间没有洞"))
             out.append("封面来源：站上原图 \(m.sitePic) 部 · 只能靠帖子图床 \(m.fallbackOnly) 部"
                        + " · 两样都没有 \(m.noPic) 部（会显示占位）"
                        + "（取图版本 \(m.imageRev)）")

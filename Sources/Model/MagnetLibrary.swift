@@ -173,6 +173,10 @@ struct MagnetDiagSnapshot {
     var imageRev = ""
     /// 最新一天距今几天（站上那份抓不动时，这个数会一天天大起来）
     var daysBehind = 0
+    /// 补空档追到哪一天（跟最新一天不是一回事：这个数一天天往前挪，才说明设备真在补）
+    var backfillFloor = ""
+    /// 补空档那天到今天还差几天（0 = 中间没有洞）
+    var gapDays = 0
 }
 
 /// 筛选条上一个厂牌
@@ -445,6 +449,37 @@ final class MagnetLibrary: ObservableObject {
     // MARK: - 补空档（站上那份停住的那些天）
 
     private static let backfillKey = "nv.magnet.backfill.day"
+    /// 版块列表最多翻到第几页（一页 20 帖，12 页 = 240 帖，够覆盖十几天的缺口）
+    private static let backfillMaxPages = 12
+    /// 每趟最多进几帖（一帖最多 20 秒；再多就占着屏幕空转了）
+    private static let backfillPostsPerRun = 8
+
+    /// 补空档的「进度该推到哪儿」——纯函数，自检直接量它。
+    ///
+    /// 规则：从 floor 往后按天连续推进；某一天里还有帖没处理到，就停在那天之前。
+    /// 一轮只进 8 帖，所以十来天的缺口要分几轮走 —— 关键是**中间不能留洞**。
+    /// 以前那版取最新 8 帖、进度却推到最新那天，中间那几天就永久跳过了。
+    nonisolated static func advancedFloor(floor: String,
+                                          picked: [(tid: String, day: String)],
+                                          handled: Set<String>,
+                                          reachedFloor: Bool,
+                                          today: String) -> String {
+        guard !picked.isEmpty else { return reachedFloor ? today : floor }
+        // 元组不能用 key path 取元素，这里就手写闭包
+        let days = Set(picked.map { $0.day }).sorted()
+        var covered = floor
+        for day in days {
+            let dayAll = picked.filter { $0.day == day }
+            if dayAll.allSatisfy({ handled.contains($0.tid) }) { covered = day } else { break }
+        }
+        if let newest = days.last, reachedFloor, covered >= newest { return today }
+        return covered > floor ? covered : floor
+    }
+
+    /// 补空档追到哪一天了（诊断里要看这个数，不然「为什么还缺几天」没法确认）
+    var backfillFloor: String {
+        UserDefaults.standard.string(forKey: Self.backfillKey) ?? latestDay
+    }
 
     /// 把「站上那份片单停住的那天」到「今天」之间缺的每一天都补上来。
     ///
@@ -454,7 +489,7 @@ final class MagnetLibrary: ObservableObject {
     /// 翻版块列表 → 挑出比已知最新那天更新的帖 → 逐帖取磁力 → 并进片单
     /// （配置了中转钥匙的话还会送回中转站，PC / 安卓也能看到同一份）。
     ///
-    /// 每次最多补 40 帖，补不完下次进来接着补 —— 不占着屏幕空转，也不把论坛点狠了。
+    /// 每次最多补 8 帖，补不完下次进来接着补 —— 不占着屏幕空转，也不把论坛点狠了。
     /// - Returns: 这一趟补进来的条数
     @discardableResult
     func backfillGap(force: Bool = false) async -> Int {
@@ -473,10 +508,13 @@ final class MagnetLibrary: ObservableObject {
         // 4.446：整趟共用一个网页内核（同 crawlToday）
         let crawler = MagnetCrawler()
         defer { Task { @MainActor in crawler.endSession() } }
-        // ① 翻版块前几页，凑够「比 floor 新」的那批帖
+        // ① 翻版块列表，凑齐「比 floor 新」的那批帖
+        //   4.451：以前只翻 3 页。一页 20 帖，缺口十来天时第 4 页往后的帖子根本看不到，
+        //   中间那几天就永远补不上（用户看到的是「只有最新两天是满的」）。
+        //   现在翻到翻过 floor 为止，最多 12 页。
         var picked: [(tid: String, title: String, day: String)] = []
         var reachedFloor = false
-        for page in 1...3 {
+        for page in 1...Self.backfillMaxPages {
             guard let listURL = URL(string: "forum.php?mod=forumdisplay&fid=103&orderby=dateline&page=\(page)",
                                     relativeTo: base)?.absoluteURL else { break }
             let rows = await crawler.forumThreads(url: listURL, budget: 25, reuse: true)
@@ -489,7 +527,6 @@ final class MagnetLibrary: ObservableObject {
                 if !picked.contains(where: { $0.tid == r.tid }) { picked.append(r) }
             }
             if reachedFloor { break }
-            if picked.count >= 20 { break }
             if !anyNew { break }   // 这页全是已知的，再翻也是旧的
         }
 
@@ -501,10 +538,16 @@ final class MagnetLibrary: ObservableObject {
             return 0
         }
 
-        // ② 逐帖取磁力（4.443：一次最多 8 帖、每帖 20 秒封顶，剩下的下次接着来）
+        // ② 逐帖取磁力：**从旧到新补**。
+        //   4.451：以前取的是「最新的 8 帖」，补完却把 floor 推到最后那帖的日期 ——
+        //   中间那几天就被永久跳过。缺口十来天时，结果就是「只有最新两天满的、
+        //   中间一串空着」，而进度条还写着「已追平」。
+        //   现在按日期升序取，floor 只推进到「这一天该补的都补到了」为止，中间不留洞。
+        picked.sort { $0.day < $1.day }
         var seen = Set(items.map { $0.shortHash })
         var fresh: [MagnetItem] = []
-        for t in picked.prefix(8) {
+        var handled = Set<String>()   // 取到磁力的 / 库里已有的 / 这条压根建不出条目，都算这一天处理过了
+        for t in picked.prefix(Self.backfillPostsPerRun) {
             guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 20,
                                                      reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
@@ -525,29 +568,34 @@ final class MagnetLibrary: ObservableObject {
                 "imgN": 0,
                 "url": ""
             ]
-            guard let mi = MagnetItem(json: dict) else { continue }
-            if seen.contains(mi.shortHash) { continue }
+            guard let mi = MagnetItem(json: dict) else { handled.insert(t.tid); continue }
+            if seen.contains(mi.shortHash) { handled.insert(t.tid); continue }
             seen.insert(mi.shortHash)
+            handled.insert(t.tid)
             fresh.append(mi)
         }
 
+        // ③ 进度只推进到「连续补完」的那一天（算法在 advancedFloor 里，自检直接量它）
+        let covered = Self.advancedFloor(floor: floor,
+                                         picked: picked.map { (tid: $0.tid, day: $0.day) },
+                                         handled: handled,
+                                         reachedFloor: reachedFloor,
+                                         today: today)
+        if covered != floor {
+            UserDefaults.standard.set(covered, forKey: Self.backfillKey)
+        }
+
         guard !fresh.isEmpty else {
-            crawlNote = "这批帖子都没取到磁力（\(picked.count) 帖）"
+            crawlNote = "这批 \(picked.count) 帖都已在库里 · 已追到 \(covered)"
             NVTrace.step("")
             return 0
         }
         fresh.sort { $0.date > $1.date }
         absorbHarvest(fresh)
         apply(fresh + items)
-        // 补完这一批才算把这一段走通；没补完就把 floor 往前推一点，下次接着补
-        let newFloor = fresh.map(\.day).min() ?? floor
-        if reachedFloor || fresh.count >= picked.count {
-            UserDefaults.standard.set(today, forKey: Self.backfillKey)
-        } else if newFloor > floor {
-            UserDefaults.standard.set(newFloor, forKey: Self.backfillKey)
-        }
         let shared = await MagnetIngest.push(fresh, day: today)
-        crawlNote = "补上 \(fresh.count) 帖（\(fresh.last?.day ?? "")～\(fresh.first?.day ?? "")）· 最新 \(latestDay)"
+        crawlNote = "补上 \(fresh.count) 帖（\(fresh.last?.day ?? "")～\(fresh.first?.day ?? "")）"
+            + " · 已追到 \(covered) · 最新 \(latestDay)"
             + (shared.isEmpty ? "" : " · \(shared)")
         NVTrace.step("磁力库·补空档 +\(fresh.count)")
         return fresh.count
@@ -873,6 +921,15 @@ final class MagnetLibrary: ObservableObject {
         s.lastUpdate = lastUpdateText
         s.crawlNote = crawlNote
         s.imageRev = Self.imageRev
+        s.backfillFloor = backfillFloor
+        if !s.backfillFloor.isEmpty {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd"
+            if let d = f.date(from: s.backfillFloor) {
+                s.gapDays = max(0, Calendar.current.dateComponents([.day], from: d, to: Date()).day ?? 0)
+            }
+        }
         if !latestDay.isEmpty {
             let f = DateFormatter()
             f.locale = Locale(identifier: "en_US_POSIX")

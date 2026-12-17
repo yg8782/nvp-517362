@@ -771,6 +771,13 @@ final class NVSelfCheck: ObservableObject {
         out += "  条目回写再解回来一致 \(mgShare["roundTrip"] as? Int ?? 0)/1"
             + " · 脏数据挡住 \(mgShare["clean"] as? Int ?? 0)/1\n"
 
+        // 4.451：磁力库补空档 —— 一轮只进 8 帖，缺口十来天要一轮轮往前挪，中间不能留洞
+        let mgGap = Self.magnetGapCheck()
+        out += "\n【磁力库补空档】\n"
+        out += "  缺口一轮轮补齐 \(mgGap["done"] as? Int ?? 0)/1"
+            + " · 中间没漏天 \((mgGap["holes"] as? Int ?? 9) == 0 ? 1 : 0)/1"
+            + " · 用了 \(mgGap["rounds"] as? Int ?? 0) 轮\n"
+
         // 4.446：LTXDA 合集排序 / 去重（新片排最前 · 合并后时间不丢）
         let ltxOrder = Self.ltxdaOrderCheck(store)
         out += "\n【LTXDA 排序与去重】\n"
@@ -802,6 +809,7 @@ final class NVSelfCheck: ObservableObject {
                        "kinds": Dictionary(uniqueKeysWithValues: img.kinds.map { ($0.0, $0.1) })],
             "frames": CloudFrameQueue.shared.statsLine,
             "magnetShare": mgShare,
+            "magnetGap": mgGap,
             "ltxdaOrder": ltxOrder,
             "text": out
         ]
@@ -857,6 +865,36 @@ final class NVSelfCheck: ObservableObject {
     /// 这两条只有真机数据能看，所以这里拿合成样本走同一段生产代码：
     ///   ① 一条 115 时间是 2020 年、但本机这次才第一次扫到的片，必须排到最前；
     ///   ② 同番号一条老卡 + 一条今天丢进来的，并成一张卡后时间要是今天那个。
+    /// 4.451：磁力库补空档的进度推进（纯算法，不碰网络）。
+    ///
+    /// 现场背景：站上那份 `nv-magnets.json` 停在 12-07，设备自己补；一轮只进 8 帖，
+    /// 缺口十来天要好几轮才补齐。以前取的是「最新 8 帖」、进度却推到最新那天 ——
+    /// 中间那几天被永久跳过，报告里还写着「已追平」。
+    /// 这里造 6 天 × 3 帖 = 18 帖，一轮 8 帖，量两件事：
+    ///   ① 能走到 today（不是卡在半路）
+    ///   ② 任何一步的 floor 之前，没有哪条帖没被处理过（中间不留洞）
+    private static func magnetGapCheck() -> [String: Any] {
+        let days = (8...13).map { String(format: "2026-12-%02d", $0) }
+        var posts: [(tid: String, day: String)] = []
+        for d in days {
+            for i in 0..<3 { posts.append((tid: "t\(d)-\(i)", day: d)) }
+        }
+        let today = "2026-12-14"
+        var floor = "2026-12-07"
+        var handled = Set<String>()
+        var holes = 0
+        var rounds = 0
+        while floor < today && rounds < 8 {
+            rounds += 1
+            let pending = posts.filter { $0.day > floor }.sorted { $0.day < $1.day }
+            for p in pending.prefix(8) { handled.insert(p.tid) }
+            floor = MagnetLibrary.advancedFloor(floor: floor, picked: pending,
+                                                handled: handled, reachedFloor: true, today: today)
+            if posts.contains(where: { $0.day <= floor && !handled.contains($0.tid) }) { holes += 1 }
+        }
+        return ["done": floor >= today ? 1 : 0, "holes": holes, "rounds": rounds]
+    }
+
     private static func ltxdaOrderCheck(_ store: AppStore) -> [String: Any] {
         let now = Int(Date().timeIntervalSince1970)
         let old = 1_600_000_000
