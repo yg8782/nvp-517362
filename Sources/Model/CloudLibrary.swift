@@ -547,6 +547,7 @@ final class CloudLibrary {
         var recognized: [String] = []
         var unknown: [String] = []
         var fixed = 0
+        var renamed = 0
         var unmounted = 0
         // 4.449：**「认出但没挂」要单独点名。**
         // 报告里原来只写「没挂的 28」，用户看不出这 28 个是些什么目录 ——
@@ -561,10 +562,27 @@ final class CloudLibrary {
                 continue
             }
             recognized.append("\(f.name)→\(p.zone)")
-            if let i = mounts.firstIndex(where: { $0.name == f.name }) {
+            // 4.454：**比对名字要规范化，命中了还要把名字改回来。**
+            //
+            // 用户报告里那句「没挂的 28」里，混着这一轮明明扫过的目录
+            // （LTX与LADA无码破解合集 / 2026欧美TVB4K合集 / 历年欧美TVB4K中文精选合集…）。
+            // 根子是这里用 `$0.name == f.name` 死比：挂载表里存的是当初勾选时的名字，
+            // 网盘那边多了个空格、全角空格、大小写或括号写法变了，就再也对不上 →
+            // ①每次都被算成「没挂」；②挂载表里的名字永远纠不回来，
+            // 而 `scanOneFolder` 又是拿这个名字去找目录的 → 补扫一路找不到。
+            // 现在按 cid / 规范化名字两种方式认，命中就把 cid 和名字都改成网盘里的真名。
+            let idx = mounts.firstIndex { m in
+                m.cid == f.pickcode
+                    || CloudLibrary.sameFolderName(m.name, f.name)
+            }
+            if let i = idx {
                 if mounts[i].cid != f.pickcode {
                     mounts[i].cid = f.pickcode      // 目录 id 变了：按真实的改回来
                     fixed += 1
+                }
+                if mounts[i].name != f.name {
+                    mounts[i].name = f.name         // 4.454：名字也纠回来（补扫靠它找目录）
+                    renamed += 1
                 }
             } else {
                 // 4.446：**认出来不代表要挂。**
@@ -577,11 +595,13 @@ final class CloudLibrary {
                 unmountedList.append("\(f.name)→\(p.zone)")
             }
         }
-        if fixed > 0 { saveMounts() }
+        if fixed > 0 || renamed > 0 { saveMounts() }
         CloudLibrary.lastFolderMapAt = Date()
         // 拼字符串也拆成几段：一整条长表达式编译器会 type-check 超时（4.443.0 就栽在这）。
         var log = reason.isEmpty ? "" : (reason + " · ")
-        log += "认出 \(recognized.count) 个目录 · 更正 \(fixed) · 没挂的 \(unmounted)（扫盘只扫已挂的）"
+        log += "认出 \(recognized.count) 个目录 · 更正 \(fixed)"
+        if renamed > 0 { log += " · 名字纠正 \(renamed)" }
+        log += " · 没挂的 \(unmounted)（扫盘只扫已挂的）"
         if !recognized.isEmpty {
             log += "：「"
             log += recognized.joined(separator: "」「")
@@ -873,6 +893,37 @@ final class CloudLibrary {
 
     /// 合集目录（LTX 与 LADA 混放）：来源按每一条自己的名字判
     static let mixSrc = "MIX"
+
+    /// 4.454：目录名规范化 —— 只为了**判断"是不是同一个目录"**，不改显示。
+    ///
+    /// 起因：诊断里"没挂的 28"混进了这一轮明明扫过的目录。挂载表存的是当初勾选时的名字，
+    /// 网盘那边多一个空格 / 全角空格 / 大小写或括号写法一变，精确比对就永远对不上：
+    /// ①每次都被算成"没挂"；②挂载表名字永远纠不回来，而补扫正是拿这个名字去 115 找目录。
+    /// 这里统一干掉空白、把全角标点折成半角、破折号统一成 '-'，再比。
+    static func normalizedFolderName(_ s: String) -> String {
+        var out = ""
+        for ch in s.lowercased() {
+            if ch.isWhitespace || ch == "\u{3000}" { continue }
+            switch ch {
+            case "（": out.append("(")
+            case "）": out.append(")")
+            case "【": out.append("[")
+            case "】": out.append("]")
+            case "＆": out.append("&")
+            case "／": out.append("/")
+            case "＿": out.append("_")
+            case "－", "—", "–", "−", "‐", "‑": out.append("-")
+            case "＋": out.append("+")
+            case "：": out.append(":")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    static func sameFolderName(_ a: String, _ b: String) -> Bool {
+        normalizedFolderName(a) == normalizedFolderName(b)
+    }
 
     /// 目录名 → 分区。顺序就是优先级，合集要排在 LTX 前面
     /// （「LTXDA 合集」里带 ltx，先判 ltx 的话整块会被当成 LTX 区）。
@@ -1217,6 +1268,8 @@ final class CloudLibrary {
     /// 「LTX&LADA 合集」这一格上一轮扫盘的自查记录
     /// （目录里列出多少条视频 / 入库多少条 / 片库多少部），对不上时一眼看出卡在哪
     static let packNoteKey = "nv.115.packNote"
+    /// 4.454：最近一次「合集目录对账」的结论（诊断报告直接读）。
+    nonisolated(unsafe) static var packReconcileLog = ""
 
     /// 周更落地目录（2026欧美TVB4K合集）上一轮扫盘的自查记录。
     /// 「欧美TVB 区怎么少了那批新片」时先看这一行：是没读到目录，还是读到了没进区。
@@ -1749,7 +1802,9 @@ final class CloudLibrary {
         // 旧代码认到第一个就收手，新片丢在另一个文件夹里就永远进不了区。
         var hits: [String] = []
         for n in names {
-            guard !hits.contains(n) else { continue }
+            // 4.454：去重也按规范化比 —— 挂载表和根目录各给一份、
+            // 只差一个空格的话，以前会被当成两个目录各扫一遍（白打一轮请求）。
+            guard !hits.contains(where: { CloudLibrary.sameFolderName($0, n) }) else { continue }
             switch category {
             case .ltxLadaPack where CloudLibrary.isLtxLadaPack(n): hits.append(n)
             case .kakaSub where CloudLibrary.isKakaSeries(n): hits.append(n)
@@ -1808,8 +1863,17 @@ final class CloudLibrary {
         // 打开 App 那一下本来就有一堆事（片单落地、登录态、封面），再叠一条网盘扫描，
         // 真机上就是「打开就卡死」。这里让首屏先稳下来，用户过一会儿再切回来、
         // 或者 App 起来 60 秒后再进这一区就会正常补。
+        // 4.454：**冷启动那一分钟内进区，不再「这一轮没补扫」了事。**
+        //
+        // 用户实测：4.453 报告里「补扫实况：网盘目录还没认到 · 刚启动，先让界面稳住，
+        // 这一轮没补扫」——他开 App 就直接点进 LTXDA，正好撞在这 60 秒里。
+        // 以前这一轮直接放弃，而 4.443 又把「20 秒自动续扫」去掉了，
+        // 于是他不退出重进这一区，新片永远补不上。
+        // 现在改成**排到启动 60 秒后自动补**（只列这一个目录，1～3 次请求）。
         if Date().timeIntervalSince(CloudLibrary.launchAt) < 60 {
-            CloudLibrary.mirrorSyncLog[key] = "刚启动，先让界面稳住，这一轮没补扫"
+            let wait = 60 - Date().timeIntervalSince(CloudLibrary.launchAt)
+            CloudLibrary.mirrorSyncLog[key] = "刚启动，已排到启动后约 \(Int(wait.rounded(.up))) 秒自动补扫（不用退出重进）"
+            CloudLibrary.scheduleMirrorAfterLaunch(category, delay: wait + 2)
             return 0
         }
         // 4.445：全盘扫在跑时**排队等它结束再补**，不再直接放弃。
@@ -1885,6 +1949,29 @@ final class CloudLibrary {
         if !pendingMirror.contains(key) { pendingMirror.append(key) }
     }
 
+    /// 4.454：**冷启动那一分钟进区**时，把补扫排到「启动满 60 秒」之后自己跑。
+    ///
+    /// 4.447 的排队只在「全盘扫在跑」时生效；冷启动这条分支一直是直接放弃，
+    /// 而 4.443 又去掉了自动续扫 → 用户开 App 直接点进 LTXDA 就永远看不到新片。
+    /// 这里记一条定时待办，到点自己补一次（只列那一个目录）。
+    nonisolated(unsafe) private static var launchMirrorScheduled: Set<String> = []
+
+    static func scheduleMirrorAfterLaunch(_ category: VaultCategory, delay: Double) {
+        guard category.isFolderMirror else { return }
+        let key = category.rawValue
+        guard !launchMirrorScheduled.contains(key) else { return }
+        launchMirrorScheduled.insert(key)
+        let secs = max(2, delay)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+            launchMirrorScheduled.remove(key)
+            guard Cloud115.shared.isLoggedIn,
+                  let c = VaultCategory(rawValue: key), c.isFolderMirror else { return }
+            // minGap 0：这是他进过区却没补上的那一趟，不该再被「刚补过」挡掉
+            _ = await CloudLibrary.shared.syncMirrorZone(c, minGap: 0)
+        }
+    }
+
     /// 4.447：全盘扫收尾时把排队的补扫立刻执行掉。
     ///
     /// 只在 `scan()` 的 defer 里调（那时 `scanning` 已经复位）。排太久的待办不再执行，
@@ -1925,13 +2012,18 @@ final class CloudLibrary {
         defer { scanningOne = false }
 
         // 目录 cid：先看挂载表，再列一次根目录，最后按名字搜一次
-        var cid = mounts.first(where: { $0.name == folderName })?.cid ?? ""
+        // 4.454：三处「按名字找目录」都改成规范化比对。
+        // 以前是 `$0.name == folderName` 死比：挂载表里那个名字和网盘里的真名
+        // 差一个空格 / 全角标点，这里就一路落空 → 补扫永远写「115 里没找到这个目录」。
+        var cid = mounts.first(where: { CloudLibrary.sameFolderName($0.name, folderName) })?.cid ?? ""
         if cid.isEmpty, let root = try? await Cloud115.shared.listFolder(cid: "0") {
-            cid = root.folders.first(where: { $0.name == folderName })?.pickcode ?? ""
+            cid = root.folders.first(where: {
+                CloudLibrary.sameFolderName($0.name, folderName)
+            })?.pickcode ?? ""
         }
         if cid.isEmpty,
            let hits = try? await Cloud115.shared.searchFolders(keyword: folderName, limit: 20) {
-            cid = hits.first(where: { $0.name == folderName })?.pickcode ?? ""
+            cid = hits.first(where: { CloudLibrary.sameFolderName($0.name, folderName) })?.pickcode ?? ""
         }
         guard !cid.isEmpty else {
             CloudLibrary.mirrorSyncLog[folderName] = "115 里没找到这个目录（挂载表、根目录、搜索都没命中）"
@@ -2968,7 +3060,19 @@ final class CloudLibrary {
             // 只在「这一轮没出错、目录也翻完了」时才清：目录没翻完 / 中途报错的时候
             // 拿它当依据，会把整格都误判成「网盘里没了」。
             var droppedPack = 0
-            if !packShort, !hadFailure, !aborted {
+            // 4.454：**对账到底做没做、清没清，写进报告。**
+            // 4.453 只有真清了才会在合集自查那行写一句，没清就一个字都没有 ——
+            // 用户看到「移除名单：全库 1 条 · 本区没有被移出的」，根本分不清是
+            // 「核过了、确实没有死卡」还是「这一轮压根没核」。
+            let packNodeCount = nodes.filter { $0.cat == CloudLibrary.packCat }.count
+            if packShort || hadFailure || aborted {
+                var why: [String] = []
+                if packShort { why.append("子文件夹没翻完") }
+                if hadFailure { why.append("有目录列失败") }
+                if aborted { why.append("扫到一半被掐断") }
+                CloudLibrary.packReconcileLog = "这轮跳过（" + why.joined(separator: " / ")
+                    + "），条目一条没动 —— 这时候拿目录当依据会把整格误判成「网盘里没了」"
+            } else {
                 let gone = nodes.filter {
                     $0.cat == CloudLibrary.packCat
                         && CloudLibrary.isLtxLadaPack($0.folder)     // 只动「自称来自这个合集」的条目
@@ -2980,6 +3084,8 @@ final class CloudLibrary {
                     droppedPack = gone.count
                     NVTrace.note("合集对账 · 清掉 \(droppedPack) 条网盘里已不在的条目（否则点开会报文件不存在）")
                 }
+                CloudLibrary.packReconcileLog = "核过 \(packNodeCount) 条 · 目录里这次真看到 \(packListedFiles) 条"
+                    + (droppedPack > 0 ? " · 清掉 \(droppedPack) 条网盘里已不在的" : " · 没有网盘里已不在的")
             }
             let before = collected.values.filter { $0.cat == CloudLibrary.packCat }.count
             let after = nodes.filter { $0.cat == CloudLibrary.packCat }.count

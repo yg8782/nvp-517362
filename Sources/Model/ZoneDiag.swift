@@ -33,7 +33,7 @@ enum ZoneDiag {
     /// v9：厂牌预热那格写出「跑着 · 已算 N/M 条」还是「还没起来」，厂牌缓存那行也说明白
     ///     「还没存过」是因为阶段二还在跑；「本机抓今天」带秒数和第几帖。
     ///     以前这两格分别只有「没结论」「正在…」，看不出是在跑还是卡死。
-    static let reportSchema = 9
+    static let reportSchema = 10
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -314,8 +314,12 @@ enum ZoneDiag {
                 // 4.447：以前这里只会写「还没认到」，把真实原因（排队中 / 刚启动 /
                 // 115 没登录 / 刚补过）全盖住了 —— 用户拿报告来问，我也只能猜。
                 // 现在把补扫自己记的那句话直接摆出来。
+                // 4.454：**不再硬加「网盘目录还没认到」这个前缀。**
+                // 用户 4.453 报告里就是「网盘目录还没认到 · 刚启动，先让界面稳住」——
+                // 明明目录是认得的（上面目录映射那行 37 个都在），错的是这句前缀，
+                // 一句就把人往「目录没认出来」上带。现在只写补扫自己的结论。
                 let why = CloudLibrary.mirrorSyncLog[key] ?? ""
-                out.append("补扫实况：网盘目录还没认到 · "
+                out.append("补扫实况："
                            + (why.isEmpty ? "这一轮还没补扫（进这一区会自动补一次）" : why))
             } else {
                 for n in names {
@@ -324,6 +328,21 @@ enum ZoneDiag {
                                + (log.isEmpty ? "这一轮还没补扫（进这一区会自动补一次）" : log))
                 }
             }
+        }
+        // 4.454：合集这一格把「目录里到底列到多少条 · 库里多少条 · 对账做没做」摆出来。
+        // 用户报的是「区里有不属于这个文件夹的片，点开说被删」——
+        // 对账清掉几条、还是这轮压根没核，必须写在报告里，别让他自己猜。
+        if category == .ltxLadaPack {
+            let note = CloudLibrary.shared.packScanNote
+            if !note.isEmpty { out.append("合集自查：\(note)") }
+            let rc = CloudLibrary.packReconcileLog
+            let gone = CloudLibrary.shared.goneInLibrary
+            out.append("目录对账："
+                       + (rc.isEmpty ? "这轮没走到（还没扫过片库就先看了诊断）" : rc)
+                       + (gone > 0
+                          ? " · 115 亲口说「文件不存在」的 \(gone) 条还在库里（播放踩到 20018 时记的，"
+                            + "片库页「整理」里可一键剔掉）"
+                          : ""))
         }
         out.append("这一区：列表 \(listCount) 部 · 标题计数 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
