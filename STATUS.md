@@ -1,3 +1,25 @@
+### 4.446 追加（用户发来「挂载 115 目录」截图 + 报磁力区/115库还是卡）
+
+**1）115 库扫描改成只扫挂载的那 9 个目录**
+用户截图里挂的是 9 个：LTX与LADA无码破解合集 / 电报卡卡欧美中文字幕视频 /
+Sophia Locke - PART 3 / Sophia Locke - PART 1+2 MegaPACK / Sophia Locke_mylf_pack_4k /
+Lada原档破解 / 欧美4K中文 / 历年欧美TVB4K中文精选合集 / 2026欧美TVB4K合集。
+
+- 根子：4.443 的 `rebuildFolderMap` 把根目录里**所有认得出分区**的目录都 `mounts.append`
+  （9 → 27）；`scan()` 里即使挂了目录，后面还会把「根目录认表 + 周更 + 索菲娅 + 卡卡/TVB 子层」
+  全加进扫描清单 → 挂 9 个实际扫 27 个，还白打几百次 115 接口。
+- 改法：① `rebuildFolderMap` 只更正已挂目录的 cid，**不再自动加挂**（日志写「没挂的 N 个」）；
+  ② `scan()` 加 `onlyMounted = !mounts.isEmpty`，挂了目录就**只扫挂载列表**，
+  根目录认表 / 周更搜索 / 索菲娅全盘搜 / 卡卡·TVB 子层翻找 全部跳过（索菲娅按挂载名认）；
+  ③ 一次性迁移 `nv.115.mounts.prune.v1`：把 4.443 自动多挂的摘掉、收回这 9 个（只跑一次）。
+
+**2）磁力区卡顿 / 点不动**
+- `MagnetCrawler` 每抓一帖 `MagnetCrawler()` 新建 + `close()` 一个 WKWebView
+  （crawlToday 一趟 8 个网页进程）→ 改成整趟 `reuse: true` 共用一个内核，`endSession()` 收尾。
+- 视图每次 body 都 `lib.topStudios()`（遍历 2200+ 条建字典排序）→ 改成 `apply()` 里算一次 `studioTop`。
+- `content()` 里 `filtered.isEmpty` 先算、`isFiltering` 后算，没筛也整份过滤一遍 →
+  改成先判 `isFiltering`，没筛就不算 filtered。
+
 ## 4.446.0 / 508（2026-12-17）— 把「新片排最前 / 去重不吞时间」跑成可核对的数
 
 用户这轮只回了「继续」，没有新诊断。4.445 改的两件事（排序键换成本机首次扫到时间、
