@@ -347,6 +347,23 @@ final class MagnetLibrary: ObservableObject {
 
     private static let crawlDayKey = "nv.magnet.crawl.day"
 
+    /// 这一趟是从什么时候开始抓的（报告里写「已跑 N 秒」，别让人猜是卡住还是真在抓）。
+    private var crawlBeganAt: Date?
+
+    /// 单趟「本机抓今天」的硬截止（秒）。
+    ///
+    /// 4.453：这一趟以前**没有总闸**。版块列表预算 35 秒 + 8 帖 × 每帖 25 秒 ≈ 三分钟以上，
+    /// 而 `start()` 是 `await crawlToday()` 的 —— 用户看到的就是「打开磁力库一直停在
+    /// 正在抓今天…」，报告里也只有这一句「正在…」，看不出是在跑还是死了。
+    /// 现在整趟 45 秒封顶：到点立刻收手，已经抓到的先并进片单，剩下的下次进来接着抓。
+    private static let crawlBudget: TimeInterval = 45
+
+    /// 报告里那句「正在抓…」的实时写法（带上第几帖、跑了多少秒）。
+    private var crawlProgressNote: String {
+        let secs = crawlBeganAt.map { Int(Date().timeIntervalSince($0).rounded()) } ?? 0
+        return "正在用本机抓今天的新帖…（已 \(secs) 秒）"
+    }
+
     /// 用设备自己的网络去论坛版块抓当天的新帖，抓完并进现有片单。
     ///
     /// 为什么必须由设备来抓：站上那份 `nv-magnets.json` 是机房 IP 抓的，
@@ -371,13 +388,17 @@ final class MagnetLibrary: ObservableObject {
 
         crawling = true
         defer { crawling = false }
-        crawlNote = "正在用本机抓今天的新帖…"
+        crawlBeganAt = Date()
+        let crawlDeadline = Date().addingTimeInterval(Self.crawlBudget)
+        crawlNote = crawlProgressNote
         NVTrace.step("磁力库·本机抓今天")
 
         // 4.446：整趟共用一个网页内核（以前每帖新建一个，起 8 个网页进程，主线程跟着卡）
         let crawler = MagnetCrawler()
         defer { Task { @MainActor in crawler.endSession() } }
-        let threads = await crawler.forumThreads(url: listURL, budget: 35, reuse: true)
+        // 4.453：列表这一步也吃总预算，别再固定 35 秒往后排。
+        let listBudget = max(8, min(35, crawlDeadline.timeIntervalSinceNow))
+        let threads = await crawler.forumThreads(url: listURL, budget: listBudget, reuse: true)
         guard !threads.isEmpty else {
             crawlNote = "这次没进到版块（验证没过或被挡），上次那份还在"
             NVTrace.step("")
@@ -397,8 +418,13 @@ final class MagnetLibrary: ObservableObject {
 
         var fresh: [MagnetItem] = []
         var seen = Set(items.map { $0.shortHash })
-        for t in picked {
-            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 25,
+        var cutByBudget = false
+        for (idx, t) in picked.enumerated() {
+            // 4.453：到点就收手 —— 已经抓到的照样并进片单，别把整页拖成三分钟。
+            guard Date() < crawlDeadline else { cutByBudget = true; break }
+            crawlNote = "正在用本机抓今天的新帖… 第 \(idx + 1)/\(picked.count) 帖 · 已 \(Int(Date().timeIntervalSince(crawlBeganAt ?? Date()).rounded())) 秒"
+            let postBudget = max(6, min(25, crawlDeadline.timeIntervalSinceNow))
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: postBudget,
                                                      reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
@@ -424,7 +450,9 @@ final class MagnetLibrary: ObservableObject {
         }
 
         if fresh.isEmpty {
-            crawlNote = "这次没抓到新帖（\(scope)这批已经在库里了）"
+            crawlNote = cutByBudget
+                ? "这一趟到点收手，一帖都没进（版块慢 / 卡在验证），下次进来接着抓"
+                : "这次没抓到新帖（\(scope)这批已经在库里了）"
             NVTrace.step("")
             return 0
         }
@@ -432,10 +460,12 @@ final class MagnetLibrary: ObservableObject {
         fresh.sort { $0.date > $1.date }
         absorbHarvest(fresh)
         apply(fresh + items)
-        UserDefaults.standard.set(today, forKey: Self.crawlDayKey)
+        // 4.453：**被抓到一半就别记「今天抓完了」。** 记了下次直接跳过，剩下的帖子永远补不上。
+        if !cutByBudget { UserDefaults.standard.set(today, forKey: Self.crawlDayKey) }
         // 送回中转站：别的端读片单时能并进来（PC / 安卓 / 重装后的这台）
         let shared = await MagnetIngest.push(fresh, day: today)
         crawlNote = "本机补了 \(fresh.count) 条（\(scope)）· 最新 \(latestDay)"
+            + (cutByBudget ? " · 到点收手，剩下的下次接着抓" : "")
             + (shared.isEmpty ? "" : " · \(shared)")
         NVTrace.step("磁力库·本机补了 \(fresh.count) 条")
         return fresh.count

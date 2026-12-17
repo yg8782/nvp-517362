@@ -291,7 +291,8 @@ struct VideoItem: Identifiable, Hashable {
     /// 这两个数是「切区慢」的总开关 —— 表没建全，所有区都在逐条现算，
     /// 报告里没这一行，就只能看着各区毫秒数干猜。
     static var maskStats: (rows: Int, nonZero: Int, finished: Bool, hasCatalog: Bool, complete: Bool,
-                           studiosSettled: Bool, studiosNote: String, studiosDone: Bool) {
+                           studiosSettled: Bool, studiosNote: String, studiosDone: Bool,
+                           studiosRunning: Bool, studiosCount: Int) {
         maskLock.lock()
         let n = maskCache.count
         // 4.420：**「有几条真的带专区位」必须单独报出来。**
@@ -305,7 +306,8 @@ struct VideoItem: Identifiable, Hashable {
         // 被 HeavyGuard 拉闸、被新一轮顶掉，都算「有结论」，但那时厂牌/欧美解析的缓存是空的。
         // 报告要区分这两件事：一个是「这一轮就这么结束了」，一个是「缓存热的」。
         return (n, live, warmFinished, maskHasCatalog, maskComplete,
-                warmStudiosSettled, warmStudiosNote, warmAllDone)
+                warmStudiosSettled, warmStudiosNote, warmAllDone,
+                warmStudiosRunning, studiosDoneIDs.count)
     }
 
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。

@@ -30,7 +30,10 @@ enum ZoneDiag {
     /// v8：磁力库多一行「补空档：已追到哪天 · 中间还缺几天」。
     ///     以前只写「最新一天距今几天」，而最新一天靠一次抓帖就能变成今天 ——
     ///     中间那十来天是空的也看不出来。现在这个数只认「补到哪」，往前挪才算真补上。
-    static let reportSchema = 8
+    /// v9：厂牌预热那格写出「跑着 · 已算 N/M 条」还是「还没起来」，厂牌缓存那行也说明白
+    ///     「还没存过」是因为阶段二还在跑；「本机抓今天」带秒数和第几帖。
+    ///     以前这两格分别只有「没结论」「正在…」，看不出是在跑还是卡死。
+    static let reportSchema = 9
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -157,10 +160,26 @@ enum ZoneDiag {
                             : "（已建全）"))
                       : "（没建全，切区时逐条现算）")
                    + " · 从磁盘读回：\(VideoItem.maskFromDisk ? "是" : "否")")
+        // 4.453：厂牌预热那一格以前只有「跑完 / 有结论没跑完 / 没结论」，后两种什么都说明不了 ——
+        // 是还在跑、跑一半被新一轮顶掉、还是压根没起来，报告里分不出来（用户连续两份报告
+        // 都写着「没结论」，而「上次存」一份是「已存 25316 行」、一份是「还没存过」）。
+        // 现在把「跑着 + 已算多少条」跟「还没起来」分开写，一眼就知道该等还是该查。
+        let warmText: String
+        if stats.studiosDone {
+            warmText = "跑完（已算 \(stats.studiosCount) 条）"
+        } else if stats.studiosRunning {
+            warmText = "跑着 · 已算 \(stats.studiosCount)/\(uniqueIDs) 条（后台慢慢补，不挡切区）"
+        } else if stats.studiosSettled {
+            warmText = "有结论没跑完（已算 \(stats.studiosCount) 条）"
+        } else {
+            warmText = stats.complete
+                ? "还没起来（表建全了但阶段二没点火，后台会补点一次）"
+                : "还没起来（表还没建全，先把表建完才轮到它）"
+        }
         out.append("规则 schema \(ZoneMaskDisk.schema)"
                    + " · 目录总账：\(stats.hasCatalog ? "就绪" : "没就绪")"
                    + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
-                   + " · 厂牌预热：\(stats.studiosDone ? "跑完" : (stats.studiosSettled ? "有结论没跑完" : "没结论"))"
+                   + " · 厂牌预热：" + warmText
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
         // 4.443：把「115 目录 → 专区」这次重建的结论摆出来。
         // 用户报「以前的设置现在都不扫描了、新片进不去专区」，
@@ -178,8 +197,14 @@ enum ZoneDiag {
         // 这一行会告诉你到底是在跑、被顶掉、还是压根没启动 —— 不用再从二十行数字里反推。
         out.append("建表实况：\(VideoItem.warmNote.isEmpty ? "还没启动" : VideoItem.warmNote)"
                    + " · \(stats.finished ? "这一轮收工了" : (VideoItem.warmInFlight ? "后台跑着" : "没在跑"))")
+        // 4.453：'还没存过' 以前看着像失败，其实多数是「阶段二还在跑、退出时才存」。
+        let studioSaveText = StudioDisk.lastSaveNote == "还没存过"
+            ? (stats.studiosRunning
+               ? "还没存过（阶段二还在跑，退出时会存一份）"
+               : "还没存过（本次启动还没走到落盘那一步）")
+            : StudioDisk.lastSaveNote
         out.append("厂牌缓存落盘：这次读 \(StudioDisk.lastLoadNote)"
-                   + " · 上次存 \(StudioDisk.lastSaveNote)")
+                   + " · 上次存 \(studioSaveText)")
         out.append("厂牌缓存：钉住 \(VideoItem.studioCacheCount) 个键"
                    + " · 场景解析 \(WesternScene.cacheCount) 条")
 

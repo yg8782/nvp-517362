@@ -36,7 +36,7 @@ final class NVSelfCheck: ObservableObject {
     /// 而压测前它明明已经 1432/1432 建全。抄一份压测前的，判定才有意义。
     private var maskBeforeStress: (rows: Int, nonZero: Int, finished: Bool, hasCatalog: Bool,
                                    complete: Bool, studiosSettled: Bool, studiosNote: String,
-                                   studiosDone: Bool)?
+                                   studiosDone: Bool, studiosRunning: Bool, studiosCount: Int)?
 
     private init() {}
 
@@ -593,7 +593,7 @@ final class NVSelfCheck: ObservableObject {
         let msBefore = VideoItem.maskStats
         maskBeforeStress = (msBefore.rows, msBefore.nonZero, msBefore.finished, msBefore.hasCatalog,
                             msBefore.complete, msBefore.studiosSettled, msBefore.studiosNote,
-                            msBefore.studiosDone)
+                            msBefore.studiosDone, msBefore.studiosRunning, msBefore.studiosCount)
         let stressLines = await runStress24k(store: store)
         stressLines.forEach { lines.append($0) }
         _ = stressBefore
