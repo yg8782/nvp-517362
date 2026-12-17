@@ -336,7 +336,7 @@ final class MagnetLibrary: ObservableObject {
         crawlNote = "正在用本机抓今天的新帖…"
         NVTrace.step("磁力库·本机抓今天")
 
-        let threads = await MagnetCrawler().forumThreads(url: listURL, budget: 90)
+        let threads = await MagnetCrawler().forumThreads(url: listURL, budget: 35)
         guard !threads.isEmpty else {
             crawlNote = "这次没进到版块（验证没过或被挡），上次那份还在"
             NVTrace.step("")
@@ -351,13 +351,14 @@ final class MagnetLibrary: ObservableObject {
             scope = "最新"
             picked = Array(threads.prefix(15))
         }
-        picked = Array(picked.prefix(15))
+        // 4.443：一次最多 8 帖（原来 15 帖 × 每帖最多 60 秒，真机上能拖十几分钟）
+        picked = Array(picked.prefix(8))
 
         var fresh: [MagnetItem] = []
         var seen = Set(items.map { $0.shortHash })
         for t in picked {
             let crawler = MagnetCrawler()
-            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 60) else { continue }
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 25) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
             let dict: [String: Any] = [
@@ -437,10 +438,10 @@ final class MagnetLibrary: ObservableObject {
         // ① 翻版块前几页，凑够「比 floor 新」的那批帖
         var picked: [(tid: String, title: String, day: String)] = []
         var reachedFloor = false
-        for page in 1...6 {
+        for page in 1...3 {
             guard let listURL = URL(string: "forum.php?mod=forumdisplay&fid=103&orderby=dateline&page=\(page)",
                                     relativeTo: base)?.absoluteURL else { break }
-            let rows = await MagnetCrawler().forumThreads(url: listURL, budget: 70)
+            let rows = await MagnetCrawler().forumThreads(url: listURL, budget: 25)
             if rows.isEmpty { break }
             var anyNew = false
             for r in rows {
@@ -450,7 +451,7 @@ final class MagnetLibrary: ObservableObject {
                 if !picked.contains(where: { $0.tid == r.tid }) { picked.append(r) }
             }
             if reachedFloor { break }
-            if picked.count >= 60 { break }
+            if picked.count >= 20 { break }
             if !anyNew { break }   // 这页全是已知的，再翻也是旧的
         }
 
@@ -462,12 +463,12 @@ final class MagnetLibrary: ObservableObject {
             return 0
         }
 
-        // ② 逐帖取磁力（一次最多 40 帖，剩下的下次接着来）
+        // ② 逐帖取磁力（4.443：一次最多 8 帖、每帖 20 秒封顶，剩下的下次接着来）
         var seen = Set(items.map { $0.shortHash })
         var fresh: [MagnetItem] = []
-        for t in picked.prefix(40) {
+        for t in picked.prefix(8) {
             let crawler = MagnetCrawler()
-            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 55) else { continue }
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 20) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
             let code = JavCode.matchKey(title)
@@ -560,7 +561,7 @@ final class MagnetLibrary: ObservableObject {
     /// 已经抓过的还是灰的。这里回帖子里再取一次，取到就写回本机那批。
     /// 每趟最多补 `limit` 条，补不完下次进来接着补（别一次把论坛点狠）。
     @discardableResult
-    func repairCovers(limit: Int = 12) async -> Int {
+    func repairCovers(limit: Int = 4) async -> Int {
         guard !repairing else { return 0 }
         let pool = harvest + items
         var seenID = Set<String>()
@@ -578,7 +579,7 @@ final class MagnetLibrary: ObservableObject {
         var fixed: [MagnetItem] = []
         for t in targets.prefix(limit) {
             let crawler = MagnetCrawler()
-            guard let post = await crawler.forumPost(tid: t.id, base: base, budget: 45) else { continue }
+            guard let post = await crawler.forumPost(tid: t.id, base: base, budget: 12) else { continue }
             guard let img = post.images.first, img.lowercased().hasPrefix("http") else { continue }
             guard let updated = withFallback(t, img) else { continue }
             fixed.append(updated)
@@ -625,12 +626,17 @@ final class MagnetLibrary: ObservableObject {
         await reload(silent: true)
         // 进来这一页时也补一趟：用户点进磁力库就是想看今天的新片，
         // 而站上那份是机房抓的、抓不动这家站。当天已经抓过就直接跳过。
+        //
+        // 4.443：这三段（抓今天 / 补空档 / 补封面）加起来以前最坏能跑十几分钟，
+        // 界面一直停在「正在补…」，用户直接当成卡死。现在给一个总预算 70 秒：
+        // 到点就收手，剩下的下次进来接着补（每一步自己也都有小预算）。
+        let budgetEnd = Date().addingTimeInterval(70)
         await crawlToday()
         // 站上那份停在哪天，就把那天到今天之间缺的补上来（设备自己翻版块）。
         // 以前只补「今天」这一帖一批，中间空掉的十天永远补不上。
-        if latestDay < Self.todayString() { await backfillGap() }
+        if Date() < budgetEnd, latestDay < Self.todayString() { await backfillGap() }
         // 站上没存图、帖子里也没取到的那批：回帖子里再取一次封面
-        await repairCovers()
+        if Date() < budgetEnd { await repairCovers() }
         NVTrace.step("")
     }
 

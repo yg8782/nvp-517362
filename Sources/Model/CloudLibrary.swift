@@ -1556,6 +1556,10 @@ final class CloudLibrary {
     /// 上一次补扫认到的网盘目录名（报告里写出来：名字对不上就说明是认目录这步错了）
     nonisolated(unsafe) static var mirrorSyncFolder: [String: String] = [:]
 
+    /// 4.443：本进程起来的时刻。冷启动 60 秒内不做网盘补扫 ——
+    /// 打开 App 那一下已经够忙了，再叠一条扫描在真机上就是「打开就卡死」。
+    nonisolated(unsafe) static let launchAt = Date()
+
     /// 目录镜像区 → 网盘里那个目录现在叫什么（从根目录 / 挂载里按名字判）。
     private func mirrorFolderNames(for category: VaultCategory) async -> [String] {
         var names: [String] = mounts.map(\.name)
@@ -1622,6 +1626,14 @@ final class CloudLibrary {
             CloudLibrary.mirrorSyncLog[key] = "115 没登录态，这一轮没补扫"
             return 0
         }
+        // 4.443：**冷启动 60 秒内不自动补扫。**
+        // 打开 App 那一下本来就有一堆事（片单落地、登录态、封面），再叠一条网盘扫描，
+        // 真机上就是「打开就卡死」。这里让首屏先稳下来，用户过一会儿再切回来、
+        // 或者 App 起来 60 秒后再进这一区就会正常补。
+        if Date().timeIntervalSince(CloudLibrary.launchAt) < 60 {
+            CloudLibrary.mirrorSyncLog[key] = "刚启动，先让界面稳住，这一轮没补扫"
+            return 0
+        }
         guard !scanningOne else {
             CloudLibrary.mirrorSyncLog[key] = "正在补扫别的目录（或全盘扫在跑），这一轮跳过"
             return 0
@@ -1632,14 +1644,17 @@ final class CloudLibrary {
             CloudLibrary.mirrorSyncLog[key] = "刚补过，还要等 \(left) 秒"
             return 0
         }
-        let folderNames = await mirrorFolderNames(for: category)
-        guard !folderNames.isEmpty else {
+        let allNames = await mirrorFolderNames(for: category)
+        guard !allNames.isEmpty else {
             CloudLibrary.mirrorSyncLog[key] = "网盘里没找到这个目录（根目录和挂载都没列出来）"
             NVTrace.note("scan-one · 没找到「\(category.title)」对应的网盘目录")
             return 0
         }
+        // 4.443：一次最多扫 3 个同类目录。名字里带 LTX 的目录要是有十几个，
+        // 一口气全扫就是十几趟网络活，界面能卡到用户以为死机。
+        let folderNames = Array(allNames.prefix(3))
         CloudLibrary.mirrorSyncAt[key] = Date()
-        CloudLibrary.mirrorSyncFolder[key] = folderNames.joined(separator: " / ")
+        CloudLibrary.mirrorSyncFolder[key] = allNames.joined(separator: " / ")
         var total = 0
         var incomplete = false
         for name in folderNames {
@@ -1648,17 +1663,21 @@ final class CloudLibrary {
                 incomplete = true
             }
         }
+        if allNames.count > folderNames.count {
+            CloudLibrary.mirrorSyncLog[key] =
+                (CloudLibrary.mirrorSyncLog[key] ?? "")
+                + " · 同类目录共 \(allNames.count) 个，这一轮先扫前 \(folderNames.count) 个"
+        }
         if folderNames.count > 1 {
             CloudLibrary.mirrorSyncLog[key] =
                 (CloudLibrary.mirrorSyncLog[key] ?? "")
                 + " · 同一类目录扫了 \(folderNames.count) 个：「"
                 + folderNames.joined(separator: "」「") + "」"
         }
-        // 没扫全（有子目录被挡 / 预算用完）就把「刚补过」的时间往前挪，
-        // 20 秒后再进这一区就接着补，不用干等三分钟。
-        if incomplete {
-            CloudLibrary.mirrorSyncAt[key] = Date(timeIntervalSinceNow: -(minGap - 20))
-        }
+        // 没扫全（有子目录被挡 / 预算用完）：以前是把「刚补过」的时间往前挪 20 秒，
+        // 结果每 20 秒又自动扫一轮，一直占着网络 —— 现在不做这种自动续扫，
+        // 等下一个 minGap（3 分钟）或用户手动再进这一区才补。
+        _ = incomplete
         return total
     }
 
@@ -1709,13 +1728,25 @@ final class CloudLibrary {
         if packFolder || kakaFolder || eutvbFolder {
             let searched = (try? await Cloud115.shared.searchVideos(cid: cid)) ?? []
             var walkedPairs: [(CloudFile, String)] = []
-            do {
-                walkedPairs = try await walk(cid: cid, depth: depth, label: folderName)
-                viaWalk = walkedPairs.count
-            } catch {
-                CloudLibrary.mirrorSyncLog[folderName] =
-                    "逐层翻目录失败：\(Cloud115.humanError(error))"
-                NVTrace.note("scan-one · 「\(folderName)」逐层翻失败：\(Cloud115.humanError(error))")
+            // 4.443：**搜索取到够多就不再逐层翻。**
+            //
+            // 4.442 是两条路无条件都跑一遍（搜索 + 逐层翻），合集目录有几百个子目录，
+            // 逐层翻就是几百次请求、每次还带 50ms 间隔，真机上这一趟能跑几分钟，
+            // 界面就一直停在「正在扫」——用户看到的就是「打开就卡死」。
+            // 现在：搜索一页 500 条、几页就能把这个目录取全，够 120 条就直接用它，
+            // 只有搜索取不到 / 明显太少（接口改了口径）才退回逐层翻补齐。
+            if searched.count < 120 {
+                do {
+                    walkedPairs = try await walk(cid: cid, depth: depth, label: folderName)
+                    viaWalk = walkedPairs.count
+                } catch {
+                    CloudLibrary.mirrorSyncLog[folderName] =
+                        "逐层翻目录失败：\(Cloud115.humanError(error))"
+                    NVTrace.note("scan-one · 「\(folderName)」逐层翻失败：\(Cloud115.humanError(error))")
+                }
+            } else {
+                // -2 = 这一轮没跑逐层翻（诊断里单独显示，不写 0 免得看着像扫空了）
+                viaWalk = -2
             }
             // 搜索接口带 cid 就是「只在这个目录里查（含子目录）」。但它要是哪天改成
             // 全盘查，一口气会回来两万多条、把别的区的片也标成这一区 —— 这种量级一眼能认出来，
@@ -1826,7 +1857,8 @@ final class CloudLibrary {
         let inLib = collected.values.filter { $0.folder == folderName }.count
         var how = "扫到 \(files.count) 个视频"
         if packFolder || kakaFolder || eutvbFolder {
-            how += "（一次取全 \(viaSearch < 0 ? 0 : viaSearch) · 逐层翻 \(viaWalk < 0 ? 0 : viaWalk)）"
+            how += "（一次取全 \(viaSearch < 0 ? 0 : viaSearch) · 逐层翻 "
+                + (viaWalk == -2 ? "这轮没跑" : "\(viaWalk < 0 ? 0 : viaWalk)") + "）"
         }
         if incomplete {
             how += " · 没扫全：\(walkFailed) 个目录没列出来"
@@ -2812,6 +2844,10 @@ final class CloudLibrary {
     private var walkFailed = 0
     /// 撞上 115 风控冷却了：立刻收手，别再一条条硬打（越打罚得越久）
     private var walkAborted = false
+    /// 4.443：这一趟逐层翻的硬截止时刻。目录预算只能管住「翻多少个目录」，
+    /// 管不住「每个目录都慢」——115 一抖，90 个目录也能磨几分钟。
+    /// 到点就停手、记 incomplete，下一轮接着补，绝不让它拖着界面。
+    private var walkDeadline = Date.distantFuture
 
     /// 递归列目录（深度有限，避免扫太狠被 115 限流）
     /// 返回的每一项都带上「这个文件在哪个目录」，找同目录字幕要用
@@ -2829,8 +2865,12 @@ final class CloudLibrary {
         // 深扫那几个「按目录镜像成一格」的目录（合集/卡卡/TVB）是「厂牌/年份/每部片一个文件夹」
         // 三层结构，260 个目录根本不够：预算一用完，剩下的片子这一轮就当作不存在，
         // 以后再被清理掉就等于从片库里消失了（387 条只剩 116 条的根子之一）。
-        walkBudget = depth > 1 ? 900 : 520
+        // 4.443：深扫预算 900 → 300 个目录。900 个目录 × (请求 + 50ms) 在真机上
+        // 就是好几分钟，而且还在风控里越打越久。现在搜索接口是主路，逐层翻只当兜底，
+        // 300 个目录足够把「搜索取不到的那一截」补上；没扫完会记 incomplete，下次接着补。
+        walkBudget = depth > 1 ? 300 : 520
         walkShort = false
+        walkDeadline = Date().addingTimeInterval(depth > 1 ? 75 : 45)
         // 第一层列不出来要能上报，所以这里用 throws 版本
         let (folders, files) = try await Cloud115.shared.listFolder(cid: cid)
         for f in files where f.isVideo && !Cloud115.isFragmentName(f.name) {
@@ -2839,6 +2879,7 @@ final class CloudLibrary {
         guard depth > 0 else { return out }
         for sub in folders {
             guard walkBudget > 0 else { walkShort = true; break }
+            if Date() > walkDeadline { walkShort = true; break }
             walkBudget -= 1
             // 深扫要翻几十个目录，中途给个进度，别让界面看着像卡住
             if depth > 1, !out.isEmpty, walkBudget % 6 == 0 {
@@ -2878,6 +2919,7 @@ final class CloudLibrary {
         for sub in l.folders {
             guard walkBudget > 0 else { walkShort = true; break }
             if walkAborted { walkShort = true; break }
+            if Date() > walkDeadline { walkShort = true; break }
             walkBudget -= 1
             try? await Task.sleep(nanoseconds: depth > 0 ? 50_000_000 : 90_000_000)
             out.append(contentsOf: await walkInto(cid: sub.pickcode,

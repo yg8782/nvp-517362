@@ -748,8 +748,15 @@ final class Cloud115: @unchecked Sendable {
         var out: [CloudFile] = []
         var offset = 0
         var guardCount = 0
-        while guardCount < 24 {
+        // 4.443：整趟搜索硬封顶 25 秒。页数够了但网络一慢，8 页也能磨几分钟；
+        // 到点就带着已经拿到的这批返回，剩下的交给下一轮/逐层翻。
+        let deadline = Date().addingTimeInterval(25)
+        // 4.443：页数封顶 8（每页 500 → 最多 4000 条）。原来给到 24 页，
+        // 一个目录就能在真机上刷十几二十秒，三个同类目录一起跑，界面就像卡死了。
+        // 一个合集目录几十到几百部，8 页绰绰有余；真取不全就退回逐层翻。
+        while guardCount < 8 {
             guardCount += 1
+            if Date() > deadline { break }
             let url = URL(string: "https://webapi.115.com/files/search")!
             let req = try request(url, query: [
                 "aid": "1", "cid": cid, "search_value": keyword,
@@ -785,7 +792,9 @@ final class Cloud115: @unchecked Sendable {
             if offset + arr.count >= total { break }
             offset += arr.count
             // 跟列目录那边一样，页与页之间歇一下，别让请求节奏像机器刷接口
-            let gap = UInt64(Double.random(in: 0.35...0.9) * 1_000_000_000)
+            // 4.443：搜索接口页间只歇 0.15~0.35 秒（原来是 0.35~0.9）。
+            // 这个接口本来就带 cid，不像列目录那样容易触发风控；慢的是它。
+            let gap = UInt64(Double.random(in: 0.15...0.35) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: gap)
         }
         Cloud115.clearWAFPenalty()
