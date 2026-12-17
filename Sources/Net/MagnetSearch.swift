@@ -2122,9 +2122,26 @@ final class MagnetCrawler {
         if(mm&&mm.length){r.m=mm[0]}
         var imgs=[];
         var nodes=document.querySelectorAll('td.t_f img, div.t_f img, .t_f img');
+        // 4.441：Discuz 的附件图是懒加载 —— src 是 static/image/common/none.gif 这种占位，
+        // 真地址在 file / zoomfile / data-src 里。老写法「src || file」先取到占位，
+        // 而占位是相对路径、过不了 /^https?:/，于是 imgs 一条都没有：
+        // 磁力库当天新抓的帖子 fallback 全空 → 卡片只能去请求站上还没生成的图 → 永远是灰卡。
+        // 现在按「真地址优先、占位一律跳过」取，并且把 // 开头的补成 https。
+        var pick=function(n){
+          var a=['file','zoomfile','data-src','data-original','src'];
+          for(var k=0;k<a.length;k++){
+            var s=n.getAttribute(a[k])||'';
+            if(!s) continue;
+            if(/none\\.gif|nopic|noimg|static\\/image/i.test(s)) continue;
+            if(s.indexOf('data:')===0) continue;
+            if(s.indexOf('//')===0) s='https:'+s;
+            if(/^https?:/i.test(s)) return s;
+          }
+          return '';
+        };
         for(var i=0;i<nodes.length;i++){
-          var s=nodes[i].getAttribute('src')||nodes[i].getAttribute('file')||'';
-          if(/^https?:/i.test(s)){imgs.push(s)}
+          var s=pick(nodes[i]);
+          if(s){imgs.push(s)}
           if(imgs.length>=4){break}
         }
         r.img=imgs;

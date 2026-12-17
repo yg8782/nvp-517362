@@ -21,7 +21,7 @@ enum ZoneDiag {
     /// v4：加了「列表口径」一行（查表 → 隐藏 → 搜索 → 画质/厂牌 → 去重 → 列表），
     ///     列表和查表差几条先说清是哪一步掉的，只有真对不上才报「对不上」；
     ///     115 库那行带上片库总数；随包缺的番号后面带片名。
-    static let reportSchema = 4
+    static let reportSchema = 5
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -240,6 +240,20 @@ enum ZoneDiag {
             if live, shownSamples.count < sampleLimit { shownSamples.append(it) }
         }
 
+        // 4.441：目录镜像区（LTXDA 合集 / 卡卡 / 欧美TVB 中文合集）单独写一段「补扫实况」。
+        //
+        // 用户连着报了几次「新丢进网盘文件夹的片子压根不进区」，可报告里只有「列表 472 / 查表 514」，
+        // 看不出「这一轮到底有没有去列那个文件夹、列到几个文件、新增了几条」。
+        // 现在把补扫的结论直接摆出来：网盘目录名、扫到多少个视频、新增几条、为什么没扫。
+        // 一句话就能分清是「没扫」（115 没登录 / 目录名没认出来 / 列目录失败），
+        // 还是「扫了但没新增」（115 那边确实没新文件，或者文件名不是视频）。
+        if category.isFolderMirror {
+            let key = category.rawValue
+            let folder = CloudLibrary.mirrorSyncFolder[key] ?? ""
+            let log = CloudLibrary.mirrorSyncLog[folder] ?? ""
+            out.append("补扫实况：网盘目录「\(folder.isEmpty ? "还没认到" : folder)」"
+                       + " · " + (log.isEmpty ? "这一轮还没补扫（进这一区会自动补一次）" : log))
+        }
         out.append("这一区：列表 \(listCount) 部 · 标题计数 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
                    + "（其中查表说进的 \(maskChecked) 条）"

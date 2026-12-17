@@ -1542,6 +1542,11 @@ final class CloudLibrary {
     private var scanningOne = false
     /// 每个专区上一次补扫的时刻（避免反复进区反复列目录）
     private static var mirrorSyncAt: [String: Date] = [:]
+    /// 4.441：每个专区上一次补扫的结论（跑没跑、为什么没跑、新增几条）。
+    /// 诊断报告读它 —— 「新片不进区」这件事，一句话就能看出断在哪一步。
+    static var mirrorSyncLog: [String: String] = [:]
+    /// 上一次补扫认到的网盘目录名（报告里写出来：名字对不上就说明是认目录这步错了）
+    static var mirrorSyncFolder: [String: String] = [:]
 
     /// 目录镜像区 → 网盘里那个目录现在叫什么（从根目录 / 挂载里按名字判）。
     private func mirrorFolderName(for category: VaultCategory) async -> String? {
@@ -1582,15 +1587,32 @@ final class CloudLibrary {
     /// - Returns: 新加进来的条数
     @discardableResult
     func syncMirrorZone(_ category: VaultCategory, minGap: Double = 180) async -> Int {
-        guard category.isFolderMirror, Cloud115.shared.isLoggedIn, !scanningOne else { return 0 }
+        // 4.441：每一步为什么没跑，都写进 mirrorSyncLog —— 诊断报告直接读它。
+        // 以前只写 NVTrace（用户在设置里翻日志），报告上看不出来「这次到底补没补」，
+        // 于是「新片不进区」只能一轮轮猜。
+        guard category.isFolderMirror else { return 0 }
         let key = category.rawValue
+        guard Cloud115.shared.isLoggedIn else {
+            CloudLibrary.mirrorSyncLog[key] = "115 没登录态，这一轮没补扫"
+            return 0
+        }
+        guard !scanningOne else {
+            CloudLibrary.mirrorSyncLog[key] = "正在补扫别的目录（或全盘扫在跑），这一轮跳过"
+            return 0
+        }
         if let t = CloudLibrary.mirrorSyncAt[key],
-           Date().timeIntervalSince(t) < minGap { return 0 }
+           Date().timeIntervalSince(t) < minGap {
+            let left = Int((minGap - Date().timeIntervalSince(t)).rounded(.up))
+            CloudLibrary.mirrorSyncLog[key] = "刚补过，还要等 \(left) 秒"
+            return 0
+        }
         guard let folderName = await mirrorFolderName(for: category) else {
+            CloudLibrary.mirrorSyncLog[key] = "网盘里没找到这个目录（根目录和挂载都没列出来）"
             NVTrace.note("scan-one · 没找到「\(category.title)」对应的网盘目录")
             return 0
         }
         CloudLibrary.mirrorSyncAt[key] = Date()
+        CloudLibrary.mirrorSyncFolder[key] = folderName
         return await scanOneFolder(named: folderName)
     }
 
@@ -1601,7 +1623,10 @@ final class CloudLibrary {
         // 全盘扫正在跑的时候不插进来：两边都是「读一遍 nodes → 写回去」，
         // 撞上了后写的那一份会把另一份刚补的条目盖掉（少几条，用户又看不着）。
         guard !folderName.isEmpty, Cloud115.shared.isLoggedIn,
-              !scanningOne, !scanning else { return 0 }
+              !scanningOne, !scanning else {
+            CloudLibrary.mirrorSyncLog[folderName] = "全盘扫在跑 / 正在补别的目录，这次没扫"
+            return 0
+        }
         scanningOne = true
         defer { scanningOne = false }
 
@@ -1615,6 +1640,7 @@ final class CloudLibrary {
             cid = hits.first(where: { $0.name == folderName })?.pickcode ?? ""
         }
         guard !cid.isEmpty else {
+            CloudLibrary.mirrorSyncLog[folderName] = "115 里没找到这个目录（挂载表、根目录、搜索都没命中）"
             NVTrace.note("scan-one · 115 里没找到目录「\(folderName)」")
             return 0
         }
@@ -1627,10 +1653,14 @@ final class CloudLibrary {
         do {
             files = try await walk(cid: cid, depth: depth, label: folderName)
         } catch {
+            CloudLibrary.mirrorSyncLog[folderName] = "列目录失败：\(error.localizedDescription)"
             NVTrace.note("scan-one · 「\(folderName)」这次列不出来：\(error.localizedDescription)")
             return 0
         }
-        guard !files.isEmpty else { return 0 }
+        guard !files.isEmpty else {
+            CloudLibrary.mirrorSyncLog[folderName] = "目录列出了 0 个视频文件"
+            return 0
+        }
 
         // 先摊成字典（同一个 id 只留一条，别用 uniqueKeysWithValues —— 重号会直接崩）
         var collected: [String: Node] = [:]
@@ -1710,9 +1740,14 @@ final class CloudLibrary {
         if added > 0 || touched > 0 {
             nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
             save()
+            CloudLibrary.mirrorSyncLog[folderName] =
+                "扫到 \(files.count) 个视频 · 新增 \(added) · 纠正 \(touched) · "
+                + "库里这一目录 \(collected.values.filter { $0.folder == folderName }.count) 条"
             NVTrace.note("scan-one · 「\(folderName)」新增 \(added) 部 · 纠正 \(touched) 条 · "
                          + "库里这一目录现在 \(collected.values.filter { $0.folder == folderName }.count) 条")
         } else {
+            CloudLibrary.mirrorSyncLog[folderName] =
+                "扫到 \(files.count) 个视频 · 都是库里已有的（新增 0）"
             NVTrace.note("scan-one · 「\(folderName)」没有新片（列到 \(files.count) 条）")
         }
         return added
