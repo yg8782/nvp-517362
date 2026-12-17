@@ -461,7 +461,10 @@ final class MagnetLibrary: ObservableObject {
     /// （`backfillBudget`）—— 快的话一轮就能把几天补完，慢的话到点就收手，不占着屏幕空转。
     private static let backfillPostsPerRun = 40
     /// 一轮补空档最多花多少秒（超出就停，进度已经记下了，下次进来接着补）
-    private static let backfillBudget: TimeInterval = 55
+    ///
+    /// 4.452：55 秒 × 最多 4 轮 = 两分钟，用户进磁力库只是想看片，不是来等补档的。
+    /// 收到 25 秒/轮、最多 2 轮（总 ≤ 50 秒，且受 start() 那段总预算管）。
+    private static let backfillBudget: TimeInterval = 25
 
     /// 补空档的「进度该推到哪儿」——纯函数，自检直接量它。
     ///
@@ -721,11 +724,16 @@ final class MagnetLibrary: ObservableObject {
             return
         }
         started = true
-        // 上回没送出去的那批先补送（出门抓的那批不至于白丢）
-        await MagnetIngest.retryPending()
+        // 4.452：**先把本机缓存铺上，界面立刻出来，别让网络挡在门口。**
+        // 用户报「磁力库打开就卡住」：以前 start() 一进门就 await 一串网络活
+        // （中转补送 → 拉新版 → 抓今天 → 补空档 → 补封面），整整七十秒预算，
+        // 这中间界面虽然能滑，但主线程被解析、合并、建分组一路占着，
+        // 体感就是「打开就卡住」。现在本地那份先上屏，网络那几段在同一个 Task 里往后排。
         NVTrace.step("磁力库·读本机缓存")
         loadHarvest()
         loadCache()
+        // 上回没送出去的那批先补送（出门抓的那批不至于白丢）
+        await MagnetIngest.retryPending()
         NVTrace.step("磁力库·拉新版")
         await reload(silent: true)
         // 进来这一页时也补一趟：用户点进磁力库就是想看今天的新片，
@@ -745,7 +753,7 @@ final class MagnetLibrary: ObservableObject {
         // 快的机器一次进页面就能把几天补满，慢的也能一次多挪几天。
         var rounds = 0
         var backfilled = 0
-        while Date() < budgetEnd, latestDay < Self.todayString(), rounds < 4 {
+        while Date() < budgetEnd, latestDay < Self.todayString(), rounds < 2 {
             let floorBefore = backfillFloor
             let got = await backfillGap()
             backfilled += got
@@ -787,11 +795,17 @@ final class MagnetLibrary: ObservableObject {
                 throw NSError(domain: "MagnetLibrary", code: http.statusCode,
                               userInfo: [NSLocalizedDescriptionKey: "服务器回了 \(http.statusCode)"])
             }
-            guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                throw NSError(domain: "MagnetLibrary", code: -1,
-                              userInfo: [NSLocalizedDescriptionKey: "数据不是列表"])
-            }
-            var parsed = list.compactMap { MagnetItem(json: $0) }
+            // 4.452：**解析别在主线程做。** 2200 多条 JSON、每条一个 MagnetItem(json:)，
+            // 在主线程上是两百多毫秒，而这一步正好压在「打开磁力库」的第一下。
+            // 现在整段丢到后台线程，回来只在主线程做赋值。
+            let parsedRows = try await Task.detached(priority: .userInitiated) { () -> [MagnetItem] in
+                guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                    throw NSError(domain: "MagnetLibrary", code: -1,
+                                  userInfo: [NSLocalizedDescriptionKey: "数据不是列表"])
+                }
+                return list.compactMap { MagnetItem(json: $0) }
+            }.value
+            var parsed = parsedRows
             guard !parsed.isEmpty else {
                 throw NSError(domain: "MagnetLibrary", code: -2,
                               userInfo: [NSLocalizedDescriptionKey: "一条都没解出来"])
@@ -829,10 +843,19 @@ final class MagnetLibrary: ObservableObject {
     private func loadCache() {
         guard items.isEmpty, let f = cacheFilePath,
               let data = try? Data(contentsOf: f) else { return }
-        guard let obj = try? JSONSerialization.jsonObject(with: data),
-              let list = obj as? [[String: Any]] else { return }
-        let parsed = list.compactMap { MagnetItem(json: $0) }
-        if !parsed.isEmpty { apply(parsed) }
+        // 4.452：**这一份原来是在主线程上解 JSON 的**，两千多条一样是两百毫秒起，
+        // 而 `start()` 一进门就调它 —— 「打开磁力库卡住」的第一下就在这里。
+        // 现在后台解完再回主线程铺上；这段跟网络那段并行，谁先好谁上屏。
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let obj = try? JSONSerialization.jsonObject(with: data),
+                  let list = obj as? [[String: Any]] else { return }
+            let parsed = list.compactMap { MagnetItem(json: $0) }
+            guard !parsed.isEmpty else { return }
+            await MainActor.run {
+                guard let self, self.items.isEmpty else { return }
+                self.apply(parsed)
+            }
+        }
     }
 
     /// 本机自己抓到的磁力也并进磁力库(欧美 8 大厂周更那批)。
