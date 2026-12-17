@@ -138,7 +138,22 @@ final class MPVPlayerController: UIViewController {
     /// 起播按省内存档缓存（4K 原档 / 上次死在起播时由外层置上）
     var lightCache = false
     private var didSetup = false
+    /// **内核真的初始化完了**（`mpv_initialize` 返回 >= 0）。
+    ///
+    /// 4.449：这个标志是拿来堵一个时序坑的 —— 现场（用户 4.448 的真机诊断）：
+    ///   命令被拒：loadfile http://127.0.0.1:18170/hls?u=… replace —— core not initialized
+    ///   载入被拒，去掉附加参数再试一次 → 再拒一次（同样是 core not initialized）
+    ///   画面 0x0 / 进度 0.0 / 换渲染后端 / 115 内核播试过 3 次一次都没起画面
+    /// 流是通的（探针 710 段、分片能取），问题只在内核：`didSetup` 在 `setupMPV()` **一进门**
+    /// 就置 true，而真正的 `mpv_initialize` 是在后台线程里跑几秒的（MoltenVK 上下文 + 解码器）。
+    /// 这中间 `viewDidAppear` 回调了一次 `startIfReady()` —— 它只看 `didSetup`，
+    /// 于是抢在 initialize 完成之前就 `loadfile`：内核回 `core not initialized`，
+    /// 而 `didLoad` 已经被置真，之后 initialize 完成也不会再载一次，画面永远 0x0。
+    /// 现在起播只认 `didReady`（initialize 返回后才置位），逻辑上不可能再抢跑。
+    private var didReady = false
     private var didLoad = false
+    /// `loadfile` 撞在「内核还没就绪 / 正在重建」的空档上时重放的次数
+    private var loadRetries = 0
     private var shuttingDown = false
     private var speed: Double = 1.0
     private var subtitleCandidates: [String] = []
@@ -478,6 +493,7 @@ final class MPVPlayerController: UIViewController {
                 NVTrace.mark("kernel-retry-plain", "返回 \(status)")
                 pendingMode = .plainGPU
                 didSetup = false
+                didReady = false
                 mpv = nil
                 mpv_terminate_destroy(handle)
                 setupMPV()
@@ -488,6 +504,9 @@ final class MPVPlayerController: UIViewController {
             pushFailed("播放内核没起来：初始化返回 \(status)，点「换解码」再试一次")
             return
         }
+
+        // 到这一步 `mpv_initialize` 已经返回成功 —— 从这里起 `loadfile` 才会被内核接受。
+        didReady = true
 
         mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
@@ -542,7 +561,9 @@ final class MPVPlayerController: UIViewController {
     }
 
     func startIfReady() {
-        guard didSetup, !didLoad, let url = pendingURL else { return }
+        // 4.449：**不能只看 didSetup**。didSetup 是「开始建内核」，didReady 才是「建完了」。
+        // 以前在这里抢跑，`loadfile` 撞在 initialize 之前 → core not initialized → 永久 0x0。
+        guard didReady, !didLoad, let url = pendingURL else { return }
         // 开播前再确认一次请求头，确保清单和分片请求都带着登录态
         if let h = pendingHeaders, !h.isEmpty { applyHeaders(h) }
         didLoad = true
@@ -607,8 +628,23 @@ final class MPVPlayerController: UIViewController {
         if cropDetectRunning { stopCropDetect() }
         composeVideoFilters()
         applyFillGeometry()
+        loadRetries = 0
         let rc = command("loadfile", args: [url.absoluteString, "replace"])
         if rc < 0 {
+            // 4.449：**内核还没就绪就先等着，别把 didLoad 留在 true 上死等。**
+            // 现场那句 `core not initialized` 就是这么来的：命令发出去时内核还在初始化。
+            // 这里最多补两次，每次 0.6 秒；还不行再走下面「剥参数」那条老路。
+            if loadRetries < 2, mpv != nil, !shuttingDown {
+                loadRetries += 1
+                appendLog("载入被拒，等内核就绪后再试一次（第 \(loadRetries) 次）")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let self, self.didReady, !self.shuttingDown,
+                          self.loadedURL == url else { return }
+                    self.command("loadfile", args: [url.absoluteString, "replace"])
+                    self.setPaused(false)
+                }
+                return
+            }
             // 加固：万一这一版内核连 flags 都不吃，剥到最裸的「url 一个参数」再试一次。
             // 宁可少一个 replace 标记，也不能因为格式问题整片载不进来。
             pendingSeekAfterLoad = startAt > 1 ? startAt : nil
@@ -620,6 +656,8 @@ final class MPVPlayerController: UIViewController {
 
     /// 自救用：保留当前位置重新载入同一个地址（换解码/撤滤镜之后要用）
     private func reloadKeepingPosition() {
+        // 内核没就绪（正在重建 / 刚被顶掉）时重载只会再吃一次 core not initialized
+        guard didReady, !shuttingDown else { return }
         guard let url = loadedURL ?? pendingURL else { return }
         let pos = getDouble("time-pos")
         pendingSeekAfterLoad = pos.isFinite && pos > 1 ? pos : nil
@@ -790,6 +828,8 @@ final class MPVPlayerController: UIViewController {
     func shutdown() {
         guard !shuttingDown else { return }
         shuttingDown = true
+        didReady = false
+        didSetup = false
         tickTimer?.invalidate()
         tickTimer = nil
         eventQueue.async { [weak self] in
