@@ -131,6 +131,20 @@ struct MagnetItem: Identifiable, Hashable {
         fallback = s("fallback")
         pageURL = s("url")
     }
+
+    /// 回写成站上那份 `nv-magnets.json` 的结构。
+    ///
+    /// 用在哪：设备抓到的这一批要送回中转站（`MagnetIngest.push`），别的设备读回来时
+    /// 走的还是 `init(json:)` 这条路 —— 字段名跟站上那份保持一致，两边不用各写一套解析。
+    var jsonDict: [String: Any] {
+        [
+            "id": id, "num": num, "name": name, "display": display,
+            "studio": studio, "actress": actress, "size": size,
+            "mb": mb, "censored": censored, "seed": seed, "tools": tools,
+            "date": date, "day": day, "magnet": magnet, "region": region,
+            "imgN": imgN, "fallback": fallback, "url": pageURL,
+        ]
+    }
 }
 
 /// 筛选条上一个厂牌
@@ -376,7 +390,10 @@ final class MagnetLibrary: ObservableObject {
         fresh.sort { $0.date > $1.date }
         apply(fresh + items)
         UserDefaults.standard.set(today, forKey: Self.crawlDayKey)
+        // 送回中转站：别的端读片单时能并进来（PC / 安卓 / 重装后的这台）
+        let shared = await MagnetIngest.push(fresh, day: today)
         crawlNote = "本机补了 \(fresh.count) 条（\(scope)）· 最新 \(latestDay)"
+            + (shared.isEmpty ? "" : " · \(shared)")
         NVTrace.step("磁力库·本机补了 \(fresh.count) 条")
         return fresh.count
     }
@@ -402,6 +419,8 @@ final class MagnetLibrary: ObservableObject {
             return
         }
         started = true
+        // 上回没送出去的那批先补送（出门抓的那批不至于白丢）
+        await MagnetIngest.retryPending()
         NVTrace.step("磁力库·读本机缓存")
         loadCache()
         NVTrace.step("磁力库·拉新版")
@@ -441,10 +460,23 @@ final class MagnetLibrary: ObservableObject {
                 throw NSError(domain: "MagnetLibrary", code: -1,
                               userInfo: [NSLocalizedDescriptionKey: "数据不是列表"])
             }
-            let parsed = list.compactMap { MagnetItem(json: $0) }
+            var parsed = list.compactMap { MagnetItem(json: $0) }
             guard !parsed.isEmpty else {
                 throw NSError(domain: "MagnetLibrary", code: -2,
                               userInfo: [NSLocalizedDescriptionKey: "一条都没解出来"])
+            }
+            // 别的端（PC / 安卓 / 这台以前抓过的）送到中转站的那批也并进来。
+            // 站上那份是机房抓的，抓不动这家论坛；设备抓到的才补得上「今天」。
+            let shared = await MagnetIngest.recent()
+            if !shared.isEmpty {
+                var seen = Set(parsed.map { $0.id })
+                var added = 0
+                for it in shared where !seen.contains(it.id) {
+                    seen.insert(it.id)
+                    parsed.append(it)
+                    added += 1
+                }
+                if added > 0 { parsed.sort { $0.date > $1.date } }
             }
             apply(parsed)
             // 只有真从网络上拿到的才算「刚更新过」；读本机缓存的那份不算，

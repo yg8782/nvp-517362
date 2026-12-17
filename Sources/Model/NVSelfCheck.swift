@@ -736,6 +736,12 @@ final class NVSelfCheck: ObservableObject {
         out += "  查不到：颜色饱和度、间距排版、字号、弹窗有没有挡住按钮、四向旋转后的版面、\n"
         out += "        字幕位置 —— 这几项没有数字可算，要截图\n"
 
+        // 4.439：磁力库「设备抓到 → 送回中转站 → 别的端合并」这一层的本机往返检查
+        let mgShare = Self.magnetShareCheck()
+        out += "\n【磁力库跨端共享】\n"
+        out += "  条目回写再解回来一致 \(mgShare["roundTrip"] as? Int ?? 0)/1"
+            + " · 脏数据挡住 \(mgShare["clean"] as? Int ?? 0)/1\n"
+
         let report: [String: Any] = [
             "version": Self.versionText,
             "device": UIDevice.current.model,
@@ -760,6 +766,7 @@ final class NVSelfCheck: ObservableObject {
                        "lastFail": img.lastFail,
                        "kinds": Dictionary(uniqueKeysWithValues: img.kinds.map { ($0.0, $0.1) })],
             "frames": CloudFrameQueue.shared.statsLine,
+            "magnetShare": mgShare,
             "text": out
         ]
         Self.writeJSON(report)
@@ -779,6 +786,32 @@ final class NVSelfCheck: ObservableObject {
             return nil
         }
         return dir.appendingPathComponent("nv-selfcheck.json")
+    }
+
+    /// 4.439：磁力库跨端共享（设备抓 → 中转站 → 别的端合并）的往返自检。
+    ///
+    /// 纯本机、不联网：一条条目回写成 json 再解回来字段不丢；
+    /// 没有 magnet: 的脏条目要被 `MagnetIngest.isClean` 挡在外面。
+    private static func magnetShareCheck() -> [String: Any] {
+        var d: [String: Any] = [
+            "id": "123456", "num": "ABC-123", "name": "测试片名", "display": "测试片名",
+            "studio": "LTX", "actress": "", "size": "1.2GB", "mb": 1228.0,
+            "censored": "", "seed": "", "tools": "",
+            "date": "2026-12-17 09:00:00", "day": "2026-12-17",
+            "magnet": "magnet:?xt=urn:btih:" + String(repeating: "a", count: 40),
+            "region": "jp", "imgN": 0, "fallback": "", "url": ""
+        ]
+        var round = 0
+        if let a = MagnetItem(json: d), let b = MagnetItem(json: a.jsonDict) {
+            if b.id == a.id, b.num == a.num, b.name == a.name, b.magnet == a.magnet,
+               b.day == a.day, b.region == a.region, b.mb == a.mb, b.imgN == a.imgN {
+                round = 1
+            }
+        }
+        d["magnet"] = "https://example.com/not-a-magnet"
+        var clean = 0
+        if let bad = MagnetItem(json: d), !MagnetIngest.isClean(bad) { clean = 1 }
+        return ["roundTrip": round, "clean": clean]
     }
 
     private static func writeJSON(_ obj: [String: Any]) {

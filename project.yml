@@ -112,6 +112,7 @@ targets:
       - path: Sources/Net/MagnetSites.swift
       - path: Sources/Net/XxxClubFeed.swift
       - path: Sources/Net/XxxClubIngest.swift
+      - path: Sources/Net/MagnetIngest.swift
       - path: Sources/Net/VixenGroupCatalog.swift
       - path: Sources/Net/MissAVActress.swift
       - path: Sources/Net/RealtimeSource.swift
@@ -200,8 +201,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.438.0"
-        CURRENT_PROJECT_VERSION: "496"
+        MARKETING_VERSION: "4.439.0"
+        CURRENT_PROJECT_VERSION: "497"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

@@ -29,7 +29,7 @@ enum XxxClubIngest {
 
     // MARK: - 设备名（中转页上看得出是谁送的）
 
-    private static var deviceName: String {
+    static var deviceName: String {
         let k = "nv.ingest.device"
         if let s = UserDefaults.standard.string(forKey: k), !s.isEmpty { return s }
         var n = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
