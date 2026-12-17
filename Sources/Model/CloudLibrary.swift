@@ -1550,9 +1550,11 @@ final class CloudLibrary {
     private static var mirrorSyncAt: [String: Date] = [:]
     /// 4.441：每个专区上一次补扫的结论（跑没跑、为什么没跑、新增几条）。
     /// 诊断报告读它 —— 「新片不进区」这件事，一句话就能看出断在哪一步。
-    static var mirrorSyncLog: [String: String] = [:]
+    /// 诊断报告会在非主线程上读它（`ZoneDiag` 是 nonisolated），
+    /// 所以标 nonisolated(unsafe)：写的只有主线程的补扫那一条，读的是快照字典。
+    nonisolated(unsafe) static var mirrorSyncLog: [String: String] = [:]
     /// 上一次补扫认到的网盘目录名（报告里写出来：名字对不上就说明是认目录这步错了）
-    static var mirrorSyncFolder: [String: String] = [:]
+    nonisolated(unsafe) static var mirrorSyncFolder: [String: String] = [:]
 
     /// 目录镜像区 → 网盘里那个目录现在叫什么（从根目录 / 挂载里按名字判）。
     private func mirrorFolderNames(for category: VaultCategory) async -> [String] {
