@@ -1598,7 +1598,10 @@ final class CloudLibrary {
     @discardableResult
     func scanOneFolder(named name: String) async -> Int {
         let folderName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !folderName.isEmpty, Cloud115.shared.isLoggedIn, !scanningOne else { return 0 }
+        // 全盘扫正在跑的时候不插进来：两边都是「读一遍 nodes → 写回去」，
+        // 撞上了后写的那一份会把另一份刚补的条目盖掉（少几条，用户又看不着）。
+        guard !folderName.isEmpty, Cloud115.shared.isLoggedIn,
+              !scanningOne, !scanning else { return 0 }
         scanningOne = true
         defer { scanningOne = false }
 
