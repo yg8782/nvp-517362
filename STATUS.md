@@ -4751,3 +4751,12 @@ LTXDA 这一区 600 多条 —— 闸门都进不去，于是每条都 `identity
   换片计数与 20018 旗子按「这一部」算，开新的一部清空。
 
 - 静态检查：133 文件 · 0 问题
+
+**出包（4.453.0 / 515）**
+- 首次编译失败一处：`walk()` 返回的是 `[(CloudFile, String)]` 二元组，
+  对账那行写成了 `for f in files { f.pickcode }` → 改成 `pair.0.pickcode`。改完重推。
+- 临时公开仓 nvp-517362 · Build NightVault IPA success · Sim Check success
+- 包：491,462,116 B · 包内 4.453.0 / 515 / minOS 16.0
+- 二进制核到：「已自动换成同番号的另一份」「网盘里已不在」「跑着 · 已算」「还没起来（表」
+  「到点收手」「正在用本机抓今天的新帖」都在
+- 交付：`output/NightVault_4.453.0_515.ipa`
