@@ -4258,3 +4258,10 @@ Jasna「16998 · 16998」。**只有开屏停着的那一格是 0，切过去的
 - 改动文件：VideoItem.swift（isFolderMirror / inZone 两处 / reconcileMirrorBits）、
   AppStore.swift（镜像区直判 + 每版片单补一次位）、NVSelfCheck.swift（诊断口径）、
   .github/workflows/simcheck.yml（must 加 ltxLadaPack）、project.yml
+- 云端：Build run 49954781469 成功（4.438.0/496 · 479,917,842 字节 · minOS 16.0）；
+  Sim Check 第一跑 49954790788 失败（`jasna/ltx/cloud115 = 0`，同一处老时序：位表还没装好就开始切区
+  —— 那一跑里 kakaSub 6 / eutvb 30 有数、正好是直判标签与便宜近似的两个区，反向印证了这一点），
+  **重跑 49957414579 全绿**：jasna 583 · ltx 765 · cloud115 1384 · **ltxLadaPack 40**（合集标 40 / 位=1 40）
+  · 专区条目合计 2814。自检报告里这一格已写明「判据=目录标签直判 开，位表只作参考」。
+- 真机待验：进 LTXDA 合集应看到全部合集片（不再是 7 部），新丢进文件夹的排最前；
+  点「诊断这一区」时「列表」和「查表」应当一致。
