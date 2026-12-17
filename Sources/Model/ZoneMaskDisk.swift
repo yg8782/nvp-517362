@@ -148,6 +148,31 @@ enum ZoneMaskDisk {
         let started = CFAbsoluteTimeGetCurrent()
         if let raw = readBinary(from: primaryURL) ?? readBinary(from: fallbackURL) {
             let p = raw
+            // 4.440：**整张表全是 0 位的那种「僵尸表」，一律作废重算。**
+            //
+            // 4.439 那轮自检就是被它坑的：盘上那份表 1432 行一个都不缺、回读校验还通过，
+            // 可**每一位都是 0**。预热一看「每一行都在表里」，整张表一条都不用算，
+            // 于是 Jasna / LTX / 115 库切过去全是 0 条（用户看到的就是「那一区什么都没有」），
+            // 而且这辈子都修不回来 —— 每次开机都读到同一张烂表。
+            //
+            // 判据：健康表里每条片至少属于一个区（115 来源的至少带 `.cloud115`），
+            // 零位行占比不可能过半。这里取 85% 作阈值（几百条时也稳），
+            // 超了就当没有这张表，让预热重新算一遍。
+            if p.masks.count >= 50 {
+                var zero = 0
+                for (_, v) in p.masks where v == 0 { zero += 1 }
+                if Double(zero) / Double(p.masks.count) >= 0.85 {
+                    lastLoadNote = "盘上那张表 \(p.masks.count) 行里 \(zero) 行是 0 位（坏表），作废重算"
+                    NVTrace.note("mask-zombie · \(lastLoadNote)")
+                    drop()
+                    return nil
+                }
+            }
+            // 4.440：只要**有**一条是 0 位，就不许把这张表当「整张对得上」直接用。
+            // 那几条会在下面走增量重算（预热里 `already` 只收位不为 0 的行）。
+            // 否则一条算错的 0 位会跟着开机一直传下去 —— LTXDA / 卡卡徽标位的老毛病。
+            var zeroRows = 0
+            for (_, v) in p.masks where v == 0 { zeroRows += 1 }
             // 半张表（只存了一部分 id）不能当「整张对得上」用。
             //
             // 4.435：**按去重后的 id 数比。** 片单里同一个 pickcode 偶尔会重（用户那台 24748 条里重了 5 条），
@@ -174,9 +199,11 @@ enum ZoneMaskDisk {
                 return Loaded(masks: reused, catalogReady: p.catalogReady,
                               exact: coversAll, dirtyBits: dirty)
             }
-            let exact = hashOK && coversAll
+            // 4.440：有 0 位行的表不许当整张用（见上面的 zeroRows）
+            let exact = hashOK && coversAll && zeroRows == 0
             lastLoadNote = "读到 \(p.masks.count) 行 / 片单 \(ids.count) 条\(dupNote)"
                 + (exact ? " · 指纹对得上" : (hashOK ? " · 片单多了几条" : " · 片单变过，按 id 复用"))
+                + (zeroRows > 0 ? " · 其中 \(zeroRows) 行 0 位（重算）" : "")
                 + " · \(ms)ms"
             return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
         }

@@ -1498,7 +1498,8 @@ struct VideoItem: Identifiable, Hashable {
             var already = Set<String>()
             already.reserveCapacity(list.count)
             if !inMem.isEmpty {
-                for it in list where inMem[it.id] != nil { already.insert(it.id) }
+                // 4.440：位是 0 的那几条不算「已经算过」—— 0 位是坏结果，必须重算。
+                for it in list where (inMem[it.id] ?? 0) != 0 { already.insert(it.id) }
             }
             // 4.421：**盘上那张表就算「不是整张」，也要接过来用。**
             //
@@ -1516,7 +1517,8 @@ struct VideoItem: Identifiable, Hashable {
                 }
                 Self.maskHasCatalog = snap.catalogReady
                 Self.maskLock.unlock()
-                for it in list where snap.masks[it.id] != nil { already.insert(it.id) }
+                // 4.440：同上 —— 盘上那几行 0 位的，照旧重算，别把 0 位当成结论传下去。
+                for it in list where (snap.masks[it.id] ?? 0) != 0 { already.insert(it.id) }
                 Self.maskFromDisk = true
                 NVStage.tick("预热·读盘续算 \(already.count)/\(list.count)")
             }
