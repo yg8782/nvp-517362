@@ -200,11 +200,33 @@ enum ZoneMaskDisk {
                               exact: coversAll, dirtyBits: dirty)
             }
             // 4.440：有 0 位行的表不许当整张用（见上面的 zeroRows）
-            let exact = hashOK && coversAll && zeroRows == 0
+            //
+            // 4.449：**片单「缩了」不该整张作废。**
+            //
+            // 现场（磁力库那份 v6 报告）：`库 25053 条 · 位图表 25091 行（没建全，切区时逐条现算）`。
+            // 表比片单多 38 行 —— 是那 38 条被清理 / 去重掉的片留下的行。
+            // 表是按 id 存的，当前片单每条都在表里、位也都不为 0，这一张表对这一份片单
+            // **一个字都不缺**；可指纹那关要求 count 严格相等，于是 exact 恒为 false，
+            // 预热把两万多条从头再算一遍，切区在这期间全程走「逐条现算」那条兜底 —— 就是那个卡。
+            // 现在只要「当前片单全覆盖 + 没有 0 位行」就直接当整张用，
+            // 多出来的残行裁掉后台重存一份，下次开机指纹也就对上了。
+            let staleRows = max(0, p.masks.count - uniqIDs.count)
+            let exact = coversAll && zeroRows == 0
             lastLoadNote = "读到 \(p.masks.count) 行 / 片单 \(ids.count) 条\(dupNote)"
-                + (exact ? " · 指纹对得上" : (hashOK ? " · 片单多了几条" : " · 片单变过，按 id 复用"))
+                + (hashOK ? " · 指纹对得上"
+                          : (exact ? " · 片单变过但这一份全覆盖（多 \(staleRows) 行是已删片的残行，裁掉重存）"
+                                   : " · 片单变过，按 id 复用"))
                 + (zeroRows > 0 ? " · 其中 \(zeroRows) 行 0 位（重算）" : "")
                 + " · \(ms)ms"
+            if exact, staleRows > 0 {
+                // 只留当前片单用得上的行。后台写，不占这一趟开机的路。
+                var trimmed: [String: UInt64] = [:]
+                trimmed.reserveCapacity(uniqIDs.count)
+                for id in uniqIDs {
+                    if let v = p.masks[id] { trimmed[id] = v }
+                }
+                saveAsync(masks: trimmed, ids: ids, catalogReady: p.catalogReady, verify: false)
+            }
             return Loaded(masks: p.masks, catalogReady: p.catalogReady, exact: exact)
         }
         // 老 plist 还在（从 4.420 及以前升上来的）：试着迁一份，迁不动就算了。

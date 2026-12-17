@@ -649,13 +649,18 @@ struct RootView: View {
         // 4.446：列表头三条交给报告 —— LTXDA 合集那行「排序实况」要写头一条的
         // firstSeen / addedAt，才能一眼看出新片有没有排到最前。
         let listHead = Array(store.visibleList.prefix(3))
+        // 磁力库吃的是自己那份清单（`MagnetLibrary.items`），主片单里没有它的条目 ——
+        // 报告要写出「站上原图 / 只靠帖子图床 / 两样都没有」这三样，只能从这边递进去。
+        // 在后台算，但快照必须在主线程取（那个类是 @MainActor，且会遍历 2000 多条）。
+        let magnetSnap: MagnetDiagSnapshot? = (cat == .magnet)
+            ? MagnetLibrary.shared.diagSnapshot : nil
         Task { @MainActor in
             await Task.yield()
             let txt = await ZoneDiag.report(category: cat, items: items,
                                             favorites: favs, shown: shown,
                                             listCount: listCount,
                                             stages: stages, cloudCount: cloudCount,
-                                            listHead: listHead)
+                                            listHead: listHead, magnet: magnetSnap)
             zoneDiagText = txt
             zoneDiagBusy = false
             zoneDiagShown = true

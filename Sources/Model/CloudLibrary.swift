@@ -548,6 +548,13 @@ final class CloudLibrary {
         var unknown: [String] = []
         var fixed = 0
         var unmounted = 0
+        // 4.449：**「认出但没挂」要单独点名。**
+        // 报告里原来只写「没挂的 28」，用户看不出这 28 个是些什么目录 ——
+        // 其中一批正是日系无码 / 破解 / 原档（神木丽无码破解合集、HEYZO 无码合集、
+        // 无码流出、FC2 精选…）。它们认得出、但没挂 → 扫盘不扫 → 「无码破解」区一直没片，
+        // 而界面上没有任何一行提示这件事。
+        // 现在把这批目录带着「挂了会进哪个区」一起写出来，用户自己在挂载页勾一下就行。
+        var unmountedList: [String] = []
         for f in root.folders where !f.name.isEmpty {
             guard let p = CloudLibrary.plan(for: f.name) else {
                 unknown.append(f.name)
@@ -567,6 +574,7 @@ final class CloudLibrary {
                 // 而他的口径一直是「115 库就同步我挂的这几个文件夹」。
                 // 现在只更正已挂目录的 cid，不再自己加；要扫哪个由用户自己挂。
                 unmounted += 1
+                unmountedList.append("\(f.name)→\(p.zone)")
             }
         }
         if fixed > 0 { saveMounts() }
@@ -579,9 +587,16 @@ final class CloudLibrary {
             log += recognized.joined(separator: "」「")
             log += "」"
         }
+        if !unmountedList.isEmpty {
+            log += " · 认出但没挂的 \(unmountedList.count) 个（扫盘只扫已挂的；要扫哪个自己去挂载页勾）：「"
+            log += unmountedList.prefix(24).joined(separator: "」「")
+            if unmountedList.count > 24 { log += "」…等 \(unmountedList.count) 个" }
+            log += "」"
+        }
         if !unknown.isEmpty {
             log += " · 认不出、没挂的 \(unknown.count) 个：「"
-            log += unknown.joined(separator: "」「")
+            log += unknown.prefix(40).joined(separator: "」「")
+            if unknown.count > 40 { log += "」…等 \(unknown.count) 个" }
             log += "」"
         }
         CloudLibrary.folderMapLog = log

@@ -23,7 +23,11 @@ enum ZoneDiag {
     ///     115 库那行带上片库总数；随包缺的番号后面带片名。
     /// v6：目录镜像区（LTXDA 合集）多一行「排序实况」—— 按什么排的、头一条的
     ///     firstSeen / addedAt 各是多少，免得「新片进没进、排没排到最前」还得靠猜。
-    static let reportSchema = 6
+    /// v7：磁力库有自己的一块了（条目 / 天数 / 最新一天距今几天 / 本机抓今天 /
+    ///     封面三样来源 / 没番号数 / 真没图的名单）。以前这区只能报「扫了本区 0 部」，
+    ///     扫的是主片单，磁力条目一条都不在里面 —— 那份报告对它等于什么都没写。
+    ///     位表那行也会写出「多出来的是已删片残行」，不再一律当成没建全。
+    static let reportSchema = 7
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -48,7 +52,8 @@ enum ZoneDiag {
                        listCount: Int,
                        stages: ListStageStats? = nil,
                        cloudCount: Int? = nil,
-                       listHead: [VideoItem] = []) async -> String {
+                       listHead: [VideoItem] = [],
+                       magnet: MagnetDiagSnapshot? = nil) async -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let verBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         #if canImport(UIKit)
@@ -95,7 +100,8 @@ enum ZoneDiag {
                   listCount: listCount, removedIDs: removedIDs,
                   version: version, build: verBuild, device: device, weeklyNote: weekly,
                   cachedCovers: cachedCovers, wallCovers: wallCovers,
-                  stages: stages, cloudCount: cloudCount, listHead: listHead)
+                  stages: stages, cloudCount: cloudCount, listHead: listHead,
+                  magnet: magnet)
         }.value
     }
 
@@ -116,7 +122,8 @@ enum ZoneDiag {
                        wallCovers: Set<String>,
                        stages: ListStageStats? = nil,
                        cloudCount: Int? = nil,
-                       listHead: [VideoItem] = []) -> String {
+                       listHead: [VideoItem] = [],
+                       magnet: MagnetDiagSnapshot? = nil) -> String {
         var out: [String] = []
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
@@ -140,7 +147,11 @@ enum ZoneDiag {
                    + (dupIDs > 0 ? "（去重 id \(uniqueIDs) · 同 id \(dupIDs) 条）" : "")
                    + " · 位图表 \(stats.rows) 行"
                    + (stats.complete
-                      ? (stats.rows < uniqueIDs ? "（建全了，比去重 id 少 \(uniqueIDs - stats.rows) 条）" : "（已建全）")
+                      ? (stats.rows < uniqueIDs
+                         ? "（建全了，比去重 id 少 \(uniqueIDs - stats.rows) 条）"
+                         : (stats.rows > uniqueIDs
+                            ? "（已建全 · 多 \(stats.rows - uniqueIDs) 行是已删片的残行，不挡切区）"
+                            : "（已建全）"))
                       : "（没建全，切区时逐条现算）")
                    + " · 从磁盘读回：\(VideoItem.maskFromDisk ? "是" : "否")")
         out.append("规则 schema \(ZoneMaskDisk.schema)"
@@ -374,6 +385,30 @@ enum ZoneDiag {
             out.append("自有数据源：\(shown) 部（这一区不按位表筛，"
                        + "上面「列表」是主页那一套的筛选结果，不是这一页铺的卡）")
         }
+
+        // 磁力库这一格吃自己的清单（`MagnetLibrary.items`），主片单里一条都不属于它 ——
+        // 所以以前那份报告对它只能写出「封面（日系）…… 扫了本区 0 部」，
+        // 扫的是主片单，一条磁力条目都不在里面，等于这一页什么问题都看不出来。
+        // 这版把磁力库自己的三样数摆出来：站上原图 / 只能靠帖子图床 / 两样都没有。
+        if category == .magnet, let m = magnet {
+            out.append("磁力库：\(m.total) 部 · \(m.dayCount) 天"
+                       + "（最新 \(m.latestDay.isEmpty ? "—" : m.latestDay) · 那天 \(m.latestCount) 部"
+                       + (m.daysBehind > 0 ? " · 距今 \(m.daysBehind) 天" : "") + "）"
+                       + " · \(m.lastUpdate)")
+            if m.daysBehind >= 2 {
+                out.append("最新一天不是今天：站上那份是机房抓的、那家站对机房回验证页，"
+                           + "它就停在 \(m.latestDay)。设备本机抓的当天帖会并进来（看下一行）。")
+            }
+            out.append("本机抓今天：\(m.crawlNote.isEmpty ? "这轮还没跑（点「更新」会跑一轮）" : m.crawlNote)")
+            out.append("封面来源：站上原图 \(m.sitePic) 部 · 只能靠帖子图床 \(m.fallbackOnly) 部"
+                       + " · 两样都没有 \(m.noPic) 部（会显示占位）"
+                       + "（取图版本 \(m.imageRev)）")
+            out.append("番号：没有番号 \(m.noCode) 部 —— 这类只能靠站上 / 帖子那张图，按番号找官图走不了")
+            if !m.noPicList.isEmpty {
+                out.append("—— 磁力库里真的没有图的（会显示占位）——")
+                out.append(m.noPicList.joined(separator: " "))
+            }
+        }
         // 列表会过移除名单，诊断的「查表」不过 —— 差出来的那批就在这儿。
         if !removedIDs.isEmpty || removedInZone > 0 {
             out.append("移除名单：全库 \(removedIDs.count) 条"
@@ -458,7 +493,7 @@ enum ZoneDiag {
                 if !bundled, !cached, !own { noURL.append(label) }
             }
         }
-        if !westernNo.isEmpty {
+        if !westernNo.isEmpty, category != .magnet {
             out.append("封面（欧美片）：无番号 \(westernNo.count) 部 —— 欧美片本来就没番号，正常"
                        + " · 有图 \(westernWithCover) 部（本机缓存 / 片墙官图 / 随包 / 条目自带）"
                        + " · 真没有（会显示占位）\(westernNoURL.count) 部"
@@ -470,24 +505,24 @@ enum ZoneDiag {
         if stubPurged > 0 {
             out.append("封面：已清掉本机库里的「NOW PRINTING」占位图 \(stubPurged) 张（这些格会重新取真图）")
         }
-        if !noCode.isEmpty || !noBundle.isEmpty || !noURL.isEmpty || westernNo.isEmpty {
+        if category != .magnet, !noCode.isEmpty || !noBundle.isEmpty || !noURL.isEmpty || westernNo.isEmpty {
             out.append("封面（日系）：番号没认出来 \(noCode.count) 部 · 随包有图 \(bundleHit) 部"
                        + " · 随包缺 \(noBundle.count) 部 · 两样都没有（会显示占位）\(noURL.count) 部"
                        + "（扫了本区 \(scanned) 部）")
         }
-        if !westernNoURL.isEmpty {
+        if !westernNoURL.isEmpty, category != .magnet {
             out.append("—— 欧美片里真没图的（会显示占位；片墙 / 官网都对不上）——")
             out.append(westernNoURL.prefix(60).joined(separator: " "))
         }
-        if !noCode.isEmpty {
+        if !noCode.isEmpty, category != .magnet {
             out.append("—— 番号没认出来（没番号就查不到封面，黑卡主因）——")
             out.append(noCode.joined(separator: " "))
         }
-        if !noBundle.isEmpty {
+        if !noBundle.isEmpty, category != .magnet {
             out.append("—— 随包缺（要补进离线包）——")
             out.append(noBundle.joined(separator: " "))
         }
-        if !noURL.isEmpty {
+        if !noURL.isEmpty, category != .magnet {
             out.append("—— 随包和本机缓存都没有（黑卡就是这批）——")
             out.append(noURL.prefix(200).joined(separator: " "))
         }

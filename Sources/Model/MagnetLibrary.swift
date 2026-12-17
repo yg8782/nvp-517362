@@ -147,6 +147,34 @@ struct MagnetItem: Identifiable, Hashable {
     }
 }
 
+/// 磁力库的诊断快照。
+///
+/// 为什么要单独一份：磁力库这一格吃的是自己的清单（`MagnetLibrary.items`），
+/// 和主片单是两套数据。以前的诊断对它只能报一句「这一区吃自己的数据源」，
+/// 于是「磁力库封面看不见」这类问题在报告里永远是
+/// 「封面（日系）…… 扫了本区 0 部」—— 扫的就是主片单，一条磁力条目都不在里面。
+/// 现在把磁力库自己的三个数（站上原图 / 只能靠帖子图床 / 两样都没有）算出来。
+struct MagnetDiagSnapshot {
+    var total = 0
+    var dayCount = 0
+    var latestDay = ""
+    var latestCount = 0
+    var lastUpdate = ""
+    var crawlNote = ""
+    /// 站上有图（`imgN > 0`，客户端取 `<id>_0.webp`）
+    var sitePic = 0
+    /// 站上没图，但帖子里给了原图床那张
+    var fallbackOnly = 0
+    /// 两样都没有 —— 只能按番号去铺好的官图里找，找不到就是灰卡
+    var noPic = 0
+    /// 没有番号（这类连「按番号找官图」这条路都走不了）
+    var noCode = 0
+    var noPicList: [String] = []
+    var imageRev = ""
+    /// 最新一天距今几天（站上那份抓不动时，这个数会一天天大起来）
+    var daysBehind = 0
+}
+
 /// 筛选条上一个厂牌
 struct MagnetStudio: Identifiable, Hashable {
     let name: String
@@ -828,5 +856,45 @@ final class MagnetLibrary: ObservableObject {
     func topStudios(_ limit: Int = 14) -> [MagnetStudio] {
         if limit == 14 { return studioTop }
         return Self.buildTopStudios(items, limit: limit)
+    }
+
+    /// 诊断报告里那一块：磁力库自己的封面实况。
+    ///
+    /// 只统计、不联网 —— 诊断是用户点一下就要出结果的，
+    /// 这里再去逐条问图在不在，报告得等好几分钟（这一页本来就是 2000 多条）。
+    /// 判据用的是界面真实取图的那条链（`coverCandidates`）：
+    /// 站上原图 → 帖子图床 → 按番号铺的那张。
+    var diagSnapshot: MagnetDiagSnapshot {
+        var s = MagnetDiagSnapshot()
+        s.total = items.count
+        s.dayCount = dayCount
+        s.latestDay = latestDay
+        s.latestCount = latestCount
+        s.lastUpdate = lastUpdateText
+        s.crawlNote = crawlNote
+        s.imageRev = Self.imageRev
+        if !latestDay.isEmpty {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd"
+            if let d = f.date(from: latestDay) {
+                s.daysBehind = max(0, Calendar.current.dateComponents([.day], from: d, to: Date()).day ?? 0)
+            }
+        }
+        for it in items {
+            let site = it.imgN > 0
+            let fb = it.fallback.lowercased().hasPrefix("http")
+            if site { s.sitePic += 1 }
+            else if fb { s.fallbackOnly += 1 }
+            else {
+                s.noPic += 1
+                if s.noPicList.count < 60 {
+                    let title = String(it.cardTitle.prefix(24))
+                    s.noPicList.append(it.num.isEmpty ? "（无番号）" + title : it.num + "（" + title + "）")
+                }
+            }
+            if it.num.isEmpty { s.noCode += 1 }
+        }
+        return s
     }
 }
