@@ -2683,10 +2683,18 @@ final class AppStore: ObservableObject {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·排序·加入时间")
         var idx = Array(0..<list.count)
+        // 4.442：没有「加入网盘时间」的那批（115 老接口 / 转存常给 0）用「第一次进库时间」兜底。
+        // 以前一律按 0 沉到最后 —— 用户刚丢进文件夹的新片就排在几百张卡之后，
+        // 打开这一区只看得到开头那几排老片，报的就是「新片压根没进来」。
+        func key(_ i: Int) -> Int {
+            let v = list[i]
+            if v.addedAt > 0 { return v.addedAt }
+            return v.firstSeen > 0 ? v.firstSeen : 0
+        }
+        var ks = [Int](repeating: 0, count: list.count)
+        for i in 0..<list.count { ks[i] = key(i) }
         idx.sort { a, b in
-            let ka = list[a].addedAt
-            let kb = list[b].addedAt
-            if ka != kb { return ka > kb }
+            if ks[a] != ks[b] { return ks[a] > ks[b] }
             return list[a].title < list[b].title
         }
         return idx.map { list[$0] }

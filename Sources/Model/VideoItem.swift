@@ -46,6 +46,11 @@ struct VideoItem: Identifiable, Hashable {
     /// 115 的列表接口自带这个时间，扫盘时记在 Node 上，这里带着用来排序。
     var addedAt: Int = 0
 
+    /// 这条片第一次进本机片库的时间（unix 秒，0 = 不知道）。
+    /// 4.442：115 不给「加入网盘时间」时（老接口 / 转存那批常是 0），
+    /// 用它兜底排序 —— 刚进来的就排前面，别让用户以为新片没进区。
+    var firstSeen: Int = 0
+
     /// 这条片在官网核过的系列名 / 官网场景 id（片墙索引给的）。
     /// 片子自己说得出身份，就不用再去片名里猜 —— 猜错了用户点 Vixen 会串进别家的片。
     var seriesHint: String = ""
@@ -2424,6 +2429,7 @@ struct VideoItem: Identifiable, Hashable {
         self.vgHint = (json["vg"] as? String) ?? ""
         self.pxH = VideoItem.parseSize(json["h"])
         self.addedAt = VideoItem.parseSize(json["added"])
+        self.firstSeen = VideoItem.parseSize(json["seen"])
     }
 
     private static func parseSize(_ raw: Any?) -> Int {

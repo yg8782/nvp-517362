@@ -63,6 +63,12 @@ final class CloudLibrary {
         /// 4.436：LTXDA 合集这种按目录整块镜像的专区，用户要「新加进来的排最前面」。
         /// 老库里没有这个字段 → 可空，解码照旧；下次扫盘会从 115 的列表接口补上。
         var addedAt: Int? = nil
+        /// 这条片**第一次进本机片库**的时间（unix 秒）。
+        /// 4.442：115 并不总给「加入网盘时间」（老接口、分享转存的一批经常是 0），
+        /// 那批片按 0 排序就沉到最后 —— 用户往文件夹里丢了新片，打开这一区只看得到
+        /// 开头那几排老片，看着就是「压根没进来」。现在没有加入时间时用这个兜底，
+        /// 反正它也是「刚进来的」，排前面才对。
+        var seenAt: Int? = nil
 
         var is4K: Bool { h >= 2000 || res.uppercased().contains("4K") }
 
@@ -1549,28 +1555,46 @@ final class CloudLibrary {
     static var mirrorSyncFolder: [String: String] = [:]
 
     /// 目录镜像区 → 网盘里那个目录现在叫什么（从根目录 / 挂载里按名字判）。
-    private func mirrorFolderName(for category: VaultCategory) async -> String? {
+    private func mirrorFolderNames(for category: VaultCategory) async -> [String] {
         var names: [String] = mounts.map(\.name)
         if let root = try? await Cloud115.shared.listFolder(cid: "0") {
             names += root.folders.map(\.name)
         }
+        // 4.442：**同类的目录全收**，不再只认第一个命中的那个。
+        // 用户网盘里同时存在「LTX与LADA无码破解合集」和「LTXDA 合集」这种写法时，
+        // 旧代码认到第一个就收手，新片丢在另一个文件夹里就永远进不了区。
+        var hits: [String] = []
         for n in names {
+            guard !hits.contains(n) else { continue }
             switch category {
-            case .ltxLadaPack where CloudLibrary.isLtxLadaPack(n): return n
-            case .kakaSub where CloudLibrary.isKakaSeries(n): return n
-            case .eutvbPack where CloudLibrary.isEutvbPack(n): return n
+            case .ltxLadaPack where CloudLibrary.isLtxLadaPack(n): hits.append(n)
+            case .kakaSub where CloudLibrary.isKakaSeries(n): hits.append(n)
+            case .eutvbPack where CloudLibrary.isEutvbPack(n): hits.append(n)
             default: continue
             }
         }
+        if !hits.isEmpty { return hits }
         // 根目录没列出来（或被挡）时，退回库里记着的那个目录名
         let cat: String
         switch category {
         case .ltxLadaPack: cat = CloudLibrary.packCat
         case .kakaSub: cat = CloudLibrary.kakaCat
         case .eutvbPack: cat = CloudLibrary.eutvbPackCat
-        default: return nil
+        default: return []
         }
-        return nodes.first(where: { $0.cat == cat && !$0.folder.isEmpty })?.folder
+        let name = nodes.first(where: { $0.cat == cat && !$0.folder.isEmpty })?.folder
+        // 再退一步：库里这一区的条目，按目录名能不能认出来（老库的 folder 常常就是目录名）
+        if let guess = name { return [guess] }
+        if let byName = nodes.first(where: { n in
+            guard !n.folder.isEmpty else { return false }
+            switch category {
+            case .ltxLadaPack: return CloudLibrary.isLtxLadaPack(n.folder)
+            case .kakaSub: return CloudLibrary.isKakaSeries(n.folder)
+            case .eutvbPack: return CloudLibrary.isEutvbPack(n.folder)
+            default: return false
+            }
+        })?.folder { return [byName] }
+        return []
     }
 
     /// 只在**那一个**目录里补新片，扫完立刻落盘。
@@ -1606,14 +1630,34 @@ final class CloudLibrary {
             CloudLibrary.mirrorSyncLog[key] = "刚补过，还要等 \(left) 秒"
             return 0
         }
-        guard let folderName = await mirrorFolderName(for: category) else {
+        let folderNames = await mirrorFolderNames(for: category)
+        guard !folderNames.isEmpty else {
             CloudLibrary.mirrorSyncLog[key] = "网盘里没找到这个目录（根目录和挂载都没列出来）"
             NVTrace.note("scan-one · 没找到「\(category.title)」对应的网盘目录")
             return 0
         }
         CloudLibrary.mirrorSyncAt[key] = Date()
-        CloudLibrary.mirrorSyncFolder[key] = folderName
-        return await scanOneFolder(named: folderName)
+        CloudLibrary.mirrorSyncFolder[key] = folderNames.joined(separator: " / ")
+        var total = 0
+        var incomplete = false
+        for name in folderNames {
+            total += await scanOneFolder(named: name)
+            if (CloudLibrary.mirrorSyncFolder["!" + name] ?? "") == "incomplete" {
+                incomplete = true
+            }
+        }
+        if folderNames.count > 1 {
+            CloudLibrary.mirrorSyncLog[key] =
+                (CloudLibrary.mirrorSyncLog[key] ?? "")
+                + " · 同一类目录扫了 \(folderNames.count) 个：「"
+                + folderNames.joined(separator: "」「") + "」"
+        }
+        // 没扫全（有子目录被挡 / 预算用完）就把「刚补过」的时间往前挪，
+        // 20 秒后再进这一区就接着补，不用干等三分钟。
+        if incomplete {
+            CloudLibrary.mirrorSyncAt[key] = Date(timeIntervalSinceNow: -(minGap - 20))
+        }
+        return total
     }
 
     /// 只扫一个目录（名字已知）：把里面新丢进去的片子并进库，老条目的归区跟着目录纠正。
@@ -1649,16 +1693,55 @@ final class CloudLibrary {
         let kakaFolder = CloudLibrary.isKakaSeries(folderName)
         let eutvbFolder = CloudLibrary.isEutvbPack(folderName)
         let depth = (packFolder || kakaFolder || eutvbFolder) ? 3 : 1
-        let files: [(CloudFile, String)]
-        do {
-            files = try await walk(cid: cid, depth: depth, label: folderName)
-        } catch {
-            CloudLibrary.mirrorSyncLog[folderName] = "列目录失败：\(error.localizedDescription)"
-            NVTrace.note("scan-one · 「\(folderName)」这次列不出来：\(error.localizedDescription)")
-            return 0
+
+        // 4.442：**先试「一次取全」。**
+        // 合集类目录是「每部片一个文件夹」，逐层列目录要几百次请求，115 半路风控一挡，
+        // 后面那截目录就一条都进不来 —— 这就是「新加入的片子压根不进区」的真根子
+        // （报告里库 514 条、实际目录 600 多条，差的那几十上百部全丢在被挡的那截）。
+        // 现在先用搜索接口在这个目录里递归取（两三页就完），拿到的比逐层翻多就用它，
+        // 少了（接口不给全）再退回逐层翻，两条路取并集，谁多留谁。
+        var files: [(CloudFile, String)] = []
+        var byPC: [String: (CloudFile, String)] = [:]
+        var viaSearch = -1
+        var viaWalk = -1
+        if packFolder || kakaFolder || eutvbFolder {
+            let searched = (try? await Cloud115.shared.searchVideos(cid: cid)) ?? []
+            var walkedPairs: [(CloudFile, String)] = []
+            do {
+                walkedPairs = try await walk(cid: cid, depth: depth, label: folderName)
+                viaWalk = walkedPairs.count
+            } catch {
+                CloudLibrary.mirrorSyncLog[folderName] =
+                    "逐层翻目录失败：\(Cloud115.humanError(error))"
+                NVTrace.note("scan-one · 「\(folderName)」逐层翻失败：\(Cloud115.humanError(error))")
+            }
+            // 搜索接口带 cid 就是「只在这个目录里查（含子目录）」。但它要是哪天改成
+            // 全盘查，一口气会回来两万多条、把别的区的片也标成这一区 —— 这种量级一眼能认出来，
+            // 超过「逐层翻到的那份」四倍就当它不可信，只认逐层翻的结果。
+            let cap = max(walkedPairs.count, 200) * 4
+            if !searched.isEmpty, searched.count <= cap {
+                viaSearch = searched.count
+                for f in searched where !Cloud115.isFragmentName(f.name) {
+                    byPC[f.pickcode] = (f, "")
+                }
+            }
+            for pair in walkedPairs where byPC[pair.0.pickcode] == nil {
+                byPC[pair.0.pickcode] = pair
+            }
+            files = Array(byPC.values)
+        } else {
+            do {
+                files = try await walk(cid: cid, depth: depth, label: folderName)
+            } catch {
+                CloudLibrary.mirrorSyncLog[folderName] = "列目录失败：\(error.localizedDescription)"
+                NVTrace.note("scan-one · 「\(folderName)」这次列不出来：\(error.localizedDescription)")
+                return 0
+            }
         }
+        let incomplete = walkShort || walkFailed > 0
         guard !files.isEmpty else {
             CloudLibrary.mirrorSyncLog[folderName] = "目录列出了 0 个视频文件"
+            CloudLibrary.mirrorSyncFolder["!" + folderName] = "incomplete"
             return 0
         }
 
@@ -1733,22 +1816,31 @@ final class CloudLibrary {
                                             h: 0,
                                             src: src,
                                             cid: file.folderID.isEmpty ? cid : file.folderID,
-                                            addedAt: file.addedAt > 0 ? file.addedAt : nil)
+                                            addedAt: file.addedAt > 0 ? file.addedAt : nil,
+                                            seenAt: Int(Date().timeIntervalSince1970))
             added += 1
         }
 
+        let inLib = collected.values.filter { $0.folder == folderName }.count
+        var how = "扫到 \(files.count) 个视频"
+        if packFolder || kakaFolder || eutvbFolder {
+            how += "（一次取全 \(viaSearch < 0 ? 0 : viaSearch) · 逐层翻 \(viaWalk < 0 ? 0 : viaWalk)）"
+        }
+        if incomplete {
+            how += " · 没扫全：\(walkFailed) 个目录没列出来"
+                + (walkAborted ? "（115 风控冷却，先收手）" : "")
+                + (walkShort ? " · 目录预算用完" : "")
+        }
+        CloudLibrary.mirrorSyncFolder["!" + folderName] = incomplete ? "incomplete" : "ok"
         if added > 0 || touched > 0 {
             nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
             save()
             CloudLibrary.mirrorSyncLog[folderName] =
-                "扫到 \(files.count) 个视频 · 新增 \(added) · 纠正 \(touched) · "
-                + "库里这一目录 \(collected.values.filter { $0.folder == folderName }.count) 条"
-            NVTrace.note("scan-one · 「\(folderName)」新增 \(added) 部 · 纠正 \(touched) 条 · "
-                         + "库里这一目录现在 \(collected.values.filter { $0.folder == folderName }.count) 条")
+                how + " · 新增 \(added) · 纠正 \(touched) · 库里这一目录 \(inLib) 条"
+            NVTrace.note("scan-one · 「\(folderName)」\(how) · 新增 \(added) 部 · 库里这一目录 \(inLib) 条")
         } else {
-            CloudLibrary.mirrorSyncLog[folderName] =
-                "扫到 \(files.count) 个视频 · 都是库里已有的（新增 0）"
-            NVTrace.note("scan-one · 「\(folderName)」没有新片（列到 \(files.count) 条）")
+            CloudLibrary.mirrorSyncLog[folderName] = how + " · 都是库里已有的（新增 0）"
+            NVTrace.note("scan-one · 「\(folderName)」没有新片 · \(how)")
         }
         return added
     }
@@ -2714,6 +2806,10 @@ final class CloudLibrary {
     private var walkBudget = 0
     /// 这一轮列目录时预算用完了（还有子文件夹没翻到）
     private var walkShort = false
+    /// 这一轮有几个子目录没列出来（被挡 / 超时）。>0 就说明这一区没扫全，得下一轮接着补。
+    private var walkFailed = 0
+    /// 撞上 115 风控冷却了：立刻收手，别再一条条硬打（越打罚得越久）
+    private var walkAborted = false
 
     /// 递归列目录（深度有限，避免扫太狠被 115 限流）
     /// 返回的每一项都带上「这个文件在哪个目录」，找同目录字幕要用
@@ -2723,6 +2819,10 @@ final class CloudLibrary {
     /// 页面上显示的部数就比网盘里少一大截。现在按 depth 真递归，目录数给个预算。
     private func walk(cid: String, depth: Int, label: String = "") async throws -> [(CloudFile, String)] {
         var out: [(CloudFile, String)] = []
+        // 4.442：这一趟有几个子目录没列出来（被风控挡 / 网络抖）——
+        // 以前 `try?` 一吞就当这个目录里没片，合集区「新片不进」有一半丢在这儿。
+        walkFailed = 0
+        walkAborted = false
         // 目录预算：深扫给得多一点，浅扫照旧，别把 115 点狠了被限流。
         // 深扫那几个「按目录镜像成一格」的目录（合集/卡卡/TVB）是「厂牌/年份/每部片一个文件夹」
         // 三层结构，260 个目录根本不够：预算一用完，剩下的片子这一轮就当作不存在，
@@ -2753,13 +2853,30 @@ final class CloudLibrary {
     /// walk 的下钻部分：列一遍目录，收视频，再按剩余深度往下走
     private func walkInto(cid: String, depth: Int, label: String) async -> [(CloudFile, String)] {
         var out: [(CloudFile, String)] = []
-        guard let listed = try? await Cloud115.shared.listFolder(cid: cid) else { return out }
+        // 4.442：列不出来**不再静默跳过**。
+        // 以前这里是 `guard let listed = try? await ...` —— 115 半路风控一挡，
+        // 这个子目录里的片子就当不存在，界面上少了多少条谁也看不出来，
+        // 用户看到的就是「新丢进去的片压根不进区」。现在：先重试一次，
+        // 还不行就记数 + 记下断点，并且一旦进了风控冷却就立刻收手（越打罚得越久）。
+        var listed: (folders: [CloudFile], files: [CloudFile])? =
+            try? await Cloud115.shared.listFolder(cid: cid)
+        if listed == nil {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            listed = try? await Cloud115.shared.listFolder(cid: cid)
+        }
+        guard let l = listed else {
+            walkFailed += 1
+            if Cloud115.wafRemaining > 0 { walkAborted = true }
+            return out
+        }
+        let listed = l
         for f in listed.files where f.isVideo && !Cloud115.isFragmentName(f.name) {
             out.append((withFolder(f, cid), label))
         }
         guard depth > 0 else { return out }
         for sub in listed.folders {
             guard walkBudget > 0 else { walkShort = true; break }
+            if walkAborted { walkShort = true; break }
             walkBudget -= 1
             try? await Task.sleep(nanoseconds: depth > 0 ? 50_000_000 : 90_000_000)
             out.append(contentsOf: await walkInto(cid: sub.pickcode,
@@ -2954,7 +3071,8 @@ final class CloudLibrary {
                 "size": Int(n.size),
                 // 4.436：115 里的「加入网盘时间」带给条目 —— LTXDA 合集按它倒序排，
                 // 新丢进文件夹的片排最前面。
-                "added": n.addedAt ?? 0
+                "added": n.addedAt ?? 0,
+                "seen": n.seenAt ?? 0
             ]
             return VideoItem(json: json)
         }

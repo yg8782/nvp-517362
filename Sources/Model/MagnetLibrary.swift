@@ -388,6 +388,7 @@ final class MagnetLibrary: ObservableObject {
         }
 
         fresh.sort { $0.date > $1.date }
+        absorbHarvest(fresh)
         apply(fresh + items)
         UserDefaults.standard.set(today, forKey: Self.crawlDayKey)
         // 送回中转站：别的端读片单时能并进来（PC / 安卓 / 重装后的这台）
@@ -497,6 +498,7 @@ final class MagnetLibrary: ObservableObject {
             return 0
         }
         fresh.sort { $0.date > $1.date }
+        absorbHarvest(fresh)
         apply(fresh + items)
         // 补完这一批才算把这一段走通；没补完就把 floor 往前推一点，下次接着补
         let newFloor = fresh.map(\.day).min() ?? floor
@@ -510,6 +512,94 @@ final class MagnetLibrary: ObservableObject {
             + (shared.isEmpty ? "" : " · \(shared)")
         NVTrace.step("磁力库·补空档 +\(fresh.count)")
         return fresh.count
+    }
+
+    // MARK: - 本机抓到的这批（不靠中转站也能留住）
+
+    private static let harvestKey = "nv.magnet.harvest.v1"
+    private var harvest: [MagnetItem] = []
+
+    private func loadHarvest() {
+        guard let data = UserDefaults.standard.data(forKey: Self.harvestKey),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        else { return }
+        harvest = arr.compactMap { MagnetItem(json: $0) }
+    }
+
+    private func saveHarvest() {
+        if harvest.count > 800 { harvest = Array(harvest.prefix(800)) }
+        if let d = try? JSONSerialization.data(withJSONObject: harvest.map { $0.jsonDict }) {
+            UserDefaults.standard.set(d, forKey: Self.harvestKey)
+        }
+    }
+
+    private func absorbHarvest(_ fresh: [MagnetItem]) {
+        guard !fresh.isEmpty else { return }
+        var byId: [String: MagnetItem] = [:]
+        for it in harvest { byId[it.id] = it }
+        for it in fresh { byId[it.id] = it }
+        harvest = Array(byId.values)
+        saveHarvest()
+    }
+
+    private func withFallback(_ it: MagnetItem, _ img: String) -> MagnetItem? {
+        var d = it.jsonDict
+        d["fallback"] = img
+        return MagnetItem(json: d)
+    }
+
+    // MARK: - 封面补齐
+
+    private var repairing = false
+
+    /// 把「站上没存图 + 帖子里也没取到图」那批的封面补回来。
+    ///
+    /// 为什么需要：本机抓到的那批 `imgN == 0`，封面只能靠帖子里的原图；
+    /// 4.441 之前取图那一步取的是 `src`（懒加载占位 none.gif），一条图都拿不到，
+    /// 于是那批早就在缓存里躺着的条目 `fallback` 是空的 —— 光把取图逻辑修好，
+    /// 已经抓过的还是灰的。这里回帖子里再取一次，取到就写回本机那批。
+    /// 每趟最多补 `limit` 条，补不完下次进来接着补（别一次把论坛点狠）。
+    @discardableResult
+    func repairCovers(limit: Int = 12) async -> Int {
+        guard !repairing else { return 0 }
+        let pool = harvest + items
+        var seenID = Set<String>()
+        let targets = pool
+            .filter { $0.imgN == 0 && $0.fallback.isEmpty }
+            .sorted { $0.day > $1.day }
+            .filter { seenID.insert($0.id).inserted }
+        guard !targets.isEmpty else { return 0 }
+        let hostRaw = SiteConfig.base("magforum.host")
+        guard let base = URL(string: hostRaw) else { return 0 }
+
+        repairing = true
+        defer { repairing = false }
+        crawlNote = "正在补 \(min(limit, targets.count)) 部新片的封面…"
+        var fixed: [MagnetItem] = []
+        for t in targets.prefix(limit) {
+            let crawler = MagnetCrawler()
+            guard let post = await crawler.forumPost(tid: t.id, base: base, budget: 45) else { continue }
+            guard let img = post.images.first, img.lowercased().hasPrefix("http") else { continue }
+            guard let updated = withFallback(t, img) else { continue }
+            fixed.append(updated)
+        }
+        guard !fixed.isEmpty else {
+            crawlNote = "这批新片的封面帖子里也没给图"
+            return 0
+        }
+        // 本机那批 + 界面上那批一起换掉，当场重画
+        var byId: [String: MagnetItem] = [:]
+        for it in harvest { byId[it.id] = it }
+        for it in fixed { byId[it.id] = it }
+        harvest = Array(byId.values)
+        saveHarvest()
+        let replaced = Set(fixed.map { $0.id })
+        apply(items.map { replaced.contains($0.id) ? (byId[$0.id] ?? $0) : $0 })
+        // 送一份到中转站：别的端也能拿到同一条的封面
+        _ = await MagnetIngest.push(fixed, day: Self.todayString())
+        crawlNote = "补了 \(fixed.count) 部新片的封面"
+        NVTrace.step("磁力库·补封面 \(fixed.count)")
+        return fixed.count
     }
 
     private var cacheFilePath: URL? {
@@ -529,6 +619,7 @@ final class MagnetLibrary: ObservableObject {
         // 上回没送出去的那批先补送（出门抓的那批不至于白丢）
         await MagnetIngest.retryPending()
         NVTrace.step("磁力库·读本机缓存")
+        loadHarvest()
         loadCache()
         NVTrace.step("磁力库·拉新版")
         await reload(silent: true)
@@ -538,6 +629,8 @@ final class MagnetLibrary: ObservableObject {
         // 站上那份停在哪天，就把那天到今天之间缺的补上来（设备自己翻版块）。
         // 以前只补「今天」这一帖一批，中间空掉的十天永远补不上。
         if latestDay < Self.todayString() { await backfillGap() }
+        // 站上没存图、帖子里也没取到的那批：回帖子里再取一次封面
+        await repairCovers()
         NVTrace.step("")
     }
 
@@ -671,7 +764,18 @@ final class MagnetLibrary: ObservableObject {
     }
 
     private func apply(_ list: [MagnetItem]) {
-        let merged = mergeLocalHarvest(list)
+        // 4.442：本机抓到的那批（今天新帖 / 补空档）在这里并回去。
+        // 以前只并进内存，一次 reload（拉站上那份、或中转站没配钥匙）就整份被换掉，
+        // 用户看到的就是「刚抓的新片又没了 / 封面还是不出」。
+        var merged = mergeLocalHarvest(list)
+        if !harvest.isEmpty {
+            var seen = Set(merged.map { $0.id })
+            for it in harvest where !seen.contains(it.id) {
+                seen.insert(it.id)
+                merged.append(it)
+            }
+            merged.sort { $0.date > $1.date }
+        }
         items = merged
         var order: [String] = []
         var bucket: [String: [MagnetItem]] = [:]

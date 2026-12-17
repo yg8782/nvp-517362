@@ -731,6 +731,67 @@ final class Cloud115: @unchecked Sendable {
         }
     }
 
+    /// 在**一个目录里递归**取视频（115 的搜索接口带 `cid` 就是「只在这个目录查」，含子目录）。
+    ///
+    /// 为什么加这一条：合集类目录是「每部片一个文件夹」的结构，靠一层层列目录要几百次请求，
+    /// 115 的风控半路就把后面那截挡了 —— 而被挡掉的那些目录里的片子，就是这个区里
+    /// 「新加入的片子压根不进区」的那批。搜索接口一次 500 条、两三页就取完，
+    /// 请求数从几百降到个位数，也会顺带把「加入网盘时间」一起带回来。
+    ///
+    /// 返回的每一条都带着它自己的 `cid`（在哪个子目录），按目录名认片源那一步照样能用。
+    func searchVideos(cid: String, keyword: String = "") async throws -> [CloudFile] {
+        let left = Cloud115.wafRemaining
+        if left > 0 { throw Cloud115Error.wafCooldown(Cloud115.wafRemainingMinutes) }
+        guard await prepareCloud(reason: "按目录取片") else {
+            throw Cloud115Error.autoLoginPending
+        }
+        var out: [CloudFile] = []
+        var offset = 0
+        var guardCount = 0
+        while guardCount < 24 {
+            guardCount += 1
+            let url = URL(string: "https://webapi.115.com/files/search")!
+            let req = try request(url, query: [
+                "aid": "1", "cid": cid, "search_value": keyword,
+                "type": "4", "limit": "500", "offset": String(offset),
+                "format": "json", "show_dir": "0",
+            ])
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if Cloud115.isWAFBlock(code: code, data: data) {
+                let wait = Cloud115.noteWAFBlock()
+                throw Cloud115Error.wafBlocked(code, max(1, Int((wait / 60).rounded(.up))))
+            }
+            guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  (root["state"] as? Bool) != false else {
+                throw Cloud115Error.badResponse(Cloud115.notJSONMessage(code: code, data: data))
+            }
+            let arr = (root["data"] as? [[String: Any]]) ?? []
+            if arr.isEmpty { break }
+            let total = (root["count"] as? Int) ?? arr.count
+            for item in arr {
+                guard let fid = item["fid"] as? String, !fid.isEmpty else { continue }
+                let name = (item["n"] as? String) ?? ""
+                guard !name.isEmpty, Cloud115.isVideoName(name) else { continue }
+                var f = CloudFile(pickcode: (item["pc"] as? String) ?? "",
+                                  name: name,
+                                  size: Cloud115.sizeOf(item),
+                                  isVideo: true)
+                f.folderID = (item["cid"] as? String) ?? cid
+                f.addedAt = Cloud115.joinTime(item)
+                if f.pickcode.isEmpty { continue }
+                out.append(f)
+            }
+            if offset + arr.count >= total { break }
+            offset += arr.count
+            // 跟列目录那边一样，页与页之间歇一下，别让请求节奏像机器刷接口
+            let gap = UInt64(Double.random(in: 0.35...0.9) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: gap)
+        }
+        Cloud115.clearWAFPenalty()
+        return out
+    }
+
     private func listFolderAuthed(cid: String) async throws -> (folders: [CloudFile], files: [CloudFile]) {
         var folders: [CloudFile] = []
         var rows: [(file: CloudFile, ts: Int)] = []

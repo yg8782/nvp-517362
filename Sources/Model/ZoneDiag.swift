@@ -250,9 +250,20 @@ enum ZoneDiag {
         if category.isFolderMirror {
             let key = category.rawValue
             let folder = CloudLibrary.mirrorSyncFolder[key] ?? ""
-            let log = CloudLibrary.mirrorSyncLog[folder] ?? ""
-            out.append("补扫实况：网盘目录「\(folder.isEmpty ? "还没认到" : folder)」"
-                       + " · " + (log.isEmpty ? "这一轮还没补扫（进这一区会自动补一次）" : log))
+            // 4.442：同一类目录可能不止一个（「LTX与LADA无码破解合集」+「LTXDA 合集」），
+            // 补扫是逐个扫的，这里把每个目录的结论都摆出来。
+            let names = folder.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+                .flatMap { $0.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) } }
+                .filter { !$0.isEmpty }
+            if names.isEmpty {
+                out.append("补扫实况：网盘目录还没认到 · 这一轮还没补扫（进这一区会自动补一次）")
+            } else {
+                for n in names {
+                    let log = CloudLibrary.mirrorSyncLog[n] ?? ""
+                    out.append("补扫实况：网盘目录「\(n)」 · "
+                               + (log.isEmpty ? "这一轮还没补扫（进这一区会自动补一次）" : log))
+                }
+            }
         }
         out.append("这一区：列表 \(listCount) 部 · 标题计数 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
