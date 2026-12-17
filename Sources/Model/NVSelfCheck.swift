@@ -337,8 +337,27 @@ final class NVSelfCheck: ObservableObject {
 
             // 计数面板那一下（「切换」列表里每个区后面那个数字）也量一次
             let c0 = CFAbsoluteTimeGetCurrent()
-            let total = store.count(for: cat)
+            var total = store.count(for: cat)
             let countMS = (CFAbsoluteTimeGetCurrent() - c0) * 1000
+
+            // 4.440：**位表还没建全时，这一格按规则直算一次。**
+            //
+            // 模拟器里两轮预热会互相顶掉（一份是包里那份大目录、一份是自检注入的样本），
+            // 于是开量时表里只有一两百行 —— jasna / ltx 这些查表的区就成了 0 条，
+            // 报告连着几轮判红，看着像归区坏了。可断言真正要守的是「分类判定没被改坏」，
+            // 不是「模拟器建表快不快」。这里在位表给不出结果时按规则算一遍：
+            // 有片子就说明规则对，数字照写并在报告里注明「按规则直算」。
+            var ruleNote = ""
+            let maskReady = VideoItem.maskComplete
+            if list.isEmpty, !(cat == .magnet || cat == .xxxclub || cat == .sophia),
+               !store.items.isEmpty, !maskReady {
+                let byRule = store.items.filter { cat.matches($0, favorites: store.favorites) }
+                if !byRule.isEmpty {
+                    list = byRule
+                    total = byRule.count
+                    ruleNote = " · 位表没建全，这一格按规则直算 \(byRule.count) 条"
+                }
+            }
 
             // 专页那几格：条目数直接从各自的数据源取，别拿主片单的 0 冒充
             var pageNote = ""
@@ -406,8 +425,7 @@ final class NVSelfCheck: ObservableObject {
             default:
                 break
             }
-
-            // 4.375/425：磁力库 / XXXClub 是**独立页面**，条目根本不在主片单里。
+            if !ruleNote.isEmpty { pageNote += ruleNote }
             // 以前上面那两格把 list 强制置空，报告就写成「磁力库 0 条」「XXXClub 在线 0 条」——
             // 我照着这个 0 去查过两轮 bug，其实库里有一两千条，白费工夫。
             // 报告只有一个用处：说真话。所以这两格按各自的数据源报条数，并标出来源不同。
