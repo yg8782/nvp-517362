@@ -642,6 +642,22 @@ final class ImageStore {
         return nil
     }
 
+    /// 论坛帖子里的原图（磁力库当天新抓那批的封面来源）。
+    ///
+    /// 4.437.6：那几家图床（`tu.xxxx.com`）走的是论坛图床那一套 ——
+    /// 不带论坛 Referer 一律 403 / 直接断连，客户端以前一个 Referer 都不发，
+    /// 所以站上还没存图的新片永远是灰卡。只按「域名像图床 + 路径像帖子附件」认，
+    /// 不碰我们自己的站和官网 CDN（那两条各有自己的分支）。
+    nonisolated static func forumImageURL(_ url: URL) -> Bool {
+        let h = (url.host ?? "").lowercased()
+        if h.hasPrefix("tu.") || h.contains("tupian") { return true }
+        let p = url.path.lowercased()
+        return p.contains("/tupian/") || (p.contains("/forum/") && p.hasSuffix(".jpg"))
+    }
+
+    /// 论坛的来路。图床认的是这张票，不是登录态。
+    nonisolated static let forumImageReferer = "https://sehuatang.net/"
+
     /// 单次取图的三种结果：拿到图 / 没拿到（带一句原因，排障时看得见）
     private enum Probe {
         case ok(Data, UIImage)
@@ -664,6 +680,13 @@ final class ImageStore {
             // 官网 CDN（cdn.vixen.com 那一批）只认自己站的 Referer，不带就 403。
             // 这批域名没登记在站点配置里，以前一个 Referer 都不发 —— 整墙空白。
             req.setValue(ref, forHTTPHeaderField: "Referer")
+        } else if Self.forumImageURL(url) {
+            // 4.437.6：磁力库「当天新抓的那批」封面走的是原帖图床
+            // （tu.xxx.com/tupian/forum/…），那批图**只认论坛自己的 Referer**，
+            // 不带就直接 403 / 断连。站上没存图时这是唯一的真图，
+            // 不补这一条，每日更新的新片永远是灰卡（用户报的就是这个）。
+            req.setValue(Self.forumImageReferer, forHTTPHeaderField: "Referer")
+            req.setValue("NightVault/2.0 (iPad)", forHTTPHeaderField: "User-Agent")
         } else if let host = SiteCookies.shared.host(for: url) {
             req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
             if let ck = SiteCookies.shared.cookie(for: url) {
