@@ -380,17 +380,51 @@ final class CloudLibrary {
     /// 免得旧快照后写完把新的盖回去。
     private func save() {
         dataRev &+= 1
-        let snapshot = nodes
-        let k = key
-        let stamp = stampKey
-        CloudLibrary.saveSeq &+= 1
-        let seq = CloudLibrary.saveSeq
-        nvCloudSaveQueue.async {
-            guard NVSaveCounter.shared.mark(seq) else { return }
-            if let data = try? JSONEncoder().encode(snapshot) {
-                UserDefaults.standard.set(data, forKey: k)
+        CloudLibrary.enqueueSave(SaveJob(key: key, stamp: stampKey, nodes: nodes))
+    }
+
+    /// 一次落盘任务。
+    private struct SaveJob {
+        let key: String
+        let stamp: String
+        let nodes: [Node]
+    }
+
+    private static let saveJobLock = NSLock()
+    private static var pendingSave: SaveJob?
+    private static var savingUp = false
+
+    /// 把「要落盘的那一版」交出去 —— **合并写**，队列里永远只留最新这一份。
+    ///
+    /// ⚠️ 4.437.3：4.437 把编码挪到后台之后，扫盘那节奏是「每扫完一个目录存一次」
+    /// 加上「每两秒补存一次」，两万四千条的 JSON 一次一两秒，排进来的活儿越积越多。
+    /// 串行队列一直堵着，而它和开机读厂牌缓存 / 位表用的是同一个 UserDefaults，
+    /// 读盘被这一串写堵死：模拟器上新版就是「等读盘超时 2.0s」，
+    /// 接着预热一张位都建不出来（1432 条库、60 秒 0 行，11 个专区全空）。
+    /// 现在中间不管叫多少次，队列里只留最新那版，写完再取一次就收工。
+    private static func enqueueSave(_ job: SaveJob) {
+        saveJobLock.lock()
+        pendingSave = job
+        if savingUp { saveJobLock.unlock(); return }
+        savingUp = true
+        saveJobLock.unlock()
+        nvCloudSaveQueue.async { drainSaves() }
+    }
+
+    private static func drainSaves() {
+        while true {
+            saveJobLock.lock()
+            guard let job = pendingSave else {
+                savingUp = false
+                saveJobLock.unlock()
+                return
             }
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: stamp)
+            pendingSave = nil
+            saveJobLock.unlock()
+            if let data = try? JSONEncoder().encode(job.nodes) {
+                UserDefaults.standard.set(data, forKey: job.key)
+            }
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: job.stamp)
         }
     }
 
