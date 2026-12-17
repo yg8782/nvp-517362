@@ -712,7 +712,9 @@ final class NVSelfCheck: ObservableObject {
             out += "停了：\(mask.studiosNote.isEmpty ? "没记下原因" : mask.studiosNote)"
             out += " —— 这一层缓存是冷的，「去重 / 去重·解析」会偏慢"
         } else {
-            out += "没起来（这一轮的预热没走到那一步）"
+            out += mask.studiosRunning
+                ? "跑着（已算 \(mask.studiosCount) 条，缓存还在变热）"
+                : "没起来（这一轮的预热没走到那一步）"
         }
         out += "\n"
         out += "  官网总账\(VixenGroupCatalog.shared.ready ? "已就绪" : "未就绪（欧美TVB 走兜底匹配）")\n"
