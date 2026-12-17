@@ -171,7 +171,13 @@ final class MagnetLibrary: ObservableObject {
     /// ——「最新一天那批封面一直不显示」就是这个，跟图在不在站上没关系。
     /// 换一个版本参数就是换一套缓存键，脏缓存整批绕开。
     /// 图片内容整批更新过（补图、换尺寸）就抬一次这个号。
-    nonisolated static let imageRev = "20261126b"
+    ///
+    /// 4.437.5：**12-17 实测这号脏了。** 站上那批图明明都在（直接带 `?zz=随机` 取就是
+    /// image/webp），可带 `?v=20261126b` 的一律回 750 字节首页 HTML —— 边缘缓存把
+    /// 「当时还没有这张图」的那次响应整批记住，之后一直回那份。于是「每日更新的片子
+    /// 封面还是不显示」，跟客户端取图逻辑一点关系都没有。
+    /// 换新号 = 整套缓存键重来，客户端第一下就拿到真图。
+    nonisolated static let imageRev = "20261217a"
 
     nonisolated static func imageURL(id: String, index: Int) -> URL? {
         guard !id.isEmpty else { return nil }
