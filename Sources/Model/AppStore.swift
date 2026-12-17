@@ -2562,13 +2562,19 @@ final class AppStore: ObservableObject {
         // 但它得跑一两秒。这中间先用便宜钥匙（番号；没番号就按 id 各自保留）
         // 去重：同番号的多版本当场就并掉了，只有「欧美无番号同片」会暂时多几张，
         // 预热一完成立刻重算一次完整版（那时全是查缓存，几十毫秒）。
-        let cold = !VideoItem.factsWarmed && list.count > 1200
+        // 4.452：**逐条**降级，不再拿「列表条数」当闸。
+        //
+        // 以前只有「列表 > 1200 条」才用便宜钥匙，小列表照旧每条现算完整身份。
+        // 用户报「LTXDA 区返回片单时会卡住」—— 那一区正好 600 多条，闸门都进不去，
+        // 600 多条「认番号 + 规范化片名」全压在主线程上。
+        // 现在看「这一条算过没有」：缓存里有就用完整身份（精确），没有就先退回
+        // 便宜钥匙（只认番号）。预热一完成 `nvWarmDone` 会重算一次，那时全是查缓存。
         var out: [VideoItem] = []
         out.reserveCapacity(list.count)
         var pos: [String: Int] = [:]
         pos.reserveCapacity(list.count)
         for it in list {
-            let k = cold ? Self.cheapDedupeKey(it) : it.identityKey
+            let k = it.cachedIdentity ?? Self.cheapDedupeKey(it)
             if k.isEmpty {
                 out.append(it)
                 continue

@@ -1571,6 +1571,14 @@ struct PlayerScreen: View {
     private var kernelShowsPicture: Bool {
         show115Web && web115ReadyState >= 2 && web115VideoWidth > 0
     }
+    /// 115 明确说「这个 pickcode 对应的文件不存在」（errno 20018）。
+    ///
+    /// 12-18 的现场：JUR-165 4K60，115 直链 403 → 内核播 → 页内原档接口
+    /// `HTTP 200` 但 body 是 `state:false / code 20018`，也就是**文件不在这个账号里了**
+    /// （被删 / 被移走 / 换了账号）。可播放链路把它当成普通失败，换着地址又试了三次，
+    /// 用户对着黑屏看了几十秒，最后只得到「试过 3 次 · 最近一次没起画面」。
+    /// 现在一旦看到 20018 就当场判死，不再白试，并直接把话说明白。
+    @State private var web115FileGone = false
     /// 这一部在内核播里试过几次。以前失败一次就永久封死，
     /// 于是「点多少次重试都是同一屏」——现在给足次数，每次重开都换一条时间戳重拉。
     @State private var web115Attempts = 0
@@ -1965,6 +1973,23 @@ struct PlayerScreen: View {
         // 原生那条路已经被 403 按住的时候，内核播是唯一还可能通的一条。
         // 它这一趟没起画面，就换一条地址再开一次（最多三次），
         // 而不是立刻判死、回头再被 403 挡一遍、最后把黑屏留在屏幕上。
+        // 115 已经明说「文件不存在」（20018）：换地址、加时间戳、再试三次都是同一条死路，
+        // 直接停手，把结论说清楚（下面 failureCard / liveError 会带上人话）。
+        if web115FileGone {
+            web115Failed = true
+            show115Web = false
+            chainDone = false
+            if chainStep < 1 { chainStep = 1 }
+            let others = store.items.filter {
+                $0.id != item.id && !$0.code.isEmpty && JavCode.matchKey($0.code) == JavCode.matchKey(item.code)
+            }.count
+            liveError = "115 说这条文件已经不在了（code 20018）—— 可能被移走 / 删除，或者换了账号。"
+                + (others > 0
+                   ? "库里同番号还有 \(others) 份，点那一份播。"
+                   : "这一部在网盘里得重新上传或转存一次。")
+            flash("115 那头没有这个文件了（20018），别在这个坑里来回试")
+            return
+        }
         if westDirectOnly, westNativeKnownBlocked, web115Attempts < 3 {
             web115Failed = false
             web115ReloadToken += 1
@@ -3532,6 +3557,9 @@ struct PlayerScreen: View {
                             onFail: { reason in handle115WebFail(reason) },
                             onDiag: { note in
                                 self.web115DiagNote = note
+                                // 115 说这个文件不存在（20018）：不用再换地址重试了，
+                                // 换几条地址都是同一个 pickcode，115 那头根本没有这个文件。
+                                if note.contains("20018") { self.web115FileGone = true }
                                 if self.web115DiagLog.last != note {
                                     self.web115DiagLog.append(note)
                                     if self.web115DiagLog.count > 4 {
@@ -4183,6 +4211,7 @@ struct PlayerScreen: View {
             // 内核播这一级以前在诊断里是隐形的：屏幕上写着「已自动换内核播」，
             // 实际开没开、开过几次、页面里被哪一步拦住，一个字都看不到。
             var kernelLine = "试过 \(web115Attempts) 次"
+            if web115FileGone { kernelLine += " · 115 说文件不存在（20018），已停止重试" }
             if show115Web { kernelLine += " · 正在这页里播" }
             if web115Failed { kernelLine += " · 最近一次没起画面" }
             if !web115DiagLog.isEmpty {

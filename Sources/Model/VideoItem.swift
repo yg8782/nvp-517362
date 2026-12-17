@@ -163,6 +163,21 @@ struct VideoItem: Identifiable, Hashable {
         return f
     }
 
+    /// **只查缓存、绝不现算**的身份键。
+    ///
+    /// 4.452：主屏去重以前是 `it.identityKey`，也就是 `facts.identity` —— 缓存里没有就现算，
+    /// 一条要「认番号 + 规范化片名」。用户报「LTXDA 区返回片单时会卡住」：
+    /// 那一区 600 多条、正好低于「冷启动降级」那条 1200 的门槛，于是每条都老老实实现算，
+    /// 全压在主线程上。现在主屏只查缓存，没缓存就先退回便宜钥匙（番号）。
+    /// 代价只是「预热没跑完之前，同片不同版本可能暂时多几张卡」——预热一完
+    /// `nvWarmDone` 会重算一次，那时全是查缓存，几十毫秒。
+    var cachedIdentity: String? {
+        let stamp = factsStamp
+        factsLock.lock(); defer { factsLock.unlock() }
+        if let hit = Self.factsCache[id], hit.stamp == stamp { return hit.facts.identity }
+        return nil
+    }
+
     private func computeFacts() -> Facts {
         // LTX / Jasna 的归属规则跟 VaultCategory.matches 里那两条必须一字不差：
         // 以前是每次切区都对每条片跑两遍 `tags.contains { … }` 闭包，
