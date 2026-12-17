@@ -268,7 +268,12 @@ enum ZoneDiag {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             if names.isEmpty {
-                out.append("补扫实况：网盘目录还没认到 · 这一轮还没补扫（进这一区会自动补一次）")
+                // 4.447：以前这里只会写「还没认到」，把真实原因（排队中 / 刚启动 /
+                // 115 没登录 / 刚补过）全盖住了 —— 用户拿报告来问，我也只能猜。
+                // 现在把补扫自己记的那句话直接摆出来。
+                let why = CloudLibrary.mirrorSyncLog[key] ?? ""
+                out.append("补扫实况：网盘目录还没认到 · "
+                           + (why.isEmpty ? "这一轮还没补扫（进这一区会自动补一次）" : why))
             } else {
                 for n in names {
                     let log = CloudLibrary.mirrorSyncLog[n] ?? ""

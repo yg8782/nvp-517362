@@ -1708,6 +1708,17 @@ final class CloudLibrary {
     /// 上一次补扫认到的网盘目录名（报告里写出来：名字对不上就说明是认目录这步错了）
     nonisolated(unsafe) static var mirrorSyncFolder: [String: String] = [:]
 
+    /// 4.447：**全盘扫在跑时进目录镜像区，补扫先排队，扫完立刻补。**
+    ///
+    /// 4.445 是「最多等 30 秒，还没扫完就这一轮不补」。可合集目录一多，全盘扫
+    /// 真机上跑好几分钟，30 秒根本不够 —— 用户在同步途中进这一区，报告上就是
+    /// 一句「这一轮还没补扫」，他刚丢进文件夹的新片自然看不到（连着几版都这样）。
+    /// 现在改成记一条待办，`scan()` 收尾时立刻把排队的目录补一遍（只列一个目录，
+    /// 1～3 次请求），既不跟全盘扫抢写，也不会被它挡掉。
+    nonisolated(unsafe) static var pendingMirror: [String] = []
+    /// 排队的时刻：太久以前的待办（比如 App 中途被切走）不再执行，免得开机就补一堆。
+    nonisolated(unsafe) static var pendingMirrorAt: [String: Date] = [:]
+
     /// 4.443：本进程起来的时刻。冷启动 60 秒内不做网盘补扫 ——
     /// 打开 App 那一下已经够忙了，再叠一条扫描在真机上就是「打开就卡死」。
     nonisolated(unsafe) static let launchAt = Date()
@@ -1792,13 +1803,19 @@ final class CloudLibrary {
         // 用户进这一区时后台正巧在全盘扫（二十几个目录要跑一会儿），这一区这一轮就压根没补 ——
         // 他连着几次报「新加进去的片子没进来」，有一半撞在这个窗口上。
         // 现在最多等 30 秒，全盘扫一结束立刻补这一个目录（只列一个目录，1～3 次请求）。
+        // 4.447：全盘扫在跑时**先等一会儿，等不到就排队**，绝不直接放弃。
+        //
+        // 等 20 秒是给「快扫完」的那一轮留机会（扫完立刻补，用户当场就能看到新片）；
+        // 还没完就记成待办，`scan()` 收尾时自动补这一个目录 —— 以前是等 30 秒硬性放弃，
+        // 用户报告里那句「这一轮还没补扫」就是这么来的，新片一直进不了区。
         if scanningOne || scanning {
-            let deadline = Date().addingTimeInterval(30)
+            let deadline = Date().addingTimeInterval(20)
             while (scanningOne || scanning) && Date() < deadline {
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
             if scanningOne || scanning {
-                CloudLibrary.mirrorSyncLog[key] = "全盘扫还在跑（等了 30 秒），这一轮没补，下一轮补"
+                CloudLibrary.queueMirror(category)
+                CloudLibrary.mirrorSyncLog[key] = "全盘扫在跑，已排队（这一轮扫完立刻补这一个目录）"
                 return 0
             }
         }
@@ -1843,6 +1860,39 @@ final class CloudLibrary {
         // 等下一个 minGap（3 分钟）或用户手动再进这一区才补。
         _ = incomplete
         return total
+    }
+
+    /// 4.447：把「进这一区要补扫」记成待办（全盘扫正在跑时用）。
+    static func queueMirror(_ category: VaultCategory) {
+        guard category.isFolderMirror else { return }
+        let key = category.rawValue
+        pendingMirrorAt[key] = Date()
+        if !pendingMirror.contains(key) { pendingMirror.append(key) }
+    }
+
+    /// 4.447：全盘扫收尾时把排队的补扫立刻执行掉。
+    ///
+    /// 只在 `scan()` 的 defer 里调（那时 `scanning` 已经复位）。排太久的待办不再执行，
+    /// 免得 App 被切到后台一小时回来还突然扫一堆；用户再进那一区会自动重排。
+    static func flushPendingMirror() {
+        guard !pendingMirror.isEmpty else { return }
+        let now = Date()
+        let fresh = pendingMirror.filter { key in
+            guard let t = pendingMirrorAt[key] else { return false }
+            return now.timeIntervalSince(t) < 15 * 60
+        }
+        pendingMirror.removeAll()
+        pendingMirrorAt.removeAll()
+        guard !fresh.isEmpty else { return }
+        Task { @MainActor in
+            for key in fresh {
+                guard let c = VaultCategory(rawValue: key),
+                      c.isFolderMirror,
+                      Cloud115.shared.isLoggedIn else { continue }
+                // minGap 0：这是用户进过区却没补上的活儿，不该再被「刚补过」挡掉
+                _ = await CloudLibrary.shared.syncMirrorZone(c, minGap: 0)
+            }
+        }
     }
 
     /// 只扫一个目录（名字已知）：把里面新丢进去的片子并进库，老条目的归区跟着目录纠正。
@@ -1992,6 +2042,15 @@ final class CloudLibrary {
                     old.addedAt = file.addedAt
                     changed = true
                 }
+                // 4.447：老条目补「本机首次见到」的时间。
+                // 4.445 起排序优先用它，可只有**新建**条目才写，早埋在库里的那批永远是 0，
+                // 诊断里「有 firstSeen 0/614 条」就是这么来的 —— 那批只能退回 115 的旧时间，
+                // 用户新丢进去的片反而排到后面。这里用 115 给的加入时间填上（顺序不变），
+                // 至少让这一格的排序键有值，不再全靠兜底。
+                if old.seenAt == nil, file.addedAt > 0 {
+                    old.seenAt = file.addedAt
+                    changed = true
+                }
                 if !file.folderID.isEmpty, old.cid != file.folderID {
                     old.cid = file.folderID
                     changed = true
@@ -2063,7 +2122,11 @@ final class CloudLibrary {
     func scan(quick: Bool = false, force: Bool = false) async -> Int {
         guard !scanning else { return 0 }
         scanning = true
-        defer { scanning = false }
+        // 4.447：收尾时把「扫盘途中进过目录镜像区、被排队挡下」的补扫立刻执行掉。
+        defer {
+            scanning = false
+            CloudLibrary.flushPendingMirror()
+        }
 
         // 先装片单，这一步不需要登录
         progressText = "正在同步分类片单…"
@@ -2622,6 +2685,14 @@ final class CloudLibrary {
                             collected[file.pickcode] = v
                             touched += 1
                         }
+                        // 4.447：老条目补「本机首次见到」的时间（目录镜像区排序用它）。
+                        // 用 115 给的加入时间填，顺序跟以前一样，不会把老片顶到新片前面；
+                        // 不补的话诊断里永远是「有 firstSeen 0/614 条」，排序全靠兜底。
+                        if v.seenAt == nil, file.addedAt > 0 {
+                            v.seenAt = file.addedAt
+                            collected[file.pickcode] = v
+                            touched += 1
+                        }
                         if renamed || nowCode != old.code || v.res != old.res || v.size != old.size {
                             collected[file.pickcode] = v
                             touched += 1
@@ -2676,12 +2747,19 @@ final class CloudLibrary {
                             : (packFolder ? CloudLibrary.packCat
                                           : (CloudLibrary.plan(for: t.name)?.cat
                                              ?? CloudLibrary.zone(src: src, h: 0, res: ""))))
+                    // 4.447：**全盘扫进来的新片也要记「本机首次扫到」的时间。**
+                    // 4.445 起这一区（LTXDA 合集等目录镜像区）按这个时间排，可只有
+                    // 「进区补扫」那条路写它，用户点「同步片库」全盘扫进来的片全是 0 ——
+                    // 只能退回 115 的原始上传时间（合集里的片常是几年前的），
+                    // 于是他刚同步进来的新片排在几百张卡之后，一眼就是「新片没进来」。
+                    let seenNow = Int(Date().timeIntervalSince1970)
                     collected[file.pickcode] = Node(id: file.pickcode, title: title, code: code,
                                                     cat: zone, res: resName, size: file.size, date: "",
                                                     folder: folderLabel,
                                                     h: 0, src: src,
                                                     cid: file.folderID.isEmpty ? t.cid : file.folderID,
-                                                    addedAt: file.addedAt > 0 ? file.addedAt : nil)
+                                                    addedAt: file.addedAt > 0 ? file.addedAt : nil,
+                                                    seenAt: seenNow)
                     added += 1
                     freshHere += 1
                 }
