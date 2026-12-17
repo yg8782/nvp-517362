@@ -2553,7 +2553,7 @@ final class CloudLibrary {
                 var freshHere = 0
                 var touched = 0
                 scannedNames.append(t.name)
-                for f in files { seenThisRound.insert(f.pickcode) }
+                for pair in files { seenThisRound.insert(pair.0.pickcode) }
                 // 这一轮扫的目录是不是「卡卡欧美中文字幕」那个文件夹：
                 // 是的话，里面所有片都归到那一格，不看片名也不逐条降级
                 let kakaFolder = CloudLibrary.isKakaSeries(t.name)
