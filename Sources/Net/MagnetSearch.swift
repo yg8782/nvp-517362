@@ -2029,10 +2029,11 @@ final class MagnetCrawler {
     /// 为什么磁力库要自己抓：站上那份 `nv-magnets.json` 是机房 IP 抓的，
     /// 色花堂对机房回 403、对 18+ 入口还要过一次「进入」——所以它抓一天就停一天。
     /// 设备这边是真浏览器 + 家宽，能过；这条链路就是把「今天的新帖」补回来。
-    func forumThreads(url: URL, budget: Double) async -> [(tid: String, title: String, day: String)] {
+    func forumThreads(url: URL, budget: Double,
+                      reuse: Bool = false) async -> [(tid: String, title: String, day: String)] {
         deadline = Date().addingTimeInterval(max(20, budget))
         hitChallenge = false
-        defer { close() }
+        defer { if !reuse { close() } }
         say("打开版块…")
         guard await load(url, timeout: step(20)) else {
             say("版块打不开（被挡 / 网络不通）")
@@ -2063,9 +2064,10 @@ final class MagnetCrawler {
     }
 
     /// 打开单个帖子，取磁力（没有就返回 nil）和大图。
-    func forumPost(tid: String, base: URL, budget: Double) async -> (magnet: String, images: [String], title: String)? {
+    func forumPost(tid: String, base: URL, budget: Double,
+                   reuse: Bool = false) async -> (magnet: String, images: [String], title: String)? {
         deadline = Date().addingTimeInterval(max(15, budget))
-        defer { close() }
+        defer { if !reuse { close() } }
         guard let url = URL(string: "thread-\(tid)-1-1.html", relativeTo: base)?.absoluteURL else { return nil }
         guard await load(url, timeout: step(18)) else { return nil }
         guard let raw = await jsString(Self.forumPostJS, timeout: 15),
@@ -2157,4 +2159,12 @@ final class MagnetCrawler {
         if let w = web { OffscreenWebHost.shared.detach(w) }
         web = nil
     }
+
+    /// 4.446：一整套抓取（列表 + 若干帖）共用**同一个**网页内核。
+    ///
+    /// 以前每抓一帖就 `MagnetCrawler()` 新建一个 WKWebView、抓完立刻 close ——
+    /// 一次抓今天的新帖要建 8 个内核（每个都要起一个网页进程），
+    /// 主线程跟着一卡一卡的，用户说的「磁力区点不动」有一半是它。
+    /// 现在 `reuse: true` 时不关，最后一个帖子抓完再调 `endSession()` 收掉。
+    func endSession() { close() }
 }

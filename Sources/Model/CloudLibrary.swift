@@ -168,7 +168,44 @@ final class CloudLibrary {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: scanStampKey)
     }
 
-    private init() { load(); loadMounts(); loadRemoved(); loadGone(); loadLastScan() }
+    private init() {
+        load(); loadMounts(); pruneAutoMountedOnce(); loadRemoved(); loadGone(); loadLastScan()
+    }
+
+    /// 4.446：用户自己挂的那 9 个目录（他在「挂载 115 目录」页里点出来的就是这些）。
+    ///
+    /// 4.443 那次「目录映射重建」把这些之外、根目录里所有认得出分区的目录也**自动挂上了**
+    /// （9 → 27），于是「115 库同步」变成扫 27 个目录，用户说的「就同步这几个文件夹」
+    /// 根本没生效。这里一次性把挂载列表收回他自己那 9 个；之后不再自动加挂。
+    /// 只跑一次（`nv.115.mounts.prune.v1`）：往后他手动挂新的，不会被这条再摘掉。
+    private static let userMountNames: [String] = [
+        "LTX与LADA无码破解合集",
+        "电报卡卡欧美中文字幕视频",
+        "Sophia Locke - PART 3",
+        "Sophia Locke - PART 1+2 MegaPACK",
+        "Sophia Locke_mylf_pack_4k",
+        "Lada原档破解",
+        "欧美4K中文",
+        "历年欧美TVB4K中文精选合集",
+        "2026欧美TVB4K合集"
+    ]
+
+    private func pruneAutoMountedOnce() {
+        let flag = "nv.115.mounts.prune.v1"
+        guard !UserDefaults.standard.bool(forKey: flag) else { return }
+        UserDefaults.standard.set(true, forKey: flag)
+        guard !mounts.isEmpty else { return }
+        let want = Set(Self.userMountNames)
+        let kept = mounts.filter { want.contains($0.name) }
+        // 一个都对不上就别动（名字全改过的情况），免得把人挂载清空
+        guard !kept.isEmpty else { return }
+        if kept.count != mounts.count {
+            let dropped = mounts.count - kept.count
+            mounts = kept
+            saveMounts()
+            NVTrace.note("mounts-prune · 挂载收回 \(kept.count) 个（摘掉自动多挂的 \(dropped) 个）")
+        }
+    }
 
     var count: Int {
         // 体检隐藏的 + 手动移除的都算出去；两边可能有交集，逐条数一遍才不会多减
@@ -510,7 +547,7 @@ final class CloudLibrary {
         var recognized: [String] = []
         var unknown: [String] = []
         var fixed = 0
-        var added = 0
+        var unmounted = 0
         for f in root.folders where !f.name.isEmpty {
             guard let p = CloudLibrary.plan(for: f.name) else {
                 unknown.append(f.name)
@@ -523,15 +560,20 @@ final class CloudLibrary {
                     fixed += 1
                 }
             } else {
-                mounts.append(MountPoint(cid: f.pickcode, name: f.name, src: ""))
-                added += 1
+                // 4.446：**认出来不代表要挂。**
+                //
+                // 4.443 这里原来是 mounts.append —— 根目录里只要名字认得出分区就自动挂上，
+                // 用户自己只挂了 9 个目录，一扫就被加成 27 个，扫盘时间翻三倍，
+                // 而他的口径一直是「115 库就同步我挂的这几个文件夹」。
+                // 现在只更正已挂目录的 cid，不再自己加；要扫哪个由用户自己挂。
+                unmounted += 1
             }
         }
-        if fixed + added > 0 { saveMounts() }
+        if fixed > 0 { saveMounts() }
         CloudLibrary.lastFolderMapAt = Date()
         // 拼字符串也拆成几段：一整条长表达式编译器会 type-check 超时（4.443.0 就栽在这）。
         var log = reason.isEmpty ? "" : (reason + " · ")
-        log += "认出 \(recognized.count) 个目录 · 新挂 \(added) · 更正 \(fixed)"
+        log += "认出 \(recognized.count) 个目录 · 更正 \(fixed) · 没挂的 \(unmounted)（扫盘只扫已挂的）"
         if !recognized.isEmpty {
             log += "：「"
             log += recognized.joined(separator: "」「")
@@ -2081,6 +2123,13 @@ final class CloudLibrary {
         var targets: [(cid: String, name: String, src: String)] = []
         // 这一轮没扫的目录（没有对应分区），状态行里照实写出来，不闷着
         var skippedFolders: [String] = []
+        // 4.446：**用户挂了目录，就只扫挂的那几个。**
+        //
+        // 以前挂了 9 个目录，下面还会把「根目录里认得出分区的目录 + 周更目录 +
+        // 索菲娅目录 + 卡卡/TVB 子层」全加进扫描清单 —— 挂 9 个实际扫 27 个，
+        // 用户说的「同步就同步这几个文件夹」根本没生效，还白打几百次 115 接口。
+        // 现在：挂载列表非空 → 扫描目标只来自挂载列表；为空才走自动认目录那条老路。
+        let onlyMounted = !mounts.isEmpty
         if !mounts.isEmpty {
             for m in mounts {
                 if let p = CloudLibrary.plan(for: m.name) {
@@ -2141,13 +2190,16 @@ final class CloudLibrary {
                 NVTrace.note("root-list · 115 根目录 \(rootFolders.count) 个文件夹："
                              + rootFolders.map(\.name).joined(separator: " / "))
                 // 根目录里每个目录按表认：认得出就扫（对到它那一格），认不出的不扫
-                for f in rootFolders {
-                    if let p = CloudLibrary.plan(for: f.name) {
-                        if !targets.contains(where: { $0.cid == f.pickcode }) {
-                            targets.append((f.pickcode, f.name, p.src))
+                // 4.446：只在「没挂载」时才这么自动认 —— 挂了就只扫挂的那几个。
+                if !onlyMounted {
+                    for f in rootFolders {
+                        if let p = CloudLibrary.plan(for: f.name) {
+                            if !targets.contains(where: { $0.cid == f.pickcode }) {
+                                targets.append((f.pickcode, f.name, p.src))
+                            }
+                        } else {
+                            skippedFolders.append(f.name)
                         }
-                    } else {
-                        skippedFolders.append(f.name)
                     }
                 }
             } else {
@@ -2174,7 +2226,7 @@ final class CloudLibrary {
             //   3. 读到了也没个准数，用户看不出到底扫进来几部
             // 现在按设置里那个目录名（含默认名）显式认，根目录没有就往下翻一层。
             let weeklyNames = CloudLibrary.weeklyFolderNames()
-            if let rootList = rootFolders, !weeklyNames.isEmpty {
+            if !onlyMounted, let rootList = rootFolders, !weeklyNames.isEmpty {
                 for f in rootList where CloudLibrary.isWeeklyFolder(f.name) {
                     if !targets.contains(where: { $0.cid == f.pickcode }) {
                         targets.append((f.pickcode, f.name, "欧美"))
@@ -2240,6 +2292,12 @@ final class CloudLibrary {
             // ③ 目录也没有，就按文件名搜（sophia / sophialocke / 索菲亚），
             //    搜到的片直接进库并打上「Sophia Locke」标，专区才收得全。
             do {
+                if onlyMounted {
+                    // 只扫挂载的那几个：索菲娅以挂的目录为准，不去全盘搜目录
+                    for m in mounts where CloudLibrary.isSophiaFolder(m.name) {
+                        sophiaFolders.append(m.cid)
+                    }
+                } else {
                 var names = ["Sophia Locke", "Sophia", "索菲亚", "索菲娅"]
                 var foundNames = Set<String>()
                 for f in (rootFolders ?? []) where CloudLibrary.isSophiaFolder(f.name) {
@@ -2279,15 +2337,20 @@ final class CloudLibrary {
                         try? await Task.sleep(nanoseconds: 300_000_000)
                     }
                 }
+                }
             }
 
             // 根目录没认出来就再往下找一层：有人会把卡卡 / LTXDA 合集 / TVB 合集
             // 收在「欧美系列4K…」「国产原版」这类大类下面。
             // 只翻已经要扫的那几个目录，不整盘乱翻（115 会限流）。
             // 一趟列表同时认三种：以前只认 TVB，卡卡和 LTXDA 藏在子层就永远找不到。
-            let missingKaka = !targets.contains(where: { CloudLibrary.isKakaSeries($0.name) })
-            let missingPack = !targets.contains(where: { CloudLibrary.isLtxLadaPack($0.name) })
-            let missingTvb = !targets.contains(where: { CloudLibrary.isEutvbPack($0.name) })
+            // 4.446：挂了目录就只扫挂的那些，不再去子层翻卡卡 / TVB / LTXDA。
+            let missingKaka = onlyMounted ? false
+                : !targets.contains(where: { CloudLibrary.isKakaSeries($0.name) })
+            let missingPack = onlyMounted ? false
+                : !targets.contains(where: { CloudLibrary.isLtxLadaPack($0.name) })
+            let missingTvb = onlyMounted ? false
+                : !targets.contains(where: { CloudLibrary.isEutvbPack($0.name) })
             if missingKaka || missingPack || missingTvb {
                 for t in targets {
                     guard let listed = try? await Cloud115.shared.listFolder(cid: t.cid) else { continue }

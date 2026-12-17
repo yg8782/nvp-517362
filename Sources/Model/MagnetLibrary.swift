@@ -232,6 +232,10 @@ final class MagnetLibrary: ObservableObject {
     @Published private(set) var latestDay = ""
     @Published private(set) var latestCount = 0
     @Published private(set) var dayCount = 0
+    /// 4.446：厂牌筛选条用。以前视图每次 body 都调 `topStudios()` ——
+    /// 那是「遍历全部 2200 多条 + 建字典 + 排序」，而抓取时 crawlNote 每变一次
+    /// 整个 body 就重算一次，卡顿有一半来自这里。现在只在 apply() 里算一遍。
+    @Published private(set) var studioTop: [MagnetStudio] = []
 
     private var started = false
     /// 上一次成功从站上拿到新数据的时刻。
@@ -336,7 +340,10 @@ final class MagnetLibrary: ObservableObject {
         crawlNote = "正在用本机抓今天的新帖…"
         NVTrace.step("磁力库·本机抓今天")
 
-        let threads = await MagnetCrawler().forumThreads(url: listURL, budget: 35)
+        // 4.446：整趟共用一个网页内核（以前每帖新建一个，起 8 个网页进程，主线程跟着卡）
+        let crawler = MagnetCrawler()
+        defer { Task { @MainActor in crawler.endSession() } }
+        let threads = await crawler.forumThreads(url: listURL, budget: 35, reuse: true)
         guard !threads.isEmpty else {
             crawlNote = "这次没进到版块（验证没过或被挡），上次那份还在"
             NVTrace.step("")
@@ -357,8 +364,8 @@ final class MagnetLibrary: ObservableObject {
         var fresh: [MagnetItem] = []
         var seen = Set(items.map { $0.shortHash })
         for t in picked {
-            let crawler = MagnetCrawler()
-            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 25) else { continue }
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 25,
+                                                     reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
             let dict: [String: Any] = [
@@ -435,13 +442,16 @@ final class MagnetLibrary: ObservableObject {
         crawlNote = "正在补 \(floor) 之后的新帖…"
         NVTrace.step("磁力库·补空档 \(floor)→\(today)")
 
+        // 4.446：整趟共用一个网页内核（同 crawlToday）
+        let crawler = MagnetCrawler()
+        defer { Task { @MainActor in crawler.endSession() } }
         // ① 翻版块前几页，凑够「比 floor 新」的那批帖
         var picked: [(tid: String, title: String, day: String)] = []
         var reachedFloor = false
         for page in 1...3 {
             guard let listURL = URL(string: "forum.php?mod=forumdisplay&fid=103&orderby=dateline&page=\(page)",
                                     relativeTo: base)?.absoluteURL else { break }
-            let rows = await MagnetCrawler().forumThreads(url: listURL, budget: 25)
+            let rows = await crawler.forumThreads(url: listURL, budget: 25, reuse: true)
             if rows.isEmpty { break }
             var anyNew = false
             for r in rows {
@@ -467,8 +477,8 @@ final class MagnetLibrary: ObservableObject {
         var seen = Set(items.map { $0.shortHash })
         var fresh: [MagnetItem] = []
         for t in picked.prefix(8) {
-            let crawler = MagnetCrawler()
-            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 20) else { continue }
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 20,
+                                                     reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
             let code = JavCode.matchKey(title)
@@ -577,9 +587,12 @@ final class MagnetLibrary: ObservableObject {
         defer { repairing = false }
         crawlNote = "正在补 \(min(limit, targets.count)) 部新片的封面…"
         var fixed: [MagnetItem] = []
+        // 4.446：这一趟也共用一个网页内核
+        let crawler = MagnetCrawler()
+        defer { Task { @MainActor in crawler.endSession() } }
         for t in targets.prefix(limit) {
-            let crawler = MagnetCrawler()
-            guard let post = await crawler.forumPost(tid: t.id, base: base, budget: 12) else { continue }
+            guard let post = await crawler.forumPost(tid: t.id, base: base, budget: 12,
+                                                     reuse: true) else { continue }
             guard let img = post.images.first, img.lowercased().hasPrefix("http") else { continue }
             guard let updated = withFallback(t, img) else { continue }
             fixed.append(updated)
@@ -799,14 +812,21 @@ final class MagnetLibrary: ObservableObject {
             updatedText = "\(first.dayText) \(first.timeText)"
         }
         UserDefaults.standard.set(merged.count, forKey: cacheKey + ".count")
+        studioTop = Self.buildTopStudios(merged)
+    }
+
+    /// 厂牌计数排行（视图直接读 `studioTop`，不再每次重算）
+    nonisolated static func buildTopStudios(_ list: [MagnetItem], limit: Int = 14) -> [MagnetStudio] {
+        var m: [String: Int] = [:]
+        for it in list where !it.studio.isEmpty { m[it.studio, default: 0] += 1 }
+        let sorted = m.map { MagnetStudio(name: $0.key, count: $0.value) }
+            .sorted { $0.count > $1.count }
+        return Array(sorted.prefix(limit))
     }
 
     /// 站上热门厂牌（欧美那批），筛选条用
     func topStudios(_ limit: Int = 14) -> [MagnetStudio] {
-        var m: [String: Int] = [:]
-        for it in items where !it.studio.isEmpty { m[it.studio, default: 0] += 1 }
-        let sorted = m.map { MagnetStudio(name: $0.key, count: $0.value) }
-            .sorted { $0.count > $1.count }
-        return Array(sorted.prefix(limit))
+        if limit == 14 { return studioTop }
+        return Self.buildTopStudios(items, limit: limit)
     }
 }

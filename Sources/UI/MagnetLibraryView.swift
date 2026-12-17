@@ -35,7 +35,7 @@ struct MagnetLibraryView: View {
                 VStack(spacing: 0) {
                     MLHeadBar(lib: lib, colsPref: $colsPref, embedded: embedded) { dismiss() }
                     MLFilterBar(query: $query, region: $region, studio: $studio,
-                                studios: lib.topStudios())
+                                studios: lib.studioTop)
                     content(cols: cols, imgH: imgH)
                 }
             }
@@ -55,17 +55,23 @@ struct MagnetLibraryView: View {
             MLEmptyView(loading: lib.loading, note: lib.note) {
                 await lib.reload()
             }
-        } else if filtered.isEmpty {
-            MLEmptyView(loading: false, note: "这个条件下没有片，换个词或把筛选清掉。", retry: nil)
         } else if isFiltering {
-            ScrollView {
-                LazyVGrid(columns: grid(cols), spacing: 12) {
-                    ForEach(filtered) { item in
-                        card(item, imgH: imgH)
+            // 4.446：**先判有没有在筛，再算 filtered。**
+            // 以前这一串是 `filtered.isEmpty` → `isFiltering` 两问，没筛的时候也要
+            // 把 2200 多条整份过一遍（每条好几次 lowercased / contains），
+            // 而抓取时 crawlNote 一动整个 body 就重算 —— 白烧的主线程。
+            if filtered.isEmpty {
+                MLEmptyView(loading: false, note: "这个条件下没有片，换个词或把筛选清掉。", retry: nil)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: grid(cols), spacing: 12) {
+                        ForEach(filtered) { item in
+                            card(item, imgH: imgH)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
             }
         } else {
             dayList(cols: cols, imgH: imgH)
