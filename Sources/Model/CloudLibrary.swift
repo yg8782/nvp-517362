@@ -482,6 +482,63 @@ final class CloudLibrary {
 
     var hasMounts: Bool { !mounts.isEmpty }
 
+    /// 4.443：「目录 → 专区」映射最近一次重建的时刻。
+    nonisolated(unsafe) static var lastFolderMapAt = Date.distantPast
+    /// 4.443：最近一次重建的结论（诊断里直接读：哪几个目录认出来了、哪几个没认出来）。
+    nonisolated(unsafe) static var folderMapLog = ""
+
+    /// 把「115 目录 → 客户端专区」整套映射**按网盘里的真实目录重新认一遍**。
+    ///
+    /// 为什么需要：挂载表是存在本机的，目录一改名、一转存、一新建，旧表就对不上了。
+    /// 对不上时 `plan(for:)` 认不出这个目录 → 扫盘直接跳过 → 新片永远进不了专区，
+    /// 界面上只会写「可能改名或挪了位置」。用户的口径是「感觉以前的设置现在都不扫描了」，
+    /// 说的就是这件事。
+    ///
+    /// 现在每 6 小时（以及每次手动同步前）列一次根目录，把能认出专区的目录
+    /// 按真实 cid 补回/更正进挂载表；认不出的只记一笔，不硬塞。
+    /// - Returns: 这一轮认出来并写进挂载表的目录数
+    @discardableResult
+    func rebuildFolderMap(reason: String = "") async -> Int {
+        guard Cloud115.shared.isLoggedIn else {
+            CloudLibrary.folderMapLog = "115 没登录态，没重建"
+            return 0
+        }
+        guard let root = try? await Cloud115.shared.listFolder(cid: "0") else {
+            CloudLibrary.folderMapLog = "根目录这次没列出来，映射没动"
+            return 0
+        }
+        var recognized: [String] = []
+        var unknown: [String] = []
+        var fixed = 0
+        var added = 0
+        for f in root.folders where !f.name.isEmpty {
+            guard let p = CloudLibrary.plan(for: f.name) else {
+                unknown.append(f.name)
+                continue
+            }
+            recognized.append("\(f.name)→\(p.zone)")
+            if let i = mounts.firstIndex(where: { $0.name == f.name }) {
+                if mounts[i].cid != f.pickcode {
+                    mounts[i].cid = f.pickcode      // 目录 id 变了：按真实的改回来
+                    fixed += 1
+                }
+            } else {
+                mounts.append(MountPoint(cid: f.pickcode, name: f.name, src: ""))
+                added += 1
+            }
+        }
+        if fixed + added > 0 { saveMounts() }
+        CloudLibrary.lastFolderMapAt = Date()
+        CloudLibrary.folderMapLog =
+            "\(reason.isEmpty ? "" : reason + " · ")"
+            + "认出 \(recognized.count) 个目录 · 新挂 \(added) · 更正 \(fixed)"
+            + (recognized.isEmpty ? "" : "：「" + recognized.joined(separator: "」「") + "」")
+            + (unknown.isEmpty ? "" : " · 认不出、没挂的 \(unknown.count) 个：「"
+                + unknown.joined(separator: "」「") + "」")
+        NVTrace.note("folder-map · \(CloudLibrary.folderMapLog)")
+        return recognized.count
+    }
+
     /// 挂一个 115 目录。已经在挂载列表里就只更新名字。
     func mount(cid: String, name: String) {
         guard !cid.isEmpty else { return }
@@ -1904,6 +1961,14 @@ final class CloudLibrary {
         // 先装片单，这一步不需要登录
         progressText = "正在同步分类片单…"
         _ = await mergeCatalog()
+        // 4.443：扫盘前先把「115 目录 → 专区」这套映射按网盘真实目录对一遍。
+        // 老挂载表里的目录一改名 / 一转存就对不上，plan 认不出 → 直接跳过 →
+        // 新片进不了专区（用户说的「以前的设置现在都不扫描了」）。
+        // 6 小时一次，手动点同步时必做。
+        if Cloud115.shared.isLoggedIn,
+           force || Date().timeIntervalSince(CloudLibrary.lastFolderMapAt) > 6 * 3600 {
+            await rebuildFolderMap(reason: force ? "手动同步前" : "开机对账")
+        }
         guard Cloud115.shared.isLoggedIn else {
             progressText = nodes.isEmpty
                 ? "片单没取到，先到「115 库」登录一次再同步"

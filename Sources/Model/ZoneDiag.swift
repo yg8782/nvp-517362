@@ -144,6 +144,12 @@ enum ZoneDiag {
                    + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
                    + " · 厂牌预热：\(stats.studiosDone ? "跑完" : (stats.studiosSettled ? "有结论没跑完" : "没结论"))"
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
+        // 4.443：把「115 目录 → 专区」这次重建的结论摆出来。
+        // 用户报「以前的设置现在都不扫描了、新片进不去专区」，
+        // 这条能直接看出：目录认出来几个、新挂了几个、哪些目录认不出。
+        out.append("目录映射：" + (CloudLibrary.folderMapLog.isEmpty
+                                  ? "这次还没重建（扫盘 / 手动同步时会按网盘真实目录重认一遍）"
+                                  : CloudLibrary.folderMapLog))
         // 4.421/473：落盘这一层以前只有「是/否」两种结果，出了事查不下去。
         // 现在把存/读各自的原话抄进报告：是没存上、存上了读不回来，还是片单变了只复用了一部分，
         // 一眼就能分出来（用户那份报告连报几版「从磁盘读回：否」，根子就在这儿）。
