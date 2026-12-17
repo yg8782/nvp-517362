@@ -333,7 +333,15 @@ final class NVSelfCheck: ObservableObject {
             var pageNote = ""
             switch cat {
             case .magnet:
-                pageNote = "资料 \(MagnetLibrary.shared.items.count) 帖"
+                // 4.437.4：封面这一条以前只报「几帖」，看不出「有没有可取的图」。
+                // 用户报的就是「每日新片封面不显示」——站上没图的那批必须有退路，
+                // 所以这里把三层分别数出来：站上图 / 原帖图 / 按番号铺的图。
+                let ms = MagnetLibrary.shared.items
+                let withSite = ms.filter { $0.imgN > 0 }.count
+                let withPoster = ms.filter { $0.fallback.lowercased().hasPrefix("http") }.count
+                let withCand = ms.filter { !$0.coverCandidates.isEmpty }.count
+                let withNum = ms.filter { !$0.num.isEmpty }.count
+                pageNote = "资料 \(ms.count) 帖 · 有封面候选 \(withCand)（站上 \(withSite) · 原帖 \(withPoster) · 有番号 \(withNum)）"
             case .xxxclub:
                 let club = XxxClub.shared
                 // 卡片数单独报：索引有 3563 条不等于墙上有 3563 张卡
@@ -364,7 +372,23 @@ final class NVSelfCheck: ObservableObject {
                     sampleLines.append("Sophia 去重键（条数×键）：\(top)")
                 }
             case .ltxLadaPack:
-                pageNote = "合集 \(list.count) 条"
+                // 4.437.4：这一区用户报了两次「新片压根没进区」。以前报告只写「合集 N 条」，
+                // 断在哪一层看不出来。这里分层数：
+                //   库里带合集标 = 标签/归区那一步对不对
+                //   位=1          = 位图表那一关对不对
+                //   表里没这行     = 预热还没轮到
+                let tagged = store.items.filter { $0.tags.contains(VideoItem.packTag) }
+                let snap = VideoItem.maskSnapshot()
+                let bit = VaultCategory.ltxLadaPack.bit
+                var inMask = 0, absent = 0
+                for it in tagged {
+                    if let m = snap[it.id] {
+                        if m & bit != 0 { inMask += 1 }
+                    } else { absent += 1 }
+                }
+                let from115 = store.items.filter { $0.source == "115" }.count
+                pageNote = "合集 \(list.count) 条（库里带合集标 \(tagged.count) · 位=1 \(inMask)"
+                    + " · 表里没这行 \(absent) · 主片单 \(store.items.count) · 115 源 \(from115)）"
             case .eutvbPack:
                 pageNote = "合集 \(list.count) 条"
             default:
