@@ -196,30 +196,41 @@ final class HLSRelay: @unchecked Sendable {
         return r
     }
 
+    /// 这一段是不是「拿到了」。
+    ///
+    /// 4.450：**以前只认 200，把 206 判成失败。**
+    /// 现场（用户那份真机诊断）：`中转自检：清单 OK · 子清单 OK · 首段失败 HTTP 206` ——
+    /// 可 206 是 Partial Content，正是带 `Range` 取分片时应有的响应，分片本身是好的。
+    /// 报告这么写，用户会以为「这条流断了」，然后去换解码、换片源，方向全错。
+    /// 现在 2xx 一律算通，并把真实状态码一起写出来（206 / 200 都看得见）。
+    private func got(_ code: Int, _ data: Data) -> Bool {
+        (200...299).contains(code) && !data.isEmpty
+    }
+
     private func selfCheck(local: URL) async -> String {
         guard local.host == "127.0.0.1" else { return "没走中转：内核拿到的是直连地址" }
         if local.path == "/f" {
             let (s0, d0) = await fetch(local, range: true)
-            guard s0 == 200, !d0.isEmpty else { return "原档直连取不到（HTTP \(s0)）" }
-            return "原档 OK \(max(d0.count / 1024, 1))KB"
+            guard got(s0, d0) else { return "原档直连取不到（HTTP \(s0)）" }
+            return "原档 OK \(max(d0.count / 1024, 1))KB（HTTP \(s0)）"
         }
         let (s1, d1) = await fetch(local)
-        guard s1 == 200 else { return "清单取不到（HTTP \(s1)）—— 中转没回包" }
+        guard got(s1, d1) else { return "清单取不到（HTTP \(s1)）—— 中转没回包" }
         let t1 = String(decoding: d1, as: UTF8.self)
         guard t1.contains("#EXTM3U") else { return "清单回了 \(d1.count) 字节，不是 m3u8" }
         guard let child = firstURI(in: t1) else { return "清单 OK，但里面没有分片地址" }
         if HLSRelay.wantsRelayFile(child) {
             let (s3, d3) = await fetch(child, range: true)
-            guard s3 == 200, !d3.isEmpty else { return "清单 OK · 首段失败 HTTP \(s3)" }
-            return "清单 OK · 首段 OK \(max(d3.count / 1024, 1))KB"
+            guard got(s3, d3) else { return "清单 OK · 首段失败 HTTP \(s3)" }
+            return "清单 OK · 首段 OK \(max(d3.count / 1024, 1))KB（HTTP \(s3)）"
         }
         let (s2, d2) = await fetch(child)
-        guard s2 == 200 else { return "清单 OK · 子清单 HTTP \(s2)" }
+        guard got(s2, d2) else { return "清单 OK · 子清单 HTTP \(s2)" }
         let t2 = String(decoding: d2, as: UTF8.self)
         guard let seg = firstURI(in: t2) else { return "清单 OK · 子清单里没分片" }
         let (s3, d3) = await fetch(seg, range: true)
-        guard s3 == 200, !d3.isEmpty else { return "清单 OK · 子清单 OK · 首段失败 HTTP \(s3)" }
-        return "清单 OK · 子清单 OK · 首段 OK \(max(d3.count / 1024, 1))KB"
+        guard got(s3, d3) else { return "清单 OK · 子清单 OK · 首段失败 HTTP \(s3)" }
+        return "清单 OK · 子清单 OK · 首段 OK \(max(d3.count / 1024, 1))KB（HTTP \(s3)）"
     }
 
     private func firstURI(in text: String) -> URL? {
