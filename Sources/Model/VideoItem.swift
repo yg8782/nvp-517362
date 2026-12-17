@@ -173,7 +173,7 @@ struct VideoItem: Identifiable, Hashable {
     /// `nvWarmDone` 会重算一次，那时全是查缓存，几十毫秒。
     var cachedIdentity: String? {
         let stamp = factsStamp
-        factsLock.lock(); defer { factsLock.unlock() }
+        Self.factsLock.lock(); defer { Self.factsLock.unlock() }
         if let hit = Self.factsCache[id], hit.stamp == stamp { return hit.facts.identity }
         return nil
     }
