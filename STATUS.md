@@ -4265,3 +4265,34 @@ Jasna「16998 · 16998」。**只有开屏停着的那一格是 0，切过去的
   · 专区条目合计 2814。自检报告里这一格已写明「判据=目录标签直判 开，位表只作参考」。
 - 真机待验：进 LTXDA 合集应看到全部合集片（不再是 7 部），新丢进文件夹的排最前；
   点「诊断这一区」时「列表」和「查表」应当一致。
+
+### 2026-12-17 · 磁力库跨端共享（设备抓到的当天新帖送回站上）
+
+**背景**：站上 `nv-magnets.json` 是机房 IP 抓的，色花堂对机房回 CF 挑战，抓一天停一天；
+真正抓得到当天新帖的只有设备（家宽 + 真浏览器）。可以前 `crawlToday()` 抓到后只并进**本机缓存**
+—— iPad 抓到的 PC / 安卓看不到，换设备、重装就没了。
+
+**这轮做的**
+1. 中转站（nv-ingest-k7m3 / PocketBase）新增集合 `mg_batches`：字段 `day/device/n/payload/key`，
+   读公开、写要钥匙（跟 `xc_batches` 同一把）。`pb_collections.json` 加定义 → 重新部署，
+   `[schema] 表结构导入 HTTP 204`、`DEPLOY_OK`。
+   实测：读 200 / 无钥匙写 400 / 带钥匙写 200。
+2. iPad 客户端新文件 `Sources/Net/MagnetIngest.swift`：`push()` 上传、`recent()` 拉最近 30 批、
+   失败落盘下次补送；`MagnetItem` 加 `jsonDict` 回写成跟站上同构的结构。
+   - `MagnetLibrary.crawlToday` 抓完就 push（头栏 crawlNote 带「已共享 N 条」）
+   - `reload` 拉到站上那份后，把中转站最近几批并进来（按 id 去重、按日期倒序）
+   - `start()` 先 `retryPending()`
+3. PC 端 `backend/sites.js`：`loadAll` 之后 `mergeMagShare()` 读 `mg_batches` 并入磁力库
+   （20 批、公开读，失败不影响片单）。
+4. 安卓端 `data/Library.java`：`pull mag.json` 之后 `mergeMagShare()` 并入缓存文件。
+5. 自检：`NVSelfCheck` 加 `magnetShareCheck`（条目回写往返 + 脏数据过滤），
+   报告多一个 `magnetShare` 字段。第一跑：`roundTrip=1 / clean=1`。
+
+- 版本：夜匣 4.439.0 / 497 · PC 1.3.37 · 安卓 1.22.1 / 24
+- 语法自检：133 文件 · 0 问题
+- 云端：Build 49965494362 成功；Sim Check 49965494293 首次失败
+  （jasna / ltx / cloud115 = 0、ltxLadaPack = 40，与 4.438 那次同一处模拟器时序），已重跑
+- 包：`output/NightVault_4.439.0_497.ipa`（480MB）· `NightVault-Setup-1.3.37.exe`（323MB）·
+  `NightVault_1.22.1_24.apk`（32MB）；三个包内都核到 `mg_batches`
+- 真机未验：iPad 上要贴过钥匙才会真上传（设置 → 站点配置 → 片墙·中转钥匙）；
+  没贴的话头栏会写「中转没送上去，先存本机，下次补送」
