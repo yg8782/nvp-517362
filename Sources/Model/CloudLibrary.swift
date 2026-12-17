@@ -2174,6 +2174,12 @@ final class CloudLibrary {
         var packListedFiles = 0
         var scannedPack = false
         var packShort = false
+        /// 这一轮各目录**真实列到**的 pickcode 全集（对账用）。
+        ///
+        /// 扫盘是先「把所有老条目塞进候选」再逐目录覆盖的，所以网盘里已经删掉/搬走的文件
+        /// 永远留在库里、标签也留着 —— 集合区就会出现「点开播报文件不存在(20018)」的死卡。
+        /// 只有「这一轮没出过错、目录也翻完了」时才敢拿它来对账。
+        var seenThisRound = Set<String>()
         // 周更落地目录（2026欧美TVB4K合集）的自查：这一轮读到多少条视频。
         // 欧美TVB 区少片时，先看这个数，分清是「没读到目录」还是「读到了但没过门槛」。
         var weeklyListedFiles = 0
@@ -2547,6 +2553,7 @@ final class CloudLibrary {
                 var freshHere = 0
                 var touched = 0
                 scannedNames.append(t.name)
+                for f in files { seenThisRound.insert(f.pickcode) }
                 // 这一轮扫的目录是不是「卡卡欧美中文字幕」那个文件夹：
                 // 是的话，里面所有片都归到那一格，不看片名也不逐条降级
                 let kakaFolder = CloudLibrary.isKakaSeries(t.name)
@@ -2954,13 +2961,35 @@ final class CloudLibrary {
         // 合集那一格的自查：目录里多少条视频、入库多少条、主屏多少张卡。
         // 三个数应该一样（这一格不合并）；不一样就说明有环节在吃条目。
         if scannedPack {
+            // 4.453：**目录对账。** 扫盘是「先把所有老条目塞进候选，再逐目录覆盖」——
+            // 网盘里删掉 / 搬走 / 重传过的文件，老条目会一直留在库里、标签也留着，
+            // 于是这一格出现「点开就报 20018 文件不存在」的死卡（用户报：JUR-165
+            // 文件夹里明明有，进区点开却说被删）。
+            // 只在「这一轮没出错、目录也翻完了」时才清：目录没翻完 / 中途报错的时候
+            // 拿它当依据，会把整格都误判成「网盘里没了」。
+            var droppedPack = 0
+            if !packShort, !hadFailure, !aborted {
+                let gone = nodes.filter {
+                    $0.cat == CloudLibrary.packCat
+                        && CloudLibrary.isLtxLadaPack($0.folder)     // 只动「自称来自这个合集」的条目
+                        && !seenThisRound.contains($0.id)            // 这一轮目录里确实没有它
+                }
+                if !gone.isEmpty {
+                    let goneIDs = Set(gone.map(\.id))
+                    nodes.removeAll { goneIDs.contains($0.id) }
+                    droppedPack = gone.count
+                    NVTrace.note("合集对账 · 清掉 \(droppedPack) 条网盘里已不在的条目（否则点开会报文件不存在）")
+                }
+            }
             let before = collected.values.filter { $0.cat == CloudLibrary.packCat }.count
             let after = nodes.filter { $0.cat == CloudLibrary.packCat }.count
             let multi = nodes.filter { $0.cat == CloudLibrary.packCat && !($0.alts ?? []).isEmpty }.count
             let note = "合集目录列出 \(packListedFiles) 条视频 · 入库 \(before) 条 · 片库 \(after) 部"
                 + (multi > 0 ? "（其中 \(multi) 部含多版本）" : "")
                 + (packShort ? " · 子文件夹太多，目录预算用完了，下一轮接着翻" : "")
+                + (droppedPack > 0 ? " · 清掉 \(droppedPack) 条网盘里已不在的（点开会报文件不存在的那批）" : "")
             UserDefaults.standard.set(note, forKey: CloudLibrary.packNoteKey)
+            if droppedPack > 0 { save() }
         } else if nodes.contains(where: { $0.cat == CloudLibrary.packCat }) {
             let note: String
             if rootFolders == nil {

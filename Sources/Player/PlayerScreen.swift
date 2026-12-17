@@ -1579,6 +1579,8 @@ struct PlayerScreen: View {
     /// 用户对着黑屏看了几十秒，最后只得到「试过 3 次 · 最近一次没起画面」。
     /// 现在一旦看到 20018 就当场判死，不再白试，并直接把话说明白。
     @State private var web115FileGone = false
+    /// 这条文件 20018 之后自动换过几份（最多两份，别在死链上无限循环）。
+    @State private var web115SwapCount = 0
     /// 这一部在内核播里试过几次。以前失败一次就永久封死，
     /// 于是「点多少次重试都是同一屏」——现在给足次数，每次重开都换一条时间戳重拉。
     @State private var web115Attempts = 0
@@ -1869,6 +1871,10 @@ struct PlayerScreen: View {
         web115Alt = ""            // 别的区不预置原档，免得把上一部片留下的地址带过来
         engine.state.failed = nil
         web115Failed = false
+        // 4.453：「换一份播」的计数和 20018 的旗子按这一部算，开新的一部要清掉，
+        // 否则上一部换过两次会让这一部一进场就放弃。
+        web115FileGone = false
+        web115SwapCount = 0
         // 有没有登录态都开：没有就按游客身份开这一页（一个 115 登录 cookie 都不灌），
         // 让 115 自己决定放不放——公开的那批直接就能播。
         web115Guest = !Cloud115.shared.isLoggedIn
@@ -1966,6 +1972,39 @@ struct PlayerScreen: View {
     /// 115 浏览器播自己在那页里播挂了（清单取不到 / 分片断 / 二十秒没画面）。
     /// 这一级就算走完了，按你的规矩往下走：把这一部交给 missav 网站，
     /// 由它自己的播放器接手，不再弹「去 115 App 里搜」让人自己折腾。
+    /// 这条文件在网盘里已经没了（20018）时，换同番号里另一份的 pickcode 接着播。
+    ///
+    /// 为什么会有「文件没了但文件夹里明明有」：115 里同一部片常常存过好几份
+    /// （4K / 1080 / 中字 / 重传），片库把每一条都留成一张卡；用户点中的那条
+    /// pickcode 对应的文件已经被删或重传过，而另一条还在。以前只让他自己去找，
+    /// 现在直接接过去播。最多换两份，避免在一串死链上来回跳。
+    private func autoswapFileGonePick() -> String? {
+        guard web115SwapCount < 2 else { return nil }
+        let want = JavCode.matchKey(item.code)
+        guard !want.isEmpty else { return nil }
+        let cur = web115Pick.isEmpty ? item.id : web115Pick
+        var seen: Set<String> = [cur]
+        var picks: [String] = []
+        // 先按「4K 优先、体积大的优先」排一遍：同一部片存了几份时，先试最好的那份。
+        let same = CloudLibrary.shared.nodes
+            .filter { JavCode.matchKey($0.code) == want }
+            .sorted { a, b in
+                let a4 = a.h >= 2000 || a.res.uppercased().contains("4K")
+                let b4 = b.h >= 2000 || b.res.uppercased().contains("4K")
+                if a4 != b4 { return a4 }
+                return a.size > b.size
+            }
+        for n in same {
+            if n.id != cur, seen.insert(n.id).inserted { picks.append(n.id) }
+            for a in (n.alts ?? []) where a.id != cur {
+                if seen.insert(a.id).inserted { picks.append(a.id) }
+            }
+        }
+        guard let pick = picks.first else { return nil }
+        web115SwapCount += 1
+        return pick
+    }
+
     private func handle115WebFail(_ reason: String) {
         guard show115Web, !web115Failed else { return }
         web115Failed = true
@@ -1976,6 +2015,30 @@ struct PlayerScreen: View {
         // 115 已经明说「文件不存在」（20018）：换地址、加时间戳、再试三次都是同一条死路，
         // 直接停手，把结论说清楚（下面 failureCard / liveError 会带上人话）。
         if web115FileGone {
+            // 4.453：**先自己换一份，别让用户去一张张翻。**
+            // 用户报的正是这个：文件夹里明明有这部（JUR-165），进区点开却说「文件不存在」。
+            // 原因是库里同一番号有好几条、点中的这条 pickcode 对应的文件已经在网盘里被删/重传过。
+            // 以前只提示「库里同番号还有 N 份，点那一份播」，等于把活丢回给用户。
+            // 现在直接把画面接到另一份上接着播，换过两份还没有才收手。
+            if let alt = autoswapFileGonePick() {
+                web115Pick = alt
+                pending115Pick = alt
+                web115FileGone = false
+                web115Failed = false
+                web115Attempts = 0
+                web115ReloadToken += 1
+                web115DiagNote = ""
+                web115DiagLog.removeAll()
+                web115PageState = ""
+                web115ReadyState = 0
+                web115VideoWidth = 0
+                engine.state.failed = nil
+                liveError = nil
+                show115Web = true
+                chainDone = true
+                flash("这条文件在网盘里没了，已自动换成同番号的另一份接着播")
+                return
+            }
             web115Failed = true
             show115Web = false
             chainDone = false
@@ -1983,10 +2046,13 @@ struct PlayerScreen: View {
             let others = store.items.filter {
                 $0.id != item.id && !$0.code.isEmpty && JavCode.matchKey($0.code) == JavCode.matchKey(item.code)
             }.count
+            // 4.453：走到这儿说明「换一份」已经换过了 —— 同番号那几份也都指向网盘里没有的文件。
             liveError = "115 说这条文件已经不在了（code 20018）—— 可能被移走 / 删除，或者换了账号。"
-                + (others > 0
-                   ? "库里同番号还有 \(others) 份，点那一份播。"
-                   : "这一部在网盘里得重新上传或转存一次。")
+                + (web115SwapCount > 0
+                   ? "同番号另外 \(web115SwapCount) 份也试过了，一样不在网盘里。"
+                   : (others > 0
+                      ? "库里同番号还有 \(others) 份，我试着换过去没成，点那一份再试一次。"
+                      : "这一部在网盘里得重新上传或转存一次。"))
             flash("115 那头没有这个文件了（20018），别在这个坑里来回试")
             return
         }
