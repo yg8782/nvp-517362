@@ -529,12 +529,20 @@ final class CloudLibrary {
         }
         if fixed + added > 0 { saveMounts() }
         CloudLibrary.lastFolderMapAt = Date()
-        CloudLibrary.folderMapLog =
-            "\(reason.isEmpty ? "" : reason + " · ")"
-            + "认出 \(recognized.count) 个目录 · 新挂 \(added) · 更正 \(fixed)"
-            + (recognized.isEmpty ? "" : "：「" + recognized.joined(separator: "」「") + "」")
-            + (unknown.isEmpty ? "" : " · 认不出、没挂的 \(unknown.count) 个：「"
-                + unknown.joined(separator: "」「") + "」")
+        // 拼字符串也拆成几段：一整条长表达式编译器会 type-check 超时（4.443.0 就栽在这）。
+        var log = reason.isEmpty ? "" : (reason + " · ")
+        log += "认出 \(recognized.count) 个目录 · 新挂 \(added) · 更正 \(fixed)"
+        if !recognized.isEmpty {
+            log += "：「"
+            log += recognized.joined(separator: "」「")
+            log += "」"
+        }
+        if !unknown.isEmpty {
+            log += " · 认不出、没挂的 \(unknown.count) 个：「"
+            log += unknown.joined(separator: "」「")
+            log += "」"
+        }
+        CloudLibrary.folderMapLog = log
         NVTrace.note("folder-map · \(CloudLibrary.folderMapLog)")
         return recognized.count
     }
