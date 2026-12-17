@@ -310,6 +310,18 @@ struct RootView: View {
             } else {
                 store.stopMissAVWatch()
             }
+            // 目录镜像区（LTXDA 合集 / 卡卡中字 / 欧美TVB 中文合集）：进区就顺手补一遍
+            // 网盘里那个文件夹。用户往文件夹里丢一片，最迟打开这一区就该看见 ——
+            // 不再等冷启动那 20 秒、也不再指望全盘扫这一轮能轮到这个目录。
+            if cat.isFolderMirror, store.section == .home, !localOnly.enabled {
+                Task { @MainActor in
+                    let added = await CloudLibrary.shared.syncMirrorZone(cat)
+                    if added > 0 {
+                        await store.reload()
+                        ToastHub.shared.show("「\(cat.title)」从网盘补了 \(added) 部新片")
+                    }
+                }
+            }
         }
         .onChange(of: scenePhase) { phase in
             switch phase {

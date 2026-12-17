@@ -297,6 +297,17 @@ final class NVSelfCheck: ObservableObject {
             #if targetEnvironment(simulator)
             store.nvInjectSampleLibrary()
             #endif
+            // 主片单被后台重建刷空的那一下：先等它回来再开量。
+            // 以前不等，量到的就是「这一区 0 条」—— 报告连着几轮红在 jasna / ltx / 115 库，
+            // 看着像归区坏了，其实是秒表按在了片单为空的时刻。
+            var readyTicks = 0
+            while store.items.isEmpty, readyTicks < 12 {
+                #if targetEnvironment(simulator)
+                store.nvInjectSampleLibrary()
+                #endif
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                readyTicks += 1
+            }
             NVPerf.reset()
             // 卡顿探针记下来的这一刻在哪个区：报告里「2845ms@4.6s」这种
             // 光看秒数根本不知道是谁按住的，带上区名才有用。
@@ -1007,6 +1018,18 @@ final class NVStallWatcher {
 
 
 #if targetEnvironment(simulator)
+/// 自检样本的「最后一次非空快照」。
+///
+/// 为什么要留这一份：模拟器里没有 115 登录，主片单是灌进去的样本；后台有一次重建
+/// 会把片单落地成 0 条，于是自检切到某个区时读到 0 部 — 报告就成了「jasna/ltx/115 库 0 条」，
+/// 连着几轮都是这个红字，跟归区逻辑一点关系都没有。现在灌的时候顺手存一份，
+/// 主片单被刷空时用这份补回去，自检量的才是真的界面。
+enum NVSampleCache {
+    static var items: [VideoItem] = []
+}
+#endif
+
+#if targetEnvironment(simulator)
 extension AppStore {
     /// 只给模拟器自检用：把包里那份真实 115 片单灌进 115 库，再走**真实**那条
     /// 「扫盘 → 打标 → 归类 → 去重」的路建成主片单。
@@ -1018,8 +1041,14 @@ extension AppStore {
         // 收成空，就会把片单落成 0 条（371 报告里「总 0」就是这么来的）。
         // 这里按「源」和「结果」各查一遍，缺哪个补哪个。
         if CloudLibrary.shared.nodes.isEmpty { CloudLibrary.shared.nvSeedFromBundle() }
+        let src = CloudLibrary.shared.videoItems
+        if !src.isEmpty { NVSampleCache.items = src }
         guard items.isEmpty else { return }
-        items = CloudLibrary.shared.videoItems
+        // 片单被后台重建刷空的那一刻，`videoItems` 也是空的 —— 这时用上一份非空快照补回去，
+        // 别把「0 条」当成真实结果灌进来（那正是自检里那几个 0 的来源）。
+        let use = src.isEmpty ? NVSampleCache.items : src
+        guard !use.isEmpty else { return }
+        items = use
         NVTrace.mark("selfcheck-sample", "灌了 \(items.count) 条")
 
         // 真机上这份「认厂牌 / 判 4K / 算去重键」的重活是在 mergeAll（后台）预热的，

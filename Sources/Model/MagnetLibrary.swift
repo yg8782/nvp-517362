@@ -405,6 +405,113 @@ final class MagnetLibrary: ObservableObject {
         return f.string(from: Date())
     }
 
+    // MARK: - 补空档（站上那份停住的那些天）
+
+    private static let backfillKey = "nv.magnet.backfill.day"
+
+    /// 把「站上那份片单停住的那天」到「今天」之间缺的每一天都补上来。
+    ///
+    /// 站上 `nv-magnets.json` 是机房 IP 抓的，那家论坛对机房回挑战，抓一天停一天，
+    /// 所以它停在哪天就停在哪天 —— 用户看到的就是「磁力库最新还是 12-07，后面十天全空」。
+    /// 设备是家宽 + 真浏览器，翻页、进帖都过得去，所以缺的那几天由设备自己补：
+    /// 翻版块列表 → 挑出比已知最新那天更新的帖 → 逐帖取磁力 → 并进片单
+    /// （配置了中转钥匙的话还会送回中转站，PC / 安卓也能看到同一份）。
+    ///
+    /// 每次最多补 40 帖，补不完下次进来接着补 —— 不占着屏幕空转，也不把论坛点狠了。
+    /// - Returns: 这一趟补进来的条数
+    @discardableResult
+    func backfillGap(force: Bool = false) async -> Int {
+        guard autoDaily || force, !crawling else { return 0 }
+        let today = Self.todayString()
+        let floor = UserDefaults.standard.string(forKey: Self.backfillKey) ?? latestDay
+        if floor >= today { return 0 }
+        let hostRaw = SiteConfig.base("magforum.host")
+        guard let base = URL(string: hostRaw) else { return 0 }
+
+        crawling = true
+        defer { crawling = false }
+        crawlNote = "正在补 \(floor) 之后的新帖…"
+        NVTrace.step("磁力库·补空档 \(floor)→\(today)")
+
+        // ① 翻版块前几页，凑够「比 floor 新」的那批帖
+        var picked: [(tid: String, title: String, day: String)] = []
+        var reachedFloor = false
+        for page in 1...6 {
+            guard let listURL = URL(string: "forum.php?mod=forumdisplay&fid=103&orderby=dateline&page=\(page)",
+                                    relativeTo: base)?.absoluteURL else { break }
+            let rows = await MagnetCrawler().forumThreads(url: listURL, budget: 70)
+            if rows.isEmpty { break }
+            var anyNew = false
+            for r in rows {
+                let d = Self.normalizedDay(r.day)
+                if d <= floor { reachedFloor = true; continue }
+                anyNew = true
+                if !picked.contains(where: { $0.tid == r.tid }) { picked.append(r) }
+            }
+            if reachedFloor { break }
+            if picked.count >= 60 { break }
+            if !anyNew { break }   // 这页全是已知的，再翻也是旧的
+        }
+
+        guard !picked.isEmpty else {
+            // 版块上确实没有比 floor 更新的帖了：记下这一天，下次不用再翻
+            if reachedFloor { UserDefaults.standard.set(today, forKey: Self.backfillKey) }
+            crawlNote = "版块上没有比 \(floor) 更新的帖子（可能还没发）"
+            NVTrace.step("")
+            return 0
+        }
+
+        // ② 逐帖取磁力（一次最多 40 帖，剩下的下次接着来）
+        var seen = Set(items.map { $0.shortHash })
+        var fresh: [MagnetItem] = []
+        for t in picked.prefix(40) {
+            let crawler = MagnetCrawler()
+            guard let post = await crawler.forumPost(tid: t.tid, base: base, budget: 55) else { continue }
+            let day = Self.normalizedDay(t.day)
+            let title = t.title.isEmpty ? post.title : t.title
+            let code = JavCode.matchKey(title)
+            let dict: [String: Any] = [
+                "id": t.tid,
+                "num": code,
+                "name": title,
+                "display": title,
+                "studio": MagnetParse.studio(title),
+                "actress": "",
+                "size": "", "mb": 0,
+                "magnet": post.magnet,
+                "date": "\(day) 00:00:00", "day": day,
+                "region": code.isEmpty ? "west" : "jp",
+                "fallback": post.images.first ?? "",
+                "imgN": 0,
+                "url": ""
+            ]
+            guard let mi = MagnetItem(json: dict) else { continue }
+            if seen.contains(mi.shortHash) { continue }
+            seen.insert(mi.shortHash)
+            fresh.append(mi)
+        }
+
+        guard !fresh.isEmpty else {
+            crawlNote = "这批帖子都没取到磁力（\(picked.count) 帖）"
+            NVTrace.step("")
+            return 0
+        }
+        fresh.sort { $0.date > $1.date }
+        apply(fresh + items)
+        // 补完这一批才算把这一段走通；没补完就把 floor 往前推一点，下次接着补
+        let newFloor = fresh.map(\.day).min() ?? floor
+        if reachedFloor || fresh.count >= picked.count {
+            UserDefaults.standard.set(today, forKey: Self.backfillKey)
+        } else if newFloor > floor {
+            UserDefaults.standard.set(newFloor, forKey: Self.backfillKey)
+        }
+        let shared = await MagnetIngest.push(fresh, day: today)
+        crawlNote = "补上 \(fresh.count) 帖（\(fresh.last?.day ?? "")～\(fresh.first?.day ?? "")）· 最新 \(latestDay)"
+            + (shared.isEmpty ? "" : " · \(shared)")
+        NVTrace.step("磁力库·补空档 +\(fresh.count)")
+        return fresh.count
+    }
+
     private var cacheFilePath: URL? {
         guard let dir = FileManager.default.urls(for: .cachesDirectory,
                                                  in: .userDomainMask).first else { return nil }
@@ -428,6 +535,9 @@ final class MagnetLibrary: ObservableObject {
         // 进来这一页时也补一趟：用户点进磁力库就是想看今天的新片，
         // 而站上那份是机房抓的、抓不动这家站。当天已经抓过就直接跳过。
         await crawlToday()
+        // 站上那份停在哪天，就把那天到今天之间缺的补上来（设备自己翻版块）。
+        // 以前只补「今天」这一帖一批，中间空掉的十天永远补不上。
+        if latestDay < Self.todayString() { await backfillGap() }
         NVTrace.step("")
     }
 

@@ -1536,6 +1536,185 @@ final class CloudLibrary {
         return true
     }
 
+    // MARK: - 单目录补扫（进「目录镜像」专区时自愈）
+
+    /// 正在补扫某一个目录（同一时间只跑一个，别把 115 打得太狠）
+    private var scanningOne = false
+    /// 每个专区上一次补扫的时刻（避免反复进区反复列目录）
+    private static var mirrorSyncAt: [String: Date] = [:]
+
+    /// 目录镜像区 → 网盘里那个目录现在叫什么（从根目录 / 挂载里按名字判）。
+    private func mirrorFolderName(for category: VaultCategory) async -> String? {
+        var names: [String] = mounts.map(\.name)
+        if let root = try? await Cloud115.shared.listFolder(cid: "0") {
+            names += root.folders.map(\.name)
+        }
+        for n in names {
+            switch category {
+            case .ltxLadaPack where CloudLibrary.isLtxLadaPack(n): return n
+            case .kakaSub where CloudLibrary.isKakaSeries(n): return n
+            case .eutvbPack where CloudLibrary.isEutvbPack(n): return n
+            default: continue
+            }
+        }
+        // 根目录没列出来（或被挡）时，退回库里记着的那个目录名
+        let cat: String
+        switch category {
+        case .ltxLadaPack: cat = CloudLibrary.packCat
+        case .kakaSub: cat = CloudLibrary.kakaCat
+        case .eutvbPack: cat = CloudLibrary.eutvbPackCat
+        default: return nil
+        }
+        return nodes.first(where: { $0.cat == cat && !$0.folder.isEmpty })?.folder
+    }
+
+    /// 只在**那一个**目录里补新片，扫完立刻落盘。
+    ///
+    /// 为什么需要：LTXDA 合集 / 卡卡中字 / 欧美TVB 中文合集这三区是网盘里那个文件夹的镜像，
+    /// 用户往文件夹里丢一部新片，他要的是「打开这一区就看见」。可全盘扫一遍要几十次 115 请求、
+    /// 冷启动还得先等 20 秒，中途被批活闸一掐这一轮就白扫了 —— 用户连着报了几次
+    /// 「新加入的片子压根都没进这个区」都是卡在这条链上。这里只列那一个目录（1～3 次请求），
+    /// 进区就补，几秒见效。
+    ///
+    /// - Parameters:
+    ///   - category: 目录镜像区
+    ///   - minGap: 同一个区两次补扫之间至少隔多少秒（默认 180，防手滑来回切区）
+    /// - Returns: 新加进来的条数
+    @discardableResult
+    func syncMirrorZone(_ category: VaultCategory, minGap: Double = 180) async -> Int {
+        guard category.isFolderMirror, Cloud115.shared.isLoggedIn, !scanningOne else { return 0 }
+        let key = category.rawValue
+        if let t = CloudLibrary.mirrorSyncAt[key],
+           Date().timeIntervalSince(t) < minGap { return 0 }
+        guard let folderName = await mirrorFolderName(for: category) else {
+            NVTrace.note("scan-one · 没找到「\(category.title)」对应的网盘目录")
+            return 0
+        }
+        CloudLibrary.mirrorSyncAt[key] = Date()
+        return await scanOneFolder(named: folderName)
+    }
+
+    /// 只扫一个目录（名字已知）：把里面新丢进去的片子并进库，老条目的归区跟着目录纠正。
+    @discardableResult
+    func scanOneFolder(named name: String) async -> Int {
+        let folderName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !folderName.isEmpty, Cloud115.shared.isLoggedIn, !scanningOne else { return 0 }
+        scanningOne = true
+        defer { scanningOne = false }
+
+        // 目录 cid：先看挂载表，再列一次根目录，最后按名字搜一次
+        var cid = mounts.first(where: { $0.name == folderName })?.cid ?? ""
+        if cid.isEmpty, let root = try? await Cloud115.shared.listFolder(cid: "0") {
+            cid = root.folders.first(where: { $0.name == folderName })?.pickcode ?? ""
+        }
+        if cid.isEmpty,
+           let hits = try? await Cloud115.shared.searchFolders(keyword: folderName, limit: 20) {
+            cid = hits.first(where: { $0.name == folderName })?.pickcode ?? ""
+        }
+        guard !cid.isEmpty else {
+            NVTrace.note("scan-one · 115 里没找到目录「\(folderName)」")
+            return 0
+        }
+
+        let packFolder = CloudLibrary.isLtxLadaPack(folderName)
+        let kakaFolder = CloudLibrary.isKakaSeries(folderName)
+        let eutvbFolder = CloudLibrary.isEutvbPack(folderName)
+        let depth = (packFolder || kakaFolder || eutvbFolder) ? 3 : 1
+        let files: [(CloudFile, String)]
+        do {
+            files = try await walk(cid: cid, depth: depth, label: folderName)
+        } catch {
+            NVTrace.note("scan-one · 「\(folderName)」这次列不出来：\(error.localizedDescription)")
+            return 0
+        }
+        guard !files.isEmpty else { return 0 }
+
+        // 先摊成字典（同一个 id 只留一条，别用 uniqueKeysWithValues —— 重号会直接崩）
+        var collected: [String: Node] = [:]
+        collected.reserveCapacity(nodes.count + files.count)
+        for n in nodes where collected[n.id] == nil { collected[n.id] = n }
+
+        let plan = CloudLibrary.plan(for: folderName)
+        let fileNames = files.map { $0.0.name }
+        let rows = await Task.detached(priority: .utility) {
+            fileNames.map { CloudLibrary.parseRow($0) }
+        }.value
+
+        var added = 0
+        var touched = 0
+        var fileTick = 0
+        for (i, pair) in files.enumerated() {
+            let file = pair.0
+            let subFolder = pair.1
+            let parsed = i < rows.count ? rows[i] : CloudLibrary.parseRow(file.name)
+            fileTick += 1
+            if fileTick % 120 == 0 { await Task.yield() }
+
+            let folderLabel = (packFolder || kakaFolder || eutvbFolder)
+                ? folderName
+                : (subFolder.isEmpty ? folderName : subFolder)
+            var src = packFolder
+                ? CloudLibrary.packItemSrc(fileName: file.name, folder: subFolder)
+                : (plan?.src ?? "")
+            if src.isEmpty { src = "日本无码" }
+            let zone = packFolder ? CloudLibrary.packCat
+                : (kakaFolder ? CloudLibrary.kakaCat
+                    : (eutvbFolder ? CloudLibrary.eutvbPackCat : (plan?.cat ?? "115·无码破解")))
+
+            if var old = collected[file.pickcode] {
+                var changed = false
+                if old.cat != zone, (packFolder || kakaFolder || eutvbFolder) {
+                    old.cat = zone
+                    changed = true
+                }
+                if (packFolder || kakaFolder || eutvbFolder), old.folder != folderLabel {
+                    old.folder = folderLabel
+                    changed = true
+                }
+                if packFolder, old.src != src {
+                    old.src = src
+                    changed = true
+                }
+                if (old.addedAt ?? 0) == 0, file.addedAt > 0 {
+                    old.addedAt = file.addedAt
+                    changed = true
+                }
+                if !file.folderID.isEmpty, old.cid != file.folderID {
+                    old.cid = file.folderID
+                    changed = true
+                }
+                if changed {
+                    collected[file.pickcode] = old
+                    touched += 1
+                }
+                continue
+            }
+            collected[file.pickcode] = Node(id: file.pickcode,
+                                            title: parsed.title,
+                                            code: parsed.code,
+                                            cat: zone,
+                                            res: parsed.res,
+                                            size: file.size,
+                                            date: "",
+                                            folder: folderLabel,
+                                            h: 0,
+                                            src: src,
+                                            cid: file.folderID.isEmpty ? cid : file.folderID,
+                                            addedAt: file.addedAt > 0 ? file.addedAt : nil)
+            added += 1
+        }
+
+        if added > 0 || touched > 0 {
+            nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+            save()
+            NVTrace.note("scan-one · 「\(folderName)」新增 \(added) 部 · 纠正 \(touched) 条 · "
+                         + "库里这一目录现在 \(collected.values.filter { $0.folder == folderName }.count) 条")
+        } else {
+            NVTrace.note("scan-one · 「\(folderName)」没有新片（列到 \(files.count) 条）")
+        }
+        return added
+    }
+
     // MARK: - 扫描
 
     /// 扫一遍：只扫你挂载的目录（没设挂载就按常见目录名自动认），补新片。
