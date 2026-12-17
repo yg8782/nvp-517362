@@ -646,12 +646,16 @@ struct RootView: View {
         // 不然列表和查表差几条（去重并掉的）就一律被写成「筛选没按位表取数」。
         let stages = store.lastListStages
         let cloudCount: Int? = (cat == .cloud115) ? CloudLibrary.shared.count : nil
+        // 4.446：列表头三条交给报告 —— LTXDA 合集那行「排序实况」要写头一条的
+        // firstSeen / addedAt，才能一眼看出新片有没有排到最前。
+        let listHead = Array(store.visibleList.prefix(3))
         Task { @MainActor in
             await Task.yield()
             let txt = await ZoneDiag.report(category: cat, items: items,
                                             favorites: favs, shown: shown,
                                             listCount: listCount,
-                                            stages: stages, cloudCount: cloudCount)
+                                            stages: stages, cloudCount: cloudCount,
+                                            listHead: listHead)
             zoneDiagText = txt
             zoneDiagBusy = false
             zoneDiagShown = true

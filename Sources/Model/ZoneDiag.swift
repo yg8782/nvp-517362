@@ -21,7 +21,9 @@ enum ZoneDiag {
     /// v4：加了「列表口径」一行（查表 → 隐藏 → 搜索 → 画质/厂牌 → 去重 → 列表），
     ///     列表和查表差几条先说清是哪一步掉的，只有真对不上才报「对不上」；
     ///     115 库那行带上片库总数；随包缺的番号后面带片名。
-    static let reportSchema = 5
+    /// v6：目录镜像区（LTXDA 合集）多一行「排序实况」—— 按什么排的、头一条的
+    ///     firstSeen / addedAt 各是多少，免得「新片进没进、排没排到最前」还得靠猜。
+    static let reportSchema = 6
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -45,7 +47,8 @@ enum ZoneDiag {
                        shown: Int,
                        listCount: Int,
                        stages: ListStageStats? = nil,
-                       cloudCount: Int? = nil) async -> String {
+                       cloudCount: Int? = nil,
+                       listHead: [VideoItem] = []) async -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let verBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         #if canImport(UIKit)
@@ -92,7 +95,7 @@ enum ZoneDiag {
                   listCount: listCount, removedIDs: removedIDs,
                   version: version, build: verBuild, device: device, weeklyNote: weekly,
                   cachedCovers: cachedCovers, wallCovers: wallCovers,
-                  stages: stages, cloudCount: cloudCount)
+                  stages: stages, cloudCount: cloudCount, listHead: listHead)
         }.value
     }
 
@@ -112,7 +115,8 @@ enum ZoneDiag {
                        cachedCovers: Set<String>,
                        wallCovers: Set<String>,
                        stages: ListStageStats? = nil,
-                       cloudCount: Int? = nil) -> String {
+                       cloudCount: Int? = nil,
+                       listHead: [VideoItem] = []) -> String {
         var out: [String] = []
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
@@ -298,6 +302,27 @@ enum ZoneDiag {
                        + " → 画质/厂牌 -\(qualAway)"
                        + (st.qualityRaw == "all" ? "" : "（\(st.qualityRaw)）")
                        + " → 去重 -\(dedupeAway) → 列表 \(st.final)")
+        }
+        // 4.446：「LTXDA 合集」新片到底排没排到最前，光看「前 40 条」还得猜是哪条新、
+        // 凭什么算新。这里把排序键直接摆出来：按「本机首次扫到时间」排，
+        // 有多少条有这个时间、头一条的两个时间各是多少。
+        if category == .ltxLadaPack {
+            let withSeen = items.filter { $0.firstSeen > 0 }.count
+            let ts: (Int) -> String = { v in
+                guard v > 0 else { return "—" }
+                let f = DateFormatter()
+                f.dateFormat = "MM-dd HH:mm"
+                f.locale = Locale(identifier: "zh_CN")
+                return f.string(from: Date(timeIntervalSince1970: TimeInterval(v)))
+            }
+            out.append("排序实况：按「本机首次扫到时间」新→旧（有 firstSeen \(withSeen)/\(items.count) 条，"
+                       + "其余用 115 给的加入时间兜底）")
+            if let head = listHead.first {
+                out.append("  列表头一条「\(String(head.title.prefix(30)))」 firstSeen=\(ts(head.firstSeen))"
+                           + " addedAt=\(ts(head.addedAt))")
+            } else {
+                out.append("  列表头一条：空（这一页还没铺出卡）")
+            }
         }
         // 三个数不一样，就是三种不同的病，别让人再去猜：
         //   列表 ≠ 查表 → 先看是去重 / 隐藏 / 搜索 / 画质正常筛掉的，还是真没按位表取数

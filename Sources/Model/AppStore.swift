@@ -2594,6 +2594,16 @@ final class AppStore: ObservableObject {
         return out
     }
 
+    /// 自检专用：把一组条目过一遍「LTXDA 那一套」——先按加入时间排，再做身份去重。
+    ///
+    /// 为什么留这个口子：4.445 那版改的两件事（新片排最前 / 去重时把时间并到留下的卡上）
+    /// 只有真机上才有数据可看，而用户装的包里得先有个数说「这条现在是对的」。
+    /// 自检拿合成样本走一遍真代码，报告的 `ltxdaOrder` 里直接写结论。
+    func selfCheckOrderThenDedupe(_ list: [VideoItem]) -> (ordered: [VideoItem], deduped: [VideoItem]) {
+        let ordered = Self.sortedByAdded(list)
+        return (ordered, dedupeByIdentity(ordered))
+    }
+
     /// 冷启动用的便宜去重钥匙：只用现成字段，不做任何解析。
     private static func cheapDedupeKey(_ it: VideoItem) -> String {
         let c = it.code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2705,7 +2715,7 @@ final class AppStore: ObservableObject {
     /// 4.436：时间从 115 的列表接口来（`upt` / `pt` / `t`，见 `Cloud115.joinTime`），
     /// 扫盘时记在 `Node.addedAt` 上、随条目带进 `VideoItem.addedAt`。
     /// 没这个时间的老条目（0）沉到最后，再按片名兜底，保证每次打开顺序都一样。
-    private static func sortedByAdded(_ list: [VideoItem]) -> [VideoItem] {
+    nonisolated static func sortedByAdded(_ list: [VideoItem]) -> [VideoItem] {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·排序·加入时间")
         var idx = Array(0..<list.count)

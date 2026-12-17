@@ -771,6 +771,12 @@ final class NVSelfCheck: ObservableObject {
         out += "  条目回写再解回来一致 \(mgShare["roundTrip"] as? Int ?? 0)/1"
             + " · 脏数据挡住 \(mgShare["clean"] as? Int ?? 0)/1\n"
 
+        // 4.446：LTXDA 合集排序 / 去重（新片排最前 · 合并后时间不丢）
+        let ltxOrder = Self.ltxdaOrderCheck(store)
+        out += "\n【LTXDA 排序与去重】\n"
+        out += "  新片排最前 \(ltxOrder["top"] as? Int ?? 0)/1"
+            + " · 去重后时间保留 \(ltxOrder["merged"] as? Int ?? 0)/1\n"
+
         let report: [String: Any] = [
             "version": Self.versionText,
             "device": UIDevice.current.model,
@@ -796,6 +802,7 @@ final class NVSelfCheck: ObservableObject {
                        "kinds": Dictionary(uniqueKeysWithValues: img.kinds.map { ($0.0, $0.1) })],
             "frames": CloudFrameQueue.shared.statsLine,
             "magnetShare": mgShare,
+            "ltxdaOrder": ltxOrder,
             "text": out
         ]
         Self.writeJSON(report)
@@ -841,6 +848,36 @@ final class NVSelfCheck: ObservableObject {
         var clean = 0
         if let bad = MagnetItem(json: d), !MagnetIngest.isClean(bad) { clean = 1 }
         return ["roundTrip": round, "clean": clean]
+    }
+
+    /// 4.446：LTXDA 合集「新片排最前 + 去重不吞时间」这两条的本机断言。
+    ///
+    /// 用户连着几版报的还是「新加入的片子压根没进来」，4.445 改的是排序用的字段
+    /// （115 给的 `upt` 是原上传时间，合集里大半是转存来的旧时间戳）和去重合并时的时间。
+    /// 这两条只有真机数据能看，所以这里拿合成样本走同一段生产代码：
+    ///   ① 一条 115 时间是 2020 年、但本机这次才第一次扫到的片，必须排到最前；
+    ///   ② 同番号一条老卡 + 一条今天丢进来的，并成一张卡后时间要是今天那个。
+    private static func ltxdaOrderCheck(_ store: AppStore) -> [String: Any] {
+        let now = Int(Date().timeIntervalSince1970)
+        let old = 1_600_000_000
+        func make(_ id: String, _ code: String, _ title: String,
+                  added: Int, seen: Int) -> VideoItem? {
+            VideoItem(json: ["id": id, "title": title, "fname": title + ".mp4",
+                             "code": code, "added": added, "seen": seen])
+        }
+        var top = 0
+        if let stale = make("sc-old", "AAA-001", "AAA-001", added: old, seen: 0),
+           let fresh = make("sc-new", "BBB-002", "BBB-002", added: old + 86400, seen: now) {
+            let ordered = store.selfCheckOrderThenDedupe([stale, fresh]).ordered
+            if ordered.first?.id == "sc-new" { top = 1 }
+        }
+        var merged = 0
+        if let oldCard = make("sc-keep", "CCC-003", "CCC-003 4K", added: old, seen: old + 1),
+           let newCard = make("sc-drop", "CCC-003", "CCC-003 LTX", added: old, seen: now) {
+            let ded = store.selfCheckOrderThenDedupe([oldCard, newCard]).deduped
+            if ded.count == 1, ded[0].firstSeen >= now, ded[0].addedAt >= old { merged = 1 }
+        }
+        return ["top": top, "merged": merged]
     }
 
     private static func writeJSON(_ obj: [String: Any]) {

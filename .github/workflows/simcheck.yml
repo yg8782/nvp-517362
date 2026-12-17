@@ -376,6 +376,15 @@ jobs:
           stalls = d.get("stalls", [])
           worst = max([s["ms"] for s in stalls], default=0)
           print("主线程最大卡顿:", worst, "ms · 次数", len(stalls))
+          # 4.446：LTXDA 合集「新片排最前 + 去重不吞时间」这两条必须过 ——
+          # 用户连着几版报的都是「新加入的片子压根没进来」，这条断言用同一段
+          # 生产代码跑合成样本，过不了就说明排序/去重又被打回去了。
+          o = d.get("ltxdaOrder") or {}
+          print("LTXDA 排序与去重:", o)
+          if o.get("top", 0) != 1 or o.get("merged", 0) != 1:
+              raise SystemExit("FAILED: LTXDA 排序/去重断言没过 "
+                               + str(o)
+                               + " —— 新片又会沉到几百张卡之后")
           PY
           grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
           xcrun simctl listapps "$UDID" | grep -A 3 nightvault || true
