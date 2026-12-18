@@ -526,6 +526,14 @@ final class XxxClub: ObservableObject {
             let ordered = recs.compactMap { r -> (record: Record, studio: String, card: VideoItem)? in
                 // 已下载的也进 cards：选某一家时要看得见（卡片自己标「本地已下载完成」），
                 // 「全部」那一档在视图里再滤掉，跟原来一样。
+                // 4.469：**115 里删掉的片子不再回片墙。**
+                //
+                // 以前删完只把这条记成「115 里已删 · 点开重下」，卡片照样留在片墙上，
+                // 用户看着就是「已经删掉的片子又出现在片单里」（真机截图）。
+                // 记录本身留着（磁力链、片名、封面都不动，也不从 records 里摘），
+                // 只是片墙这一层不再给它卡片；哪天在 115 里重新下好，deletedInCloud
+                // 会被清掉（`refresh` 里那句「重新下好了」），卡片自己就回来了。
+                guard r.deletedInCloud != true else { return nil }
                 let sig = Self.cardSig(r)
                 if let hit = newCache[r.infohash], hit.sig == sig {
                     return (r, Self.studioBucket(r), hit.card)
