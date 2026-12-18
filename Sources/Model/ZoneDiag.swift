@@ -3,6 +3,38 @@ import Foundation
 import UIKit
 #endif
 
+/// 「整库重算列表」跑了多少次、一共花了多久。
+///
+/// 4.455：用户报「切区之后手划几分钟不动 / 进 115 库卡几分钟」，
+/// 这种描述只能靠数出「重算了多少次」来验证 —— 一次整库重算几百毫秒不稀奇，
+/// 但一帧里算好几次、一秒算好几轮，加起来就是「手划不动」。
+/// 这里只累加，不做任何判断；诊断报告里直接写出来。
+enum ListPerf {
+    private static let lock = NSLock()
+    private static var n = 0
+    private static var totalMS: Double = 0
+    private static var lastMS: Double = 0
+    private static var worstMS: Double = 0
+
+    static func add(_ ms: Double) {
+        lock.lock()
+        n += 1
+        totalMS += ms
+        lastMS = ms
+        if ms > worstMS { worstMS = ms }
+        lock.unlock()
+    }
+
+    static var snapshot: (count: Int, totalMS: Double, lastMS: Double, worstMS: Double) {
+        lock.lock(); defer { lock.unlock() }
+        return (n, totalMS, lastMS, worstMS)
+    }
+
+    static func reset() {
+        lock.lock(); n = 0; totalMS = 0; lastMS = 0; worstMS = 0; lock.unlock()
+    }
+}
+
 /// 每个专区一份「问题诊断」快照。
 ///
 /// 为什么要有这个：用户说某一区不对时，手上只有一张截图 —— 卡片上能看到的
@@ -33,7 +65,10 @@ enum ZoneDiag {
     /// v9：厂牌预热那格写出「跑着 · 已算 N/M 条」还是「还没起来」，厂牌缓存那行也说明白
     ///     「还没存过」是因为阶段二还在跑；「本机抓今天」带秒数和第几帖。
     ///     以前这两格分别只有「没结论」「正在…」，看不出是在跑还是卡死。
-    static let reportSchema = 10
+    /// v11：卡顿看护那行多一段「列表重算 N 次 · 共 Xms · 最慢一次 Yms」。
+    ///     4.455 起整库重算次数是可控的了（空区不再每帧重算、补位通知 3 秒一次），
+    ///     这一行就是验证它：切完区滑一会儿，报告里这个数应该是几十，不该上千。
+    static let reportSchema = 11
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -191,6 +226,13 @@ enum ZoneDiag {
                                   : "正常（批活全开）")
                    + " · 这一轮批活" + (HeavyGuard.aborted ? "已被掐停" : "没被掐")
                    + (NVTrace.lastHeavyAbort.isEmpty ? "" : " · 最近一次：" + NVTrace.lastHeavyAbort))
+        // 4.455：整库重算列表的次数 / 耗时（开机到现在累计）。
+        // 「切区卡、手划不动」最直接的证据就是这里：正常滚动时这个数几乎不涨，
+        // 一直涨说明界面每帧都在重算整库 —— 那才是卡，不是别的。
+        let lp = ListPerf.snapshot
+        out.append("列表重算：开机到现在 \(lp.count) 次 · 共 \(Int(lp.totalMS.rounded()))ms"
+                   + " · 最近一次 \(Int(lp.lastMS.rounded()))ms · 最慢一次 \(Int(lp.worstMS.rounded()))ms"
+                   + "（滑一会儿不涨 = 界面没在重算整库）")
         // 4.443：把「115 目录 → 专区」这次重建的结论摆出来。
         // 用户报「以前的设置现在都不扫描了、新片进不去专区」，
         // 这条能直接看出：目录认出来几个、新挂了几个、哪些目录认不出。

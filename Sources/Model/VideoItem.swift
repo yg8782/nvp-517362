@@ -798,7 +798,9 @@ struct VideoItem: Identifiable, Hashable {
                     // 以前每 256 条就通知一次，界面每次都要把整库重新筛一遍（两万四千条），
                     // 补两万条就是八十次全库重算 —— 比不补还卡。一秒最多刷一次。
                     let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastPost > 1.0 {
+                    // 4.455：通知从 1 秒放到 2.5 秒 —— 每次通知都会让主线程整库重筛一遍，
+                    // 补位一轮扫 6000 条、连排几轮时，界面就被这一串通知按住了。
+                    if now - lastPost > 2.5 {
                         lastPost = now
                         DispatchQueue.main.async {
                             NotificationCenter.default.post(name: zoneFilledNote, object: nil)
@@ -897,7 +899,8 @@ struct VideoItem: Identifiable, Hashable {
                 Thread.sleep(forTimeInterval: 0.01)
                 // 补一批就让正在看的那一区把新条目铺出来（一秒最多一次）
                 let now = CFAbsoluteTimeGetCurrent()
-                if now - lastPost > 1.0 {
+                // 4.455：同上，两秒半一次就够（欧美TVB 补位要跑两万多条）
+                if now - lastPost > 2.5 {
                     lastPost = now
                     DispatchQueue.main.async {
                         NotificationCenter.default.post(name: zoneFilledNote, object: nil)

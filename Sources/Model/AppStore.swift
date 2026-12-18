@@ -65,7 +65,16 @@ final class AppStore: ObservableObject {
             invalidateFilter()
             pickCoverBuilt = false
             codeCoverBuilt = false
-            catCountCache.removeAll(keepingCapacity: true)
+            // 4.455：**不再每次片单变化就把分类条那 25 个数字清空。**
+            //
+            // 清空之后每个格子都会走「缓存没有 → 主线程当场整库数一遍」这条路；
+            // 而开机那段片单要合并五六轮（本地 / 磁力 / 115 / 片墙 / 周更），
+            // 扫盘、磁力库抓帖、周更入库也各会动一次 —— 每清一次就是
+            // 25 个专区 × 两万五千条的判定。用户说的「进 115 库这区要卡几分钟」，
+            // 一大半就是这一串清空 + 现数。现在只标脏，交给后台 1.5 秒后重数一次；
+            // 这中间的旧数字先照用（比清成 0 好，也不会空一屏）。
+            catCountStale = true
+            fillCatCountsThrottled()
             // 4.424：筛选条 / 空区判断的那份统计也要重算——但**只在后台重算**，
             // 缓存不清空（清空了筛选条会先空一屏，看着像「厂牌没了」）。
             barListVersion += 1
@@ -325,6 +334,9 @@ final class AppStore: ObservableObject {
     /// 现在只有签名对得上才用缓存，对不上就当场重算。
     private var filterCacheSig: String = ""
     private var filterDirty = true
+    /// 上一次「这一区算出来是空的」是什么时候。
+    /// 4.455：空结果留 2 秒再重算 —— 见 `filtered()` 里那段注释（每帧整库重算就是「手划不动」）。
+    private var emptyCacheAt: CFAbsoluteTime = 0
     /// 上一次给每个区做过「整区重判」时的片库版本（4.437）。
     /// 片库一动（扫进新片、改了归区），进到哪个区就把那个区重判一次。
     private var zoneFillRev: [VaultCategory: Int] = [:]
@@ -338,7 +350,14 @@ final class AppStore: ObservableObject {
     private var filterCacheDict: [String: [VideoItem]] = [:]
 
     private func filterSignature() -> String {
-        "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery)|\(favorites.count)|\(hiddenKeys.count)|\(items.count)|\(missavHits.count)"
+        // 4.455：**签名里必须带「位表版本」和「片库版本」。**
+        // 这两个一变，同一个 section/category 算出来的结果就完全不一样了。
+        // 以前不带，只能靠「整份清掉缓存」来强制失效 —— 而补位是一秒一次、片库是一批一批进，
+        // 于是每来一次就把 40 组缓存全清、下次取数整库重算一遍。
+        // 现在把它们编进签名：谁变了就只是那一组失效，其余的照用。
+        "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)"
+            + "|\(appliedQuery)|\(favorites.count)|\(hiddenKeys.count)|\(items.count)|\(missavHits.count)"
+            + "|m\(VideoItem.maskGeneration)|r\(CloudLibrary.shared.dataRevision)"
     }
 
     /// 列表签名（主屏靠它判断要不要重新排队补封面）
@@ -497,23 +516,21 @@ final class AppStore: ObservableObject {
                 // 收藏 / 历史 / 新片榜 / 本地库这几页不吃专区位，后台补一批就重算
                 // 两万多条排序+去重，等于白白按住主线程 —— 那边的通知一律不理。
                 guard self.section == .home else { return }
-                // 后台补位是一批一批来的（每 256 条一次），一秒最多刷一次；
-                // 这里再兜一道：两次重排至少隔 1.5 秒，别让补位把界面拖成幻灯片。
+                // 4.455：**节流从 1.5 秒放到 3 秒，而且只作废当前这一区。**
                 //
-                // 4.436：**节流不能把最后那一次丢掉。** 以前「还不到 1.5 秒」直接 return，
-                // 而补位一般在几十毫秒内就收尾 —— 通知被丢掉一次，界面那份列表就永远
-                // 停在补位前那一批上（LTXDA 报告：列表 7 部 / 查表 519 部）。
-                // 现在改成排到点再刷：隔多久就等多久，保证最后一定会重算一次。
+                // 补位一轮要扫 6000 条、连排好几轮；每来一次通知就整库重筛 + 去重 + 排序，
+                // 两万五千条（115 库那格最狠）一次就是好几秒。用户体感就是「切区之后
+                // 手划几分钟不动」——界面没死，是在反复重算整库。
+                // 补位在后台慢慢来，界面这边 3 秒收一次就够：慢一点没关系，别把人按死。
                 let now = CFAbsoluteTimeGetCurrent()
-                let wait = 1.5 - (now - self.lastZoneFillRefresh)
+                let wait = 3.0 - (now - self.lastZoneFillRefresh)
                 if wait > 0 {
                     self.scheduleZoneFillRefresh(after: wait)
                     return
                 }
                 self.lastZoneFillRefresh = now
                 self.zoneFillRefreshPending = false
-                self.filterDirty = true
-                self.filterCacheDict.removeAll(keepingCapacity: true)
+                self.dropCurrentZoneFilterCache()
                 self.objectWillChange.send()
             }
 
@@ -2054,32 +2071,44 @@ final class AppStore: ObservableObject {
         // 界面就永远停在第 0 秒那份空列表上（整区一片空白，数字却是 519）。
         syncMaskGeneration()
         let sig = filterSignature()
-        if !filterDirty {
-            if let hit = filterCacheDict[sig] {
-                filterCache = hit
-                filterCacheSig = sig
-                return hit
-            }
-            if filterCacheSig == sig { return filterCache }
+        if let hit = filterCacheDict[sig] {
+            filterCache = hit
+            filterCacheSig = sig
+            filterDirty = false
+            return hit
         }
+        if !filterDirty, filterCacheSig == sig { return filterCache }
+        // 4.455：**空结果也要留一小会儿（2 秒）。**
+        //
+        // 4.432 的顾虑没错（表建好之后别让一份空列表一直挂着），可它的做法是
+        // 「空结果不进缓存 → 下次取数再算一遍」，代价被严重低估了：
+        // `visibleList` 是视图 body 里读的，**一帧要取好几次**。只要当前这一区是空的，
+        // 每一次取都要把两万多条整库重筛 + 去重 + 排序一遍 —— 界面不是死了，
+        // 是每一帧都在重算整库，表现出来就是用户说的「切区之后手划几分钟不动」。
+        // （115 库那格两万五千条最贵，所以他觉得「进 115 库这区也是卡几分钟」。）
+        //
+        // 现在空结果留 2 秒：这 2 秒里画面照常滑（返回空数组，几乎零成本），
+        // 2 秒后自然重算一次 —— 表补上来的位、刚扫进来的片一样能立刻显出来。
+        if filterDirty, filterCache.isEmpty,
+           CFAbsoluteTimeGetCurrent() - emptyCacheAt < 2.0 {
+            return filterCache
+        }
+        let tCompute = CFAbsoluteTimeGetCurrent()
         let list = computeFiltered()
+        // 4.455：记一笔「整库重算花了多久」——下一份诊断里能看到这一趟到底算了几次。
+        ListPerf.add((CFAbsoluteTimeGetCurrent() - tCompute) * 1000)
         filterCache = list
         filterCacheSig = sig
-        // 4.432：**空结果不缓存。**
-        //
-        // 表还在装的时候算出来的空列表，签名跟后来一模一样，版本号又因为
-        // 「建表不逐块抬」而没有变 —— 这份空列表就被当成有效结果，一直发到界面上
-        // （开屏停在哪个区，那个区就是空的；切一下区才重新算，所以别的区都正常）。
-        // 现在空的就不记，下次取数再算一遍：真空区每算一次几毫秒，比空着一整片强。
-        if !list.isEmpty {
-            // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
-            // 翻两下就被清空 —— 切回去又得整库重筛一遍，这就是「切回来还是卡」。
-            if filterCacheDict.count >= 40 { filterCacheDict.removeAll(keepingCapacity: true) }
-            filterCacheDict[sig] = list
-        }
+        // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
+        // 翻两下就被清空 —— 切回去又得整库重筛一遍，这就是「切回来还是卡」。
+        if filterCacheDict.count >= 40 { filterCacheDict.removeAll(keepingCapacity: true) }
+        filterCacheDict[sig] = list
+        if list.isEmpty { emptyCacheAt = CFAbsoluteTimeGetCurrent() }
         // 签名便宜，用来判断主屏要不要重新排队补封面
         listSignature = "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery.count)|\(list.count)"
-        filterDirty = list.isEmpty
+        // 4.455：**不再用「空」当「还得再算」的旗子**（理由见上面那一段）。
+        // 该失效的时候有签名兜着：位表版本、片库版本、片单条数一变，这一组自然失效。
+        filterDirty = false
         return list
     }
 
@@ -3050,6 +3079,18 @@ final class AppStore: ObservableObject {
     private var lastZoneFillRefresh: CFAbsoluteTime = 0
     /// 节流窗口里被推迟的那次刷新（4.436，见 zoneFillSub）
     private var zoneFillRefreshPending = false
+
+    /// 只把「当前这一区」的列表缓存作废，别把 40 组一起清掉。
+    ///
+    /// 4.455：补位是按**一个区**补的（`fillZoneInBackground(c)`），可每次收尾都
+    /// `removeAll()` —— 于是别的区的缓存也陪跑作废，切回去又得整库重筛一遍。
+    /// 用户那句「切换分区以后都必须卡住几分钟」有一半是这个：切一次，全清一次。
+    private func dropCurrentZoneFilterCache() {
+        let prefix = "\(section.rawValue)|\(category.rawValue)|"
+        filterCacheDict = filterCacheDict.filter { !$0.key.hasPrefix(prefix) }
+        emptyCacheAt = 0
+        filterDirty = true
+    }
     
     private func scheduleZoneFillRefresh(after delay: TimeInterval) {
         guard !zoneFillRefreshPending else { return }
@@ -3059,8 +3100,7 @@ final class AppStore: ObservableObject {
             self.zoneFillRefreshPending = false
             guard self.section == .home else { return }
             self.lastZoneFillRefresh = CFAbsoluteTimeGetCurrent()
-            self.filterDirty = true
-            self.filterCacheDict.removeAll(keepingCapacity: true)
+            self.dropCurrentZoneFilterCache()
             self.objectWillChange.send()
         }
     }
@@ -3090,6 +3130,24 @@ final class AppStore: ObservableObject {
     /// 真正的统计全放后台，算完回主线程贴表并刷新一次界面。
     private var catCountBuilding = false
     private var catCountPending = false
+    /// 片单 / 收藏变了，分类条那排数字该重数了（4.455）。
+    /// 以前是在 `items.didSet` 里直接 `catCountCache.removeAll()` —— 片单在开机那段
+    /// 要合并五六轮，每清一次 25 个专区都得在主线程整库现数一遍，
+    /// 「进 115 库卡几分钟」一大半就是这个。现在只标脏，1.5 秒后在后台重数一次。
+    private var catCountStale = false
+    private var catCountThrottle: Task<Void, Never>?
+
+    private func fillCatCountsThrottled() {
+        guard catCountThrottle == nil else { return }
+        catCountThrottle = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self else { return }
+            self.catCountThrottle = nil
+            guard self.catCountStale else { return }
+            self.catCountStale = false
+            self.fillCatCounts()
+        }
+    }
 
     /// 位表换过一轮就把「按表算出来的一切」作废（列表缓存、专区条数、筛选条统计）。
     ///
@@ -3109,6 +3167,8 @@ final class AppStore: ObservableObject {
     }
 
     func count(for category: VaultCategory) -> Int {
+        // 4.455：片单刚变过 → 只排后台重数，不在这一帧里清空重算（见 items.didSet）
+        if catCountStale { fillCatCountsThrottled() }
         // 三格不吃主片单：磁力库、XXXClub 片墙、索菲娅专区各有自己的数据源。
         // 以前它们都走 `category.matches`（那三格故意 return false，别让主库筛一遍），
         // 结果分类条上永远是 0 —— 用户看到的「索菲娅专区一直 0」就是这个。

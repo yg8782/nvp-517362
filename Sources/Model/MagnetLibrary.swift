@@ -347,6 +347,28 @@ final class MagnetLibrary: ObservableObject {
 
     private static let crawlDayKey = "nv.magnet.crawl.day"
 
+    /// 「今天已经试过一趟了」——**不管抓没抓到、有没有抓到一半**都记。
+    ///
+    /// 4.455（用户明确要求）：「磁力库每次进去就自动抓贴，造成画面卡住不动，
+    /// 能不能设置成每天只扫一次新帖，不用每次打开都抓。」
+    ///
+    /// 以前只有「抓完且没被 45 秒预算掐断」才记 `crawlDayKey`；于是只要某天版块慢一点
+    /// （预算用光）、或者站上当天还没发帖（`latestDay` 追不上今天），
+    /// **每次进磁力库都从头再抓一遍**：版块列表 + 8 帖、四五十秒的网络活，
+    /// 期间界面一直被解析 / 合并 / 重建拖着 —— 体感就是「进去就卡住不动」。
+    ///
+    /// 现在试过就算：当天不再自动抓；想立刻重抓，点右上角「现在更新一次」（force 那条路）。
+    private static let crawlTriedKey = "nv.magnet.crawl.tried"
+
+    /// 今天还有没有「抓今天 / 补空档」要干（false = 今天已经试过一遍了）。
+    var crawlWorkDue: Bool {
+        let today = Self.todayString()
+        if UserDefaults.standard.string(forKey: Self.crawlTriedKey) == today { return false }
+        if UserDefaults.standard.string(forKey: Self.crawlDayKey) == today,
+           latestDay >= today { return false }
+        return true
+    }
+
     /// 这一趟是从什么时候开始抓的（报告里写「已跑 N 秒」，别让人猜是卡住还是真在抓）。
     private var crawlBeganAt: Date?
 
@@ -374,9 +396,14 @@ final class MagnetLibrary: ObservableObject {
         guard autoDaily || force else { return 0 }
         if crawling { return 0 }
         let today = Self.todayString()
-        if !force,
-           UserDefaults.standard.string(forKey: Self.crawlDayKey) == today,
-           latestDay >= today { return 0 }
+        if !force {
+            // 4.455：今天试过就不自动抓了 —— 不管上一趟抓没抓到、抓没抓完。
+            if UserDefaults.standard.string(forKey: Self.crawlTriedKey) == today { return 0 }
+            if UserDefaults.standard.string(forKey: Self.crawlDayKey) == today,
+               latestDay >= today { return 0 }
+        }
+        // 先记「今天试过了」：中途被系统收掉、或到点收手，下次进来也不会从头再来一遍。
+        if !force { UserDefaults.standard.set(today, forKey: Self.crawlTriedKey) }
 
         let hostRaw = SiteConfig.base("magforum.host")
         guard let base = URL(string: hostRaw),
@@ -539,6 +566,14 @@ final class MagnetLibrary: ObservableObject {
         let today = Self.todayString()
         let floor = UserDefaults.standard.string(forKey: Self.backfillKey) ?? latestDay
         if floor >= today { return 0 }
+        // 4.455：补空档也一天只跑一趟（跟「抓今天」同一个理由）。
+        // 这一趟最多翻 12 页版块列表 + 40 帖，比抓今天更重；以前每次进磁力库都排上，
+        // 界面就一直被它拖着。今天已经补过就跳过，用户点「现在更新一次」才继续。
+        let triedKey = "nv.magnet.backfill.tried"
+        if !force {
+            if UserDefaults.standard.string(forKey: triedKey) == today { return 0 }
+            UserDefaults.standard.set(today, forKey: triedKey)
+        }
         let hostRaw = SiteConfig.base("magforum.host")
         guard let base = URL(string: hostRaw) else { return 0 }
 
@@ -766,6 +801,19 @@ final class MagnetLibrary: ObservableObject {
         await MagnetIngest.retryPending()
         NVTrace.step("磁力库·拉新版")
         await reload(silent: true)
+        // 4.455（用户明确要求）：**今天该抓的都抓过了，网络批活就到此为止。**
+        //
+        // 他的原话：「磁力库每次进去就自动抓贴，造成画面卡住不动，
+        // 能不能设置成每天只扫一次新帖，不用每次打开都抓。」
+        // 以前每进一次这一页就排一遍「抓今天 + 补空档 + 补封面」，七十秒预算，
+        // 界面一直被网络回来那几批数据拖着重建 —— 进去就是卡。
+        // 现在只在本机缓存 + 站上那份（30 分钟节流）上屏，抓帖一天一趟；
+        // 想立刻重抓就点右上角「现在更新一次」。
+        guard crawlWorkDue else {
+            crawlNote = "今天已经扫过了 · 想立刻看重抓就点右上角「现在更新一次」"
+            NVTrace.step("")
+            return
+        }
         // 进来这一页时也补一趟：用户点进磁力库就是想看今天的新片，
         // 而站上那份是机房抓的、抓不动这家站。当天已经抓过就直接跳过。
         //
