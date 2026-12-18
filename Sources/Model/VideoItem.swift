@@ -2367,7 +2367,7 @@ struct VideoItem: Identifiable, Hashable {
             return v
         }
         Self.origLock.unlock()
-        let v = Self.computeCensoredJpOriginal()
+        let v = self.computeCensoredJpOriginal()
         Self.origLock.lock()
         if Self.origCache.count > 40_000 { Self.origCache.removeAll(keepingCapacity: true) }
         Self.origCache[key] = v
