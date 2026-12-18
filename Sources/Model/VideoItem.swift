@@ -644,6 +644,28 @@ struct VideoItem: Identifiable, Hashable {
     /// 4.415：以前只在**整库跑完**那一刻落盘。用户两万多条跑了几十秒后按 Home、
     /// 或者被系统收掉，这一轮全白算，下次开机从零再来 —— 看起来就是「永远卡在打开」。
     /// 现在每跑一千多条存一次快照（后台写），中断了下次也能把已经算好的接着用。
+    /// 4.458：把位表里「已经不在片单」的 id 裁掉。
+    ///
+    /// 12-18 自检日志：`warm-block · … · 内存里已 43573 行`，而库里只有两万五千条。
+    /// 多出来的是扫盘换过 pickcode、磁力库换过帖子留下的老 id —— 这张表只增不减：
+    /// 每一次统计、每一次落盘都带着它们走，文件越来越大，开机读回来还要多解一份。
+    ///
+    /// 只在**这一轮把整库跑完**之后裁（中途裁会把还没轮到的 id 当成删掉）。
+    private static func trimMaskToCurrent(_ list: [VideoItem]) {
+        let ids = Set(list.map { $0.id })
+        var removed = 0
+        maskLock.lock()
+        if maskCache.count > ids.count {
+            let before = maskCache.count
+            maskCache = maskCache.filter { ids.contains($0.key) }
+            removed = before - maskCache.count
+        }
+        maskLock.unlock()
+        if removed > 0 {
+            NVTrace.note("mask-trim · 位表裁掉 \(removed) 行已不在片单里的老 id（现 \(ids.count) 行）")
+        }
+    }
+
     private static func savePartial(_ list: [VideoItem], catalogReady: Bool) {
         let ids = list.map { $0.id }
         maskLock.lock()
@@ -1580,8 +1602,21 @@ struct VideoItem: Identifiable, Hashable {
             var already = Set<String>()
             already.reserveCapacity(list.count)
             if !inMem.isEmpty {
-                // 4.440：位是 0 的那几条不算「已经算过」—— 0 位是坏结果，必须重算。
-                for it in list where (inMem[it.id] ?? 0) != 0 { already.insert(it.id) }
+                // 4.458：**判据改成「表里有没有这个 id」，不再看值是不是 0。**
+                //
+                // 12-18 自检日志把这条链摆出来了：
+                //   warm-gap · 缺口 0/25169 条，一次补齐
+                //   三秒后 warm-block · 160/25170 · 本块 324ms（又从零跑一遍）
+                // 两万五千条 × 2ms ≈ 一分钟 CPU 全满，2 核机器上就是「切区卡几分钟、手划不动」。
+                //
+                // 为什么刚补齐又整库重跑：库里有一大批条目**本来就不属于任何专区**
+                // （国产短剧、无关资源、认不出厂牌的散片），它们算出来的位就是 0。
+                // 4.440 那条「0 位算坏结果、必须重算」把它们永远判成「没算过」，
+                // 于是每一轮预热的缺口都是那几千条 → 永远走分块长路 → 开机就满负荷。
+                //
+                // 现在：内存里这张表是刚算的，0 位就是真结论，认它；
+                // 盘上读回来的 0 位照旧不认（那一份可能是没算完就落盘的半成品，见下一段）。
+                for it in list where inMem[it.id] != nil { already.insert(it.id) }
             }
             // 4.421：**盘上那张表就算「不是整张」，也要接过来用。**
             //
@@ -1599,8 +1634,28 @@ struct VideoItem: Identifiable, Hashable {
                 }
                 Self.maskHasCatalog = snap.catalogReady
                 Self.maskLock.unlock()
-                // 4.440：同上 —— 盘上那几行 0 位的，照旧重算，别把 0 位当成结论传下去。
-                for it in list where (snap.masks[it.id] ?? 0) != 0 { already.insert(it.id) }
+                // 4.440：盘上那几行 0 位的照旧重算 —— 但**要分清楚是「半成品」还是「真结论」**。
+                //
+                // 4.458：以前一律不认 0 位，可库里本来就有一大批条目不属于任何专区
+                // （国产短剧、无关资源、认不出厂牌的散片），它们算出来就是 0。
+                // 结果每一次开机都把它们当成「没算过」→ 缺口几千条 → 永远走分块长路
+                // （12-18 自检日志：160 条一块、每块 300ms 以上，两万五千条 ≈ 一分钟 CPU 全满）。
+                //
+                // 现在按这张表自己的体质判：
+                // · 覆盖了整库 3/4 以上，**而且**里面非 0 的行占到三成以上 → 这是一张建完的表，
+                //   0 位就是真结论，认它；
+                // · 0 位占绝大多数（4.440 那种「1432 行里 1418 行是 0」的坏表）、
+                //   或者只覆盖了个零头 → 是半成品/坏表，照旧重算。
+                let rowsN = max(1, snap.masks.count)
+                var diskNonZero = 0
+                for v in snap.masks.values where v != 0 { diskNonZero += 1 }
+                let diskTrustZero = Self.coverageEnough(snap.masks.count, list.count)
+                    && diskNonZero * 10 >= rowsN * 3
+                if diskTrustZero {
+                    for it in list where snap.masks[it.id] != nil { already.insert(it.id) }
+                } else {
+                    for it in list where (snap.masks[it.id] ?? 0) != 0 { already.insert(it.id) }
+                }
                 Self.maskFromDisk = true
                 NVStage.tick("预热·读盘续算 \(already.count)/\(list.count)")
             }
@@ -1740,6 +1795,8 @@ struct VideoItem: Identifiable, Hashable {
             // 不置这一位的话，界面永远走单区兜底，看到的内容对、但每次切区都在现算。
             Self.maskComplete = true
             Self.warmFinished = true
+            // 4.458：整库跑完了，顺手把不在片单里的老 id 裁掉（这张表以前只增不减）。
+            Self.trimMaskToCurrent(list)
             // 4.425：阶段一收尾也存一份厂牌缓存。
             // 建位图表时 `.western` / `.eu4k` 已经把 `studio`（宽松）对整库算过一遍，
             // 这份结论现在就该落盘 —— 阶段二在模拟器上经常跑不完（片单重建把它顶掉），
