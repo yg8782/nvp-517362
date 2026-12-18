@@ -167,7 +167,7 @@ final class CloudLibrary {
     private func markScannedNow() {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: scanStampKey)
         CloudLibrary.diagLastScanAt = Date().timeIntervalSince1970
-        CloudLibrary.diagLastScanText = CloudLibrary.textOf(lastScanStamp())
+        CloudLibrary.diagLastScanText = CloudLibrary.textOf(CloudLibrary.lastScanStamp())
     }
 
     /// 4.463：给诊断报告用的扫盘状态快照。
