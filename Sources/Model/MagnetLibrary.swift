@@ -289,9 +289,22 @@ final class MagnetLibrary: ObservableObject {
     }
 
     private static let autoDailyKey = "nv.magnet.autoDaily"
+    private static let autoCrawlKey = "nv.magnet.autoCrawl"
+
+    /// 进磁力库那一页时，用本机抓当天的新帖（默认开，一天只跑一趟）。
+    ///
+    /// 4.457：单独拆出来的开关。抓帖不是普通网络请求 —— 要起网页内核、翻版块、
+    /// 逐帖取磁力，最多 8 帖、45 秒封顶，是这一页里最重的一件活。
+    /// 之前它挂在 `dailyRefreshIfNeeded()` 上，而那是 **App 启动和每次回前台**都调的，
+    /// 于是「打开 App 就卡」。现在：启动不抓、进这一页才抓、想彻底不抓就把这个关掉
+    /// （关掉之后只有点右上角「现在更新一次」才抓）。
+    @Published var autoCrawl: Bool {
+        didSet { UserDefaults.standard.set(autoCrawl, forKey: Self.autoCrawlKey) }
+    }
 
     /// 每天自动更新（默认开）。
     ///
+    /// 这一项只管「拉站上那份片单」（纯 HTTP、后台解析，很轻）。
     /// 关掉之后只有进「磁力库」这一页才会对一次网络（老行为）；
     /// 打开的话，开机和回前台都会看一眼——跨天就自己换新片单，
     /// 不用先点进磁力库。
@@ -314,6 +327,7 @@ final class MagnetLibrary: ObservableObject {
     init() {
         let d = UserDefaults.standard
         autoDaily = d.object(forKey: Self.autoDailyKey) == nil ? true : d.bool(forKey: Self.autoDailyKey)
+        autoCrawl = d.object(forKey: Self.autoCrawlKey) == nil ? true : d.bool(forKey: Self.autoCrawlKey)
     }
 
     /// 每天自动更新：App 起来之后和每次回前台各调一次（不用进磁力库）。
@@ -333,10 +347,17 @@ final class MagnetLibrary: ObservableObject {
             await reload(silent: true)
             NVTrace.step("")
         }
-        // 站上那份是机房 IP 抓的，色花堂给机房回 403、18+ 入口还要点一下，
-        // 所以它抓一天就停一天 —— 光拉它，最新一天永远停在它停下的那天。
-        // 设备本机是真浏览器 + 家宽，能过；这一趟补的才是「今天的新帖」。
-        await crawlToday()
+        // 4.457：**本机抓帖从这里挪走了 —— 它才是「一打开就卡」的真身。**
+        //
+        // 以前这里末尾还有一句 `await crawlToday()`，而 `dailyRefreshIfNeeded()`
+        // 是 **App 一启动、每次回前台** 都会调的（NightVaultApp 里两处）。
+        // 抓帖不是网络请求那么轻：它要起网页内核、翻版块、逐帖取磁力（最多 8 帖、
+        // 45 秒封顶），中间解析和合并都在主线程附近 —— 启动最忙的那几秒压上来，
+        // 界面就是死的。用户连着几版说的「每次进去就自动抓贴、画面卡住不动」，
+        // 指的其实是「每次打开 App 就抓」，不是进磁力库那一页。
+        //
+        // 现在：启动 / 回前台只做轻的那一件（拉站上那份 json，纯 HTTP、后台解析）。
+        // 抓帖只在**进磁力库那一页**时跑，而且一天一趟（见 `start()` 里的 `crawlWorkDue`）。
     }
 
     // MARK: - 本机抓今天的新帖
@@ -393,7 +414,8 @@ final class MagnetLibrary: ObservableObject {
     /// 用户点多少次「更新」都只会拿到同一份（「一直是 28 号」就是这么来的）。
     @discardableResult
     func crawlToday(force: Bool = false) async -> Int {
-        guard autoDaily || force else { return 0 }
+        // 4.457：自动抓由 `autoCrawl` 管（默认开）。关掉之后只有 force（点「现在更新一次」）才抓。
+        guard autoCrawl || force else { return 0 }
         if crawling { return 0 }
         let today = Self.todayString()
         if !force {
@@ -809,6 +831,13 @@ final class MagnetLibrary: ObservableObject {
         // 界面一直被网络回来那几批数据拖着重建 —— 进去就是卡。
         // 现在只在本机缓存 + 站上那份（30 分钟节流）上屏，抓帖一天一趟；
         // 想立刻重抓就点右上角「现在更新一次」。
+        // 4.457：自动抓关掉时，连「补空档 / 补封面」也一起停 —— 那两段同样是网页内核活，
+        // 光关抓帖、留着它们照样卡。要抓就点右上角「现在更新一次」（force）。
+        guard autoCrawl else {
+            crawlNote = "自动抓帖已关（磁力库设置里可开） · 想现在抓就点右上角「现在更新一次」"
+            NVTrace.step("")
+            return
+        }
         guard crawlWorkDue else {
             crawlNote = "今天已经扫过了 · 想立刻看重抓就点右上角「现在更新一次」"
             NVTrace.step("")

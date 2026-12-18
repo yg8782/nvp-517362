@@ -364,6 +364,8 @@ final class AppStore: ObservableObject {
     private(set) var listSignature: String = ""
     /// 最近一次算出来的列表对账表（诊断报告用，见 ListStageStats）
     private(set) var lastListStages: ListStageStats?
+    /// 4.457：最近一次 `computeFiltered()` 的分段耗时（诊断写「最慢那一次」用）。
+    private(set) var lastComputeSegs: [(String, Double)] = []
 
     /// 每条片子「可搜索的那一大串字」的缓存。
     /// 拼这串字要连着做六七次拼接 + 小写化，八千条就是几百万次字符操作；
@@ -2129,7 +2131,10 @@ final class AppStore: ObservableObject {
         let tCompute = CFAbsoluteTimeGetCurrent()
         let list = computeFiltered()
         // 4.455：记一笔「整库重算花了多久」——下一份诊断里能看到这一趟到底算了几次。
-        ListPerf.add((CFAbsoluteTimeGetCurrent() - tCompute) * 1000)
+        // 4.457：连分段一起记（最慢那一次的分段就是「卡几分钟」的现场）。
+        ListPerf.add((CFAbsoluteTimeGetCurrent() - tCompute) * 1000,
+                     segs: lastComputeSegs,
+                     zone: "\(section.rawValue)/\(category.rawValue)")
         filterCache = list
         filterCacheSig = sig
         // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
@@ -2148,15 +2153,23 @@ final class AppStore: ObservableObject {
     private func computeFiltered() -> [VideoItem] {
         // 分段计时（只给自检看）：切一个区到底贵在哪一步，别再靠猜
         var tLast = CFAbsoluteTimeGetCurrent()
+        // 4.457：这一趟每段的耗时攒起来，交给 ListPerf —— 真机诊断就能写出
+        // 「最慢那一次 = 分区筛选 Xms · 去重·欧美 Ys …」，不用再靠猜改哪一步。
+        var segs: [(String, Double)] = []
         func mark(_ k: String) {
             let now = CFAbsoluteTimeGetCurrent()
-            NVPerf.add(k, (now - tLast) * 1000)
+            let ms = (now - tLast) * 1000
+            NVPerf.add(k, ms)
+            segs.append((k, ms))
             // 卡顿探针醒来时读的就是这里写的名字：哪一段按住主线程，报告里直接写出来
             NVStage.enter("列表·\(k)")
             tLast = now
         }
         NVStage.enter("列表·分区筛选")
-        defer { mark("其它") }
+        defer {
+            mark("其它")
+            lastComputeSegs = segs
+        }
 
         // 本地片单 + MissAV 站内现搜出来的那批。
         // 现搜的条目不写进 items（那会污染缓存、统计和去重），只在这一条计算里合并：
@@ -2714,8 +2727,44 @@ final class AppStore: ObservableObject {
 
         var drop = Set<Int>()
         var coverFix: [Int: String] = [:]
+        // 4.457：桶太大、只做了便宜分组的那些（诊断要写出来，免得「卡片比原来多」被当成新毛病）
+        var bigBuckets = 0
+        var bigBucketItems = 0
 
         for (_, idxs) in groups where idxs.count > 1 {
+            // 4.457：**桶一大，簇比较就是平方级。**
+            //
+            // 下面这段是「每条跟每个已存在的簇比一次」。同一天、厂牌又认不出来的
+            // 欧美散片（115 里扫出来那批小站片）会全部挤进同一个桶，几千条时
+            // 簇数也上千 → 每一趟切区要做几百万次 `WesternScene.same()`，
+            // 每次还要算两个词的集合交并 —— 这就是「切区卡几分钟、手划不动」最像的一步。
+            // （日本片有番号，走上面按番号那条路，不经过这里。）
+            //
+            // 超过上限就换成 O(n) 的便宜分组：厂牌 + 发行日期 + 片名实词（排序后前 4 个）
+            // 完全一样的才算同一部。代价是可能少并几张卡（同片两份写法差太多的），
+            // 好处是这一段从「几分钟」变成「几毫秒」—— 宁可多一张卡，不能让手划不动。
+            if idxs.count > Self.westernClusterCap {
+                bigBuckets += 1
+                bigBucketItems += idxs.count
+                var cheap: [String: [Int]] = [:]
+                cheap.reserveCapacity(idxs.count)
+                for i in idxs {
+                    guard let a = infos[i] else { continue }
+                    cheap[Self.cheapSceneKey(a), default: []].append(i)
+                }
+                for (_, c) in cheap where c.count > 1 {
+                    var keep = c[0]
+                    for i in c.dropFirst() where Self.keepBetter(list[i], than: list[keep]) { keep = i }
+                    for i in c where i != keep {
+                        drop.insert(i)
+                        if list[keep].coverPath.isEmpty, !list[i].coverPath.isEmpty {
+                            coverFix[keep] = list[i].coverPath
+                        }
+                    }
+                }
+                continue
+            }
+
             var clusters: [[Int]] = []
             for i in idxs {
                 guard let a = infos[i] else { continue }
@@ -2747,12 +2796,34 @@ final class AppStore: ObservableObject {
             }
         }
 
+        // 4.457：这一趟有没有走便宜分组，写进诊断（不然「卡片多了一张」会被当成新 bug）
+        ListPerf.setOversizeNote(buckets: bigBuckets, items: bigBucketItems)
+
         guard !drop.isEmpty else { return list }
         return list.enumerated().compactMap { (i, it) -> VideoItem? in
             if drop.contains(i) { return nil }
             if let cover = coverFix[i], it.coverPath.isEmpty { return it.withCoverPath(cover) }
             return it
         }
+    }
+
+    /// 欧美去重「一个桶最多允许多少条走两两比较」。
+    ///
+    /// 桶 = 厂牌 + 发行日期。正常一天一个厂牌几部到几十部，走簇比较很便宜。
+    /// 但「同一天 + 厂牌认不出来」的那批（115 里小站散片）会全挤进同一个桶，
+    /// 上千条时簇比较就是平方级 —— 实测能把切区拖到几分钟。超过这个数就换便宜分组。
+    ///
+    /// 取 240：这条路径上跑 240 条最多约 2.9 万次 `same()`，A10X 上十几毫秒，
+    /// 换来的准确性比「几百张卡重复」值；再大就不值了。
+    static let westernClusterCap = 240
+
+    /// 便宜分组钥匙：厂牌 + 发行日期 + 实词（排序后前 4 个）。
+    ///
+    /// 只用来给超大桶做 O(n) 分组。同一部片的两份写法（4K / 1080、点号 / 空格、带下载器尾巴）
+    /// 抹完噪声后实词基本一致，能并上；差得多的会各留一张卡，那是可接受的代价。
+    static func cheapSceneKey(_ a: WesternScene.Info) -> String {
+        let words = a.words.sorted().prefix(4).joined(separator: "+")
+        return (a.date ?? "-") + "|" + a.brand + "|" + words
     }
 
     /// 这条该不该按「欧美片」去重。

@@ -15,13 +15,29 @@ enum ListPerf {
     private static var totalMS: Double = 0
     private static var lastMS: Double = 0
     private static var worstMS: Double = 0
+    /// 4.457：**最慢那一次的分段**。
+    ///
+    /// 为什么非要有这个：用户连着五版报「切区卡几分钟、手划不动」，而我手上只有
+    /// 「列表重算 N 次 · 最慢一次 Xms」这种总数 —— 知道慢，不知道慢在哪一步，
+    /// 于是每版都在猜一步、改一步、出包，用户装上还是老样子。
+    /// 现在把最慢那一次的每一段（分区筛选 / 画质厂牌 / 排序 / 去重·身份 / 去重·欧美…）
+    /// 连毫秒一起记下来，诊断直接写出来：哪一段吃掉几分钟，一眼就看得见。
+    private static var worstSegs: [(String, Double)] = []
+    private static var lastSegs: [(String, Double)] = []
+    /// 最慢那一次算的是哪个区（不然两万五千条里分不清是哪一格）
+    private static var worstZone = ""
 
-    static func add(_ ms: Double) {
+    static func add(_ ms: Double, segs: [(String, Double)] = [], zone: String = "") {
         lock.lock()
         n += 1
         totalMS += ms
         lastMS = ms
-        if ms > worstMS { worstMS = ms }
+        if !segs.isEmpty { lastSegs = segs }
+        if ms > worstMS {
+            worstMS = ms
+            if !segs.isEmpty { worstSegs = segs }
+            worstZone = zone
+        }
         lock.unlock()
     }
 
@@ -30,8 +46,58 @@ enum ListPerf {
         return (n, totalMS, lastMS, worstMS)
     }
 
+    /// 把一组分段按毫秒倒序拍成一行（超过 1 秒的会带「≈N秒」，不用自己数位数）。
+    private static func line(_ segs: [(String, Double)], limit: Int) -> String {
+        let top = segs.sorted { $0.1 > $1.1 }.prefix(limit)
+        return top.map { seg -> String in
+            let ms = seg.1
+            if ms >= 1000 { return "\(seg.0) ≈\(String(format: "%.1f", ms / 1000))s" }
+            return "\(seg.0) \(Int(ms.rounded()))ms"
+        }.joined(separator: " · ")
+    }
+
+    /// 「最慢那一次」的分段（诊断里那一行就是它）。
+    static var worstSegmentsLine: String {
+        lock.lock(); defer { lock.unlock() }
+        guard !worstSegs.isEmpty else { return "" }
+        let total = worstSegs.reduce(0) { $0 + $1.1 }
+        return "最慢一次 \(Int(worstMS.rounded()))ms"
+            + (worstZone.isEmpty ? "" : "（\(worstZone)）")
+            + " = " + line(worstSegs, limit: 6)
+            + "（分段合计 \(Int(total.rounded()))ms）"
+    }
+
+    /// 最近一次的分段：现场切一下那个区，再点诊断，就是刚发生那一趟的明细。
+    static var lastSegmentsLine: String {
+        lock.lock(); defer { lock.unlock() }
+        guard !lastSegs.isEmpty else { return "" }
+        return "最近一次 \(Int(lastMS.rounded()))ms = " + line(lastSegs, limit: 6)
+    }
+
     static func reset() {
-        lock.lock(); n = 0; totalMS = 0; lastMS = 0; worstMS = 0; lock.unlock()
+        lock.lock()
+        n = 0; totalMS = 0; lastMS = 0; worstMS = 0
+        worstSegs = []; lastSegs = []; worstZone = ""
+        oversizeNote = ""
+        lock.unlock()
+    }
+
+    /// 4.457：上一次欧美去重里「桶太大、只做了便宜分组」的桶数与条数。
+    /// 有这一行，用户看到「卡片比原来多几张」时就知道原因，我也能立刻判断
+    /// 是不是该把上限调大（上限越大越准，但越慢）。
+    private static var oversizeNote = ""
+
+    static func setOversizeNote(buckets: Int, items: Int) {
+        lock.lock()
+        oversizeNote = buckets > 0
+            ? "欧美去重：\(buckets) 个超大桶共 \(items) 条走了便宜分组（不会卡；同片两份写法差太多的可能多一张卡）"
+            : ""
+        lock.unlock()
+    }
+
+    static var oversizeLine: String {
+        lock.lock(); defer { lock.unlock() }
+        return oversizeNote
     }
 }
 
@@ -68,7 +134,11 @@ enum ZoneDiag {
     /// v11：卡顿看护那行多一段「列表重算 N 次 · 共 Xms · 最慢一次 Yms」。
     ///     4.455 起整库重算次数是可控的了（空区不再每帧重算、补位通知 3 秒一次），
     ///     这一行就是验证它：切完区滑一会儿，报告里这个数应该是几十，不该上千。
-    static let reportSchema = 11
+    /// v12：加两行「列表分段·最慢 / 列表分段·刚才」—— 切区卡的时候，报告里直接写出
+    ///     是「分区筛选」「排序」还是「去重·欧美」吃了那几分钟。
+    ///     前十一版都只有总数（「最慢一次 Xms」），只能证明慢、证明不了哪一步慢，
+    ///     于是每版都在猜一步改一步 —— 这两行就是为了止住这个循环。
+    static let reportSchema = 12
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -175,7 +245,8 @@ enum ZoneDiag {
         // 有这行就能立刻分清是包没换上，还是代码本身没生效，不用再靠猜措辞。
         // 4.433：升级成「报告 v3」——这一版封面那栏的判法变了（欧美/日系分家），
         // 报告头写着 v3 就说明新代码真在包里。
-        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date())) · 报告 v\(ZoneDiag.reportSchema)")
+        out.append("版本 \(version) (\(verBuild)) · \(device) · \(df.string(from: Date())) · 报告 v\(ZoneDiag.reportSchema)"
+                   + (AppBuildStamp.compiledAt.isEmpty ? "" : " · 包编于 \(AppBuildStamp.compiledAt)"))
 
         // 库 / 位图表这一层：切区慢、区里多片少片，都先看这几行。
         let stats = VideoItem.maskStats
@@ -233,6 +304,25 @@ enum ZoneDiag {
         out.append("列表重算：开机到现在 \(lp.count) 次 · 共 \(Int(lp.totalMS.rounded()))ms"
                    + " · 最近一次 \(Int(lp.lastMS.rounded()))ms · 最慢一次 \(Int(lp.worstMS.rounded()))ms"
                    + "（滑一会儿不涨 = 界面没在重算整库）")
+        // 4.457：**卡在哪一步，直接写出来。**
+        //
+        // 前面「最慢一次 Xms」只能证明慢，证明不了是哪一步慢。用户连着五版报
+        // 「切区卡几分钟、手划不动」，每一版我都是靠读代码猜一步、改一步 ——
+        // 这五行就是止住这个循环的东西：哪一段占大头，一眼就看见。
+        let worstSegLine = ListPerf.worstSegmentsLine
+        if !worstSegLine.isEmpty {
+            out.append("列表分段·最慢：" + worstSegLine)
+        }
+        let lastSegLine = ListPerf.lastSegmentsLine
+        if !lastSegLine.isEmpty {
+            out.append("列表分段·刚才：" + lastSegLine)
+        }
+        // 4.457：欧美去重里那些「太大、只做便宜分组」的桶。没有这一行，
+        // 「卡片比上一版多了一张」会被当成新出的 bug，其实是拿准确性换了不卡。
+        let oversizeLine = ListPerf.oversizeLine
+        if !oversizeLine.isEmpty {
+            out.append(oversizeLine)
+        }
         // 4.443：把「115 目录 → 专区」这次重建的结论摆出来。
         // 用户报「以前的设置现在都不扫描了、新片进不去专区」，
         // 这条能直接看出：目录认出来几个、新挂了几个、哪些目录认不出。

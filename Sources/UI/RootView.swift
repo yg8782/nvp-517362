@@ -14,8 +14,26 @@ enum AppBuildStamp {
     static var number: String {
         (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
     }
-    /// 顶栏那颗标念的东西（版本 + 构建号）
-    static var short: String { "v\(version) · \(number)" }
+    /// 顶栏那颗标念的东西（版本 + 构建号 + **这个包是什么时候编出来的**）。
+    ///
+    /// 4.457：光有版本号还有一件事分不清 —— 用户到底装上了没有。
+    /// 前面已经出过一次「报告头写 v8、代码里已经是 v9」：说明他手上那个包不是我以为的那个，
+    /// 而我还在按新代码猜问题。编译时间直接从可执行文件的修改时间取，不用改构建配置，
+    /// 天生就有：装上后顶栏写的时间是今天这一刻 = 新包；写着几天前 = 还是旧包。
+    static var compiledAt: String {
+        guard let exe = Bundle.main.executableURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: exe.path),
+              let date = attrs[.modificationDate] as? Date else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: date)
+    }
+
+    static var short: String {
+        let t = compiledAt
+        return "v\(version) · \(number)" + (t.isEmpty ? "" : " · \(t)")
+    }
     /// 「装完第一次打开」那条提示条的钥匙
     static let seenKey = "nv.seen.build"
 }

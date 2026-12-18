@@ -223,6 +223,11 @@ private struct MLHeadBar: View {
             Menu {
                 Toggle("每天自动更新", isOn: Binding(get: { lib.autoDaily },
                                                  set: { lib.autoDaily = $0 }))
+                // 4.457：抓帖单独一个开关（默认开，一天只跑一趟）。
+                // 它是这一页里最重的活（网页内核 × 最多 8 帖），关掉就不自动抓了，
+                // 只有下面「现在更新一次」会抓。
+                Toggle("进来时用本机抓当天新帖", isOn: Binding(get: { lib.autoCrawl },
+                                                       set: { lib.autoCrawl = $0 }))
                 Text(lib.lastUpdateText)
                 Button {
                     // 「更新一次」= 先拉站上那份，再用本机补今天的帖。

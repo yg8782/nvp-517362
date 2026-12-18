@@ -3141,12 +3141,27 @@ final class CloudLibrary {
         //
         // 条件卡死：这一格的**所有**挂载目录这一轮都扫到了、没有列失败、没被掐断、
         // 子文件夹也翻完了，才敢拿「这一轮没看到」当依据。少一条都可能把整格误删。
-        if !hadFailure, !aborted {
+        //
+        // 4.457：**跳过也要写一句。**以前整个 if 不成立就一个字都不记，诊断里那两行
+        // 干脆不出现 —— 用户报「已删的片还赖在区里」，我这边看不出到底是
+        // 「对账跑了但没找到该清的」还是「对账压根没跑」，只能再猜一轮。
+        if hadFailure || aborted {
+            let why = aborted ? "这一轮扫盘被掐断" : "这一轮有目录没列出来"
+            for cat in ["115·Lada", "115·LTX"] {
+                CloudLibrary.mirrorReconcileLog[cat] = "这轮跳过（\(why)，不敢拿不完整的目录清片）"
+            }
+        } else {
             for cat in ["115·Lada", "115·LTX"] {
                 let want = mounts
                     .filter { CloudLibrary.plan(for: $0.name)?.cat == cat }
                     .map { CloudLibrary.normalizedFolderName($0.name) }
-                guard !want.isEmpty else { continue }
+                // 这一类目录一个都没挂：库里的片只能靠「上次扫到的」留着，
+                // 网盘里删掉的就清不掉 —— 报告里必须说清，不然听着像功能没做。
+                guard !want.isEmpty else {
+                    CloudLibrary.mirrorReconcileLog[cat] =
+                        "这轮跳过（没挂这一类目录：挂上对应 115 文件夹才会核「网盘里还在不在」）"
+                    continue
+                }
                 if catShort.contains(cat) {
                     CloudLibrary.mirrorReconcileLog[cat] = "这轮跳过（有目录的子文件夹没翻完）"
                     continue
