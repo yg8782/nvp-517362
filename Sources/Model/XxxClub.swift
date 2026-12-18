@@ -1579,6 +1579,18 @@ final class XxxClub: ObservableObject {
         return hit.isEmpty ? nil : hit
     }
 
+    /// 「日期锁定」借：两边都有发行日期、且同一天，再来三个词。
+    /// 只在预热里跑（一次哈希桶 + 词表比对），界面照旧只查表。
+    func coverDateLocked(title: String, studio: String, date: String) -> String? {
+        guard !coverIndex.isEmpty else { return nil }
+        let qDayRaw = date.isEmpty ? MagnetParse.date(title) : date
+        guard !Self.dayKey(qDayRaw).isEmpty else { return nil }
+        guard let raw = coverUncached(title: title, studio: studio, date: date, dateLocked: true) else {
+            return nil
+        }
+        return claimCover(raw, owner: Self.filmKey(title: title, studio: studio, date: date)) ? raw : nil
+    }
+
     /// 后台把「严格借」这一圈跑掉（界面上只做查表）。
     ///
     /// 每条只是一次哈希桶查找 + 词表比对，比模糊借便宜得多；同样每 4ms 让一次 runloop，
@@ -1606,10 +1618,12 @@ final class XxxClub: ObservableObject {
                 let known = strictMemo[mk] != nil
                 coverMemoLock.unlock()
                 if known { continue }
-                let found = coverStrict(title: one.title, studio: one.studio, date: one.date) ?? ""
+                var found = coverStrict(title: one.title, studio: one.studio, date: one.date)
+                if found == nil { found = coverDateLocked(title: one.title, studio: one.studio, date: one.date) }
+                let value = found ?? ""
                 coverMemoLock.lock()
                 if strictMemo.count > 20_000 { strictMemo.removeAll(keepingCapacity: true) }
-                strictMemo[mk] = found
+                strictMemo[mk] = value
                 coverMemoLock.unlock()
                 computed += 1
                 let now = CFAbsoluteTimeGetCurrent()
@@ -1639,7 +1653,13 @@ final class XxxClub: ObservableObject {
         lastStrictSig = ""
     }
 
-    private func coverUncached(title: String, studio: String, date: String) -> String? {
+    /// - Parameter dateLocked: true = **两边都得有发行日期，而且必须同一天**才认。
+    ///   4.465 新增：`Melissa Stratton / Jessi Rae` 那两格的封面以前走模糊借，
+    ///   同一家公司、同一个演员、差几天的两部片会互相配上（用户看到的就是「封面是错的」）。
+    ///   严格借（厂牌+日期+片名）都对不上时，退到这一档 —— 日期必须两边都有且相同，
+    ///   再加「至少撞上三个词」，配错的概率已经很低；日期对不上的一律不借、宁缺勿错。
+    private func coverUncached(title: String, studio: String, date: String,
+                               dateLocked: Bool = false) -> String? {
         // 一、厂牌+日期+片名全对上，最可靠
         let key = Self.filmKey(title: title, studio: studio, date: date)
         let parts = key.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
@@ -1665,6 +1685,8 @@ final class XxxClub: ObservableObject {
             for c in coverNameIndex[nlead] ?? [] {
                 // 日期两边都认得出却对不上 = 不是同一部，直接不要
                 if !qDay.isEmpty, !c.day.isEmpty, qDay != c.day { continue }
+                // 日期锁定档：候选那条自己没日期就跳过（没法证明是同一天）
+                if dateLocked, c.day.isEmpty { continue }
                 let b = c.tokens.filter { !$0.allSatisfy { $0.isNumber } }
                 let sim = CoverStore.titleSimilarity(a, b)
                 guard sim >= 0.6 else { continue }
@@ -1705,6 +1727,7 @@ final class XxxClub: ObservableObject {
             guard i >= 0, i < coverPool.count else { continue }
             let c = coverPool[i]
             if !qDay.isEmpty, !c.day.isEmpty, qDay != c.day { continue }
+            if dateLocked, c.day.isEmpty { continue }
             // 粗筛：连 need 个词都撞不上，后面那套逐词前缀比较根本不用跑。
             // 这一句把「四千条里几百个候选 × 每条几十个词」降到「几十个候选」。
             // 留一格余量（need-1）：`coverage` 还认「一方是另一方的前缀」
