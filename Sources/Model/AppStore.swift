@@ -60,6 +60,9 @@ struct ListStageStats: Sendable {
 /// 全局状态：片单、分类、搜索、收藏、观看记录。
 @MainActor
 final class AppStore: ObservableObject {
+    /// 4.458：这一轮启动有没有从盘上兜回上一次那份片单（诊断用，0 = 没兜到）。
+    private(set) var libraryFromCache = 0
+
     @Published var items: [VideoItem] = [] {
         didSet {
             invalidateFilter()
@@ -406,11 +409,13 @@ final class AppStore: ObservableObject {
         // 以前这里要读收藏文件、解析包里 280KB 的免登录索引、起本地库扫描，
         // 再挂五条 Combine 订阅；模拟器上这一段是 2.4 秒，真机 A10X 上要翻倍。
         // 现在 init 只建对象，真正的初始化等第一帧出来再做（`bootstrap`）。
-        BootGate.shared.afterFirstFrame { [weak self] in
+        BootGate.shared.afterFirstFrame("主库初始化 bootstrap") { [weak self] in
             Task { @MainActor in
                 // 先让壳换成真界面，再读盘/挂订阅（4.336/386）
                 try? await Task.sleep(nanoseconds: 150_000_000)
+                let t0 = CFAbsoluteTimeGetCurrent()
                 await self?.bootstrap()
+                NVTrace.bootLedgerAdd("bootstrap 总计", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
             }
         }
     }
@@ -435,9 +440,12 @@ final class AppStore: ObservableObject {
         var segAt = CFAbsoluteTimeGetCurrent()
         func lap(_ name: String) {
             let ms = (CFAbsoluteTimeGetCurrent() - segAt) * 1000
+            // 4.458：每一段都记账（诊断报告里按慢的排出来），不只记 >150ms 的。
+            NVTrace.bootLedgerAdd("启动·" + name, ms)
             if ms > 150 { NVTrace.mark("boot-bootstrap-seg", "\(name) \(Int(ms.rounded()))ms") }
             segAt = CFAbsoluteTimeGetCurrent()
         }
+        NVTrace.step("启动·读偏好")
         loadPrefs()
         lap("读偏好")
         // 4.425：厂牌 / 场景解析的缓存一开始就在后台接回来。
@@ -447,16 +455,22 @@ final class AppStore: ObservableObject {
         // 这里在后台读（几百毫秒），跟下面几段并行，界面不受影响。
         DispatchQueue.global(qos: .utility).async {
             VideoItem.installStudioDisk()
+            // 4.458：包内封面索引（3677 个文件的目录枚举 + 建表）也在后台先建好。
+            // 以前是第一次渲染卡片时才建，正好压在主线程启动那一下。
+            _ = CoverBundle.url(forCode: "__warm__")
         }
         try? await Task.sleep(nanoseconds: 8_000_000)
         missavNewIDs = Set(UserDefaults.standard.stringArray(forKey: Self.missavNewIDKey) ?? [])
         // 免登录索引：Lada / LTX 番号一命中就直接给直链，点开就能播
+        NVTrace.step("启动·免登录索引")
         FreeSource.shared.loadBundled()
         lap("免登录索引")
         try? await Task.sleep(nanoseconds: 8_000_000)
+        NVTrace.step("启动·本地库快照")
         localItems = LocalLibrary.shared.items
         lap("本地库快照")
         try? await Task.sleep(nanoseconds: 8_000_000)
+        NVTrace.step("启动·挂订阅")
         localSub = LocalLibrary.shared.$items
             .receive(on: DispatchQueue.main)
             .sink { [weak self] list in
@@ -559,10 +573,59 @@ final class AppStore: ObservableObject {
             }
 
         lap("挂订阅")
+        // 4.458：**先把上一次那份片单从盘上接回来，立刻铺屏。**
+        //
+        // 12-18 报告：`库 0 条 · 从磁盘读回：否 · 建表实况：还没启动`，
+        // 而磁力库自己有 2263 部 —— 说明 App 起来了、界面在了，主片单一条都没进来。
+        // 主片单以前是纯联网拉的，站慢一拍 / 网络抽一下，打开就是个空壳
+        // （界面停在「正在取片单…」），看着就是「打开直接卡死」。
+        // 现在盘上那份先用起来，网络回来再替换；解析放后台，不占主线程。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let cached = VaultAPI.cachedLibrary()
+            DispatchQueue.main.async {
+                guard let self, let cached, self.remoteItems.isEmpty else { return }
+                self.remoteItems = cached.items
+                self.libraryFromCache = cached.items.count
+                NVTrace.mark("boot-library-cache",
+                             "本地缓存兜底 \(cached.items.count) 条 · \(Int(cached.age / 60)) 分钟前那份")
+                self.scheduleRebuild(0.05)
+            }
+        }
         // 这一轮已经错过了数据源开口的前几拍：先把手上有的合并一次
         scheduleRebuild(0.05)
         lap("排首次合并")
         NVTrace.mark("boot-store-bootstrap-done", "\(localItems.count) 部本地")
+
+        // 4.458：**空库救援。**
+        //
+        // 用户报「新版打开直接卡死」，最实在的一种情形就在这份报告里：
+        // `库 0 条 · 位图表 0 行 · 从磁盘读回：否 · 建表实况：还没启动`，
+        // 同时「这一轮批活已被掐停」。库是空的 → 位表没得建 → 每个区都现算 → 点哪都不动。
+        // 空库等于这轮打不开，所以到点还空就别管闸了：放开批活，重拉一次片单。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, self.items.isEmpty else { return }
+            NVTrace.mark("empty-library-rescue",
+                         "启动 15 秒还是空库 → 放开批活并重拉片单")
+            HeavyGuard.reset()
+            Task { @MainActor in await self.reload() }
+        }
+
+        // 4.458：**预热救援。**
+        //
+        // 报告里「这一轮批活已被掐停」和「建表实况：还没启动」是连在一起的：
+        // 看门狗一拉闸，建位表这串活也停了；位表不建，每切一个区都要在主线程上
+        // 现算 14 条判定 —— 这就是用户说的「切区卡几分钟、手划不动」。
+        // 以前只有用户自己去点顶栏那行「轻量模式 · 点这里恢复」才会重开，
+        // 不会有人去点。现在启动 30 秒自查：库里有片、位表却没建全 → 收回一次闸接着建。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, !self.items.isEmpty else { return }
+            let st = VideoItem.maskStats
+            guard !st.complete else { return }
+            NVTrace.mark("warm-rescue",
+                         "启动 30 秒位表还没建全（\(st.rows) 行）→ 收回一次闸重跑预热")
+            HeavyGuard.reset()
+            VideoItem.warmFactsInBackground(self.items)
+        }
     }
 
     /// 站上带官方海报的条目，按片名前两个词建索引：
@@ -1528,10 +1591,43 @@ final class AppStore: ObservableObject {
             }
         } catch {
             self.errorText = (error as? LocalizedError)?.errorDescription ?? "连不上站点"
+            // 4.458：连不上站点时，**盘上那份先接进来**——不能再出现「打开是空壳、
+            // 界面停在『正在取片单…』」那种死样子（那就是用户说的「打开直接卡死」）。
+            await adoptLibraryCacheIfEmpty()
             // 站点连不上也要把手上的东西铺出来
             if items.isEmpty {
                 rebuild()
             }
+            // 拉失败不等于结束：4 秒、10 秒各再试一次（机场抽风、站点重启都能自愈），
+            // 试完还不行就老实停在缓存那一版，别一直转圈。
+            scheduleLibraryRetry()
+        }
+    }
+
+    /// 4.458：把上一次那份片单从盘上接回来（解析在后台，主线程只负责赋值）。
+    private func adoptLibraryCacheIfEmpty() async {
+        guard remoteItems.isEmpty else { return }
+        let cached = await Task.detached(priority: .userInitiated) {
+            VaultAPI.cachedLibrary()
+        }.value
+        guard let cached, remoteItems.isEmpty else { return }
+        remoteItems = cached.items
+        libraryFromCache = cached.items.count
+        NVTrace.mark("library-cache",
+                     "拉片单没成，用本地缓存 \(cached.items.count) 条 · \(Int(cached.age / 60)) 分钟前")
+        rebuild()
+    }
+
+    private var libraryRetry = 0
+
+    /// 4.458：片单拉失败的自动重试（最多两次）。
+    private func scheduleLibraryRetry() {
+        guard libraryRetry < 2 else { return }
+        libraryRetry += 1
+        let wait: Double = libraryRetry == 1 ? 4 : 10
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in await self.reload() }
         }
     }
 

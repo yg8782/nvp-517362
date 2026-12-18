@@ -33,7 +33,8 @@ final class BootGate {
     /// 到底是谁把它们拖住了，光有一个总秒数看不出来。现在把空窗单独记一笔。
     private var releasedAt: Date?
     /// 排队等首帧之后再跑的重活
-    private var deferred: [() -> Void] = []
+    /// 4.458：每件带上名字 —— 诊断报告要能说出「启动时哪一件按住了主线程」。
+    private var deferred: [(String, () -> Void)] = []
     /// 4.339/389：安全模式期间把队列**扣住**，不放行。
     ///
     /// 388 的毛病：安全模式下各处直接 return，队列里一件都没有 —— 结果用户点
@@ -182,18 +183,21 @@ final class BootGate {
         NVTrace.mark("boot-gate-flush", "\(reason) · \(list.count) 件")
         // 第一件再等 0.4 秒：真界面刚挂上，先让它至少提交出一帧、把「正在打开…」换掉，
         // 再往上压 14416 条合并那种整库批活。以前是零延迟，等于挂载和批活挤在同一帧。
-        for (i, f) in list.enumerated() {
+        for (i, pair) in list.enumerated() {
+            let (label, f) = pair
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.2) {
                 // 4.378/428：每件都打上阶段名 + 记耗时。
                 // 427 报告里启动那一段「main-hang 1s→7s，停在 boot-gate-flush」——
                 // 六件排队的活里到底是哪一件把主线程按住七秒，报告里一个字都没有，
                 // 只能靠人猜。现在卡住时阶段名就是「启动重活·第 N 件」，
                 // 哪件同步超过 250ms 也会在留痕里留一行，下一份报告直接点名。
-                let name = "启动重活·第\(i + 1)件"
+                let name = label.isEmpty ? "启动重活·第\(i + 1)件" : label
                 NVStage.enter(name)
                 let t0 = CFAbsoluteTimeGetCurrent()
                 f()
                 let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                // 4.458：每一件都记账（诊断报告按慢的排出来），不再只记 >250ms 的那种。
+                NVTrace.bootLedgerAdd(name, ms)
                 if ms > 250 {
                     NVTrace.note("boot-item-slow \(name) 同步占了 \(Int(ms.rounded()))ms 主线程")
                 }
@@ -206,14 +210,23 @@ final class BootGate {
     /// 已经放行了的，也**排到主队列下一拍**再执行 —— 不在调用者栈里直接回调，
     /// 免得某个单例在自己的 init 里调它、又回调到自己身上（`shared` 还没赋值）。
     func afterFirstFrame(_ f: @escaping () -> Void) {
+        afterFirstFrame("", f)
+    }
+
+    /// 4.458：带名字的排队 —— 名字会进启动账本，诊断报告里直接点名是哪一件慢。
+    func afterFirstFrame(_ label: String, _ f: @escaping () -> Void) {
         lock.lock()
         if !flushed {
-            deferred.append(f)
+            deferred.append((label, f))
             lock.unlock()
             return
         }
         lock.unlock()
-        DispatchQueue.main.async { f() }
+        DispatchQueue.main.async {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            f()
+            NVTrace.bootLedgerAdd(label, (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        }
     }
 
     /// 用户点「尝试正常启动」：把熔断计数清掉，下次按正常启动

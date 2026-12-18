@@ -39,17 +39,17 @@ struct NightVaultApp: App {
         // 这样打开客户端的那一刻就已经是登录状态，播放页 / 115 页 / 挂载页谁都不用再摸磁盘。
         // 4.335/384：115 登录态要读好几份文件（主份 + 几个备份互校），
         // 这笔磁盘 I/O 不再算进首帧预算，等第一帧出来再读。
-        BootGate.shared.afterFirstFrame {
+        BootGate.shared.afterFirstFrame("115 登录态读盘") {
             Task { @MainActor in Cloud115Session.shared.preload() }
         }
         // 115 保管端：开了开关的话，App 一起来就得在跑（它是别的设备的取票口）。
         // 放到首帧之后再起，不抢启动那口气。
-        BootGate.shared.afterFirstFrame {
+        BootGate.shared.afterFirstFrame("115 保管端起服务") {
             Cloud115Bridge.shared.ensureRunning()
         }
         // 115 借票（这台当客户端）：开了开关就把上次借到的那张票先塞回本机，
         // 界面立刻是登录态，然后后台跟保管端对一次拿新的。
-        BootGate.shared.afterFirstFrame {
+        BootGate.shared.afterFirstFrame("115 借票") {
             Cloud115Borrower.shared.boot()
         }
         // 字幕库里那些「名字写着 zh、内容其实是英文」的老文件，开机挪到 en/ 去。
@@ -65,7 +65,7 @@ struct NightVaultApp: App {
         // 这条链在真机上曾经把首个场景更新顶过 10 秒（系统直接收进程 = 打开就闪退）。
         // 现在让它等首帧，而且安全模式下这一轮干脆不碰。
         if !BootGate.shared.safeMode {
-            BootGate.shared.afterFirstFrame {
+            BootGate.shared.afterFirstFrame("官网总账") {
                 Task.detached(priority: .utility) {
                     // 4.388：以前这里是不带 force 的 `loadIfNeeded()`，
                     // 而 bootstrap 已经先用缓存把 ready 置真了 —— 这句等于永远直接返回，
@@ -80,7 +80,7 @@ struct NightVaultApp: App {
         // 以前只有点进「磁力库」那一页才会对网络，App 挂着不动、隔天再点进去，
         // 看到的还是昨天那份。现在开机后自己在后台看一眼：跨天就换新片单。
         // 等 15 秒再动，别跟登录、片单、周更抢那点网络。
-        BootGate.shared.afterFirstFrame {
+        BootGate.shared.afterFirstFrame("磁力库每日更新") {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 await MagnetLibrary.shared.dailyRefreshIfNeeded()
@@ -95,7 +95,7 @@ struct NightVaultApp: App {
         // 他要是习惯直接退出再打开，网盘那份就永远停在最后一次手动同步那天。
         // 现在冷启动也扫一次（等 25 秒，排在登录 / 片单 / 磁力后面，别抢网络）。
         if !BootGate.shared.safeMode {
-            BootGate.shared.afterFirstFrame {
+            BootGate.shared.afterFirstFrame("115 快扫") {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 25_000_000_000)
                     await CloudLibrary.shared.quickSyncIfStale()

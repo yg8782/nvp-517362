@@ -44,10 +44,59 @@ struct VaultAPI {
         return try AES.GCM.open(box, using: key)
     }
 
-    private static func fetchData(_ path: String, root: String) async throws -> Data {
+    /// 片单本地缓存（4.458）。
+    ///
+    /// 12-18 那份诊断是决定性证据：`库 0 条 · 位图表 0 行 · 从磁盘读回：否 ·
+    /// 建表实况：还没启动`，而这一区自己有数据（磁力库 2263 部）。
+    /// 也就是说 **App 起来了、界面在了，主片单一条都没进来**——
+    /// 而主片单以前是「每次启动纯联网拉、没有任何本地兜底」：
+    /// 站慢一拍、或者那一下网络不好，打开就是一个空壳（界面写「正在取片单…」），
+    /// 用户看到的就是「打开直接卡死」。设备上明明存着上一次的整份片单，却不用。
+    ///
+    /// 现在：拉成功就落一份到缓存目录，启动时先把这份读出来铺上屏，
+    /// 网络那份回来再替换。断网、站挂、机场抽风，打开都有片。
+    static var cacheURL: URL? {
+        guard let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        else { return nil }
+        return d.appendingPathComponent("nv-library-cache.json")
+    }
+
+    private static let cacheQ = DispatchQueue(label: "nv.library.cache", qos: .utility)
+
+    /// 把这次拿到的片单原样落盘（后台队列，不占启动那几秒）。
+    static func saveCachedLibrary(_ data: Data) {
+        guard data.count > 1024, let u = cacheURL else { return }
+        cacheQ.async {
+            try? data.write(to: u, options: .atomic)
+        }
+    }
+
+    /// 读上一次那份片单。**必须在后台线程调**（几十 MB 的 JSON 解析，主线程会卡）。
+    static func cachedLibrary() -> (items: [VideoItem], age: TimeInterval)? {
+        guard let u = cacheURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: u.path),
+              let mtime = attrs[.modificationDate] as? Date,
+              let data = try? Data(contentsOf: u, options: .alwaysMapped)
+        else { return nil }
+        guard let rootObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawItems = rootObj["items"] as? [[String: Any]]
+        else { return nil }
+        let items = rawItems.compactMap { VideoItem(json: $0) }.filter { item in
+            !item.tags.contains { tag in
+                let t = tag.lowercased().replacingOccurrences(of: " ", with: "")
+                return t == "slayed" || t == "vixenplus" || t == "vixen+"
+            }
+        }
+        guard !items.isEmpty else { return nil }
+        return (items, Date().timeIntervalSince(mtime))
+    }
+
+    static func fetchData(_ path: String, root: String) async throws -> Data {
         guard let url = URL(string: root + path) else { throw VaultError.badURL }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 25
+        // 4.458：25 秒 → 12 秒。等 25 秒才认输，界面上就是「正在取片单…」干转半分钟；
+        // 早点失败早点走缓存 / 重试，比硬等强。
+        req.timeoutInterval = 12
         req.setValue("NightVault/2.0 (iPad)", forHTTPHeaderField: "User-Agent")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (data, response) = try await URLSession.shared.data(for: req)
@@ -75,6 +124,8 @@ struct VaultAPI {
         else {
             throw VaultError.emptyLibrary
         }
+        // 拉到了就落一份到本地：下次启动先拿它铺屏，不用干等网络（见 cacheURL 那段）。
+        saveCachedLibrary(data)
 
         let all = rawItems.compactMap { VideoItem(json: $0) }
         // 不收录 Slayed、Vixen Plus 系列

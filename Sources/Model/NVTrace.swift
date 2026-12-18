@@ -272,6 +272,36 @@ enum NVLiteUI {
 enum NVTrace {
     /// 4.454：最近一次「批活把主线程按住」的结论（诊断报告读它）。
     nonisolated(unsafe) static var lastHeavyAbort = ""
+
+    // MARK: - 4.458 启动分段账本
+    //
+    // 12-18 那份报告只写「这一轮批活已被掐停 · 最近一次：2s 时停在「启动」」——
+    // 2 秒是真的，可「启动」这一段里塞着七八件活（读偏好、免登录索引、本地库快照、
+    // 115 登录态、片墙、总账、磁力库…），报告一个字都分不出来是哪一件按住了主线程。
+    // 连着几版就是这么猜的。
+    // 现在每一件都记一笔（名字 + 同步耗时 + 是不是后台 Task），报告里按慢的排出来。
+    private static let bootLedgerLock = NSLock()
+    nonisolated(unsafe) private static var bootLedger: [(String, Double)] = []
+
+    static func bootLedgerAdd(_ name: String, _ ms: Double) {
+        guard !name.isEmpty else { return }
+        bootLedgerLock.lock()
+        bootLedger.append((name, ms))
+        if bootLedger.count > 30 { bootLedger.removeFirst(bootLedger.count - 30) }
+        bootLedgerLock.unlock()
+    }
+
+    static var bootLedgerText: String {
+        bootLedgerLock.lock()
+        let snap = bootLedger
+        bootLedgerLock.unlock()
+        guard !snap.isEmpty else { return "" }
+        return snap.sorted { $0.1 > $1.1 }
+            .prefix(8)
+            .map { "\($0.0) \(Int($0.1.rounded()))ms" }
+            .joined(separator: " · ")
+    }
+
     private enum K {
         static let alive = "nv.trace.alive"
         static let last = "nv.trace.last"
