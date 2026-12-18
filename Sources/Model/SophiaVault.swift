@@ -143,8 +143,19 @@ enum SophiaVault {
 
     /// 带缓存的挑片：界面每画一次都要数字（头上一行统计、分页判断），
     /// 三千多条每次重挑一遍是白烧 —— 片单没变就直接拿上次那份。
-    private static var cacheKey = ""
-    private static var cacheList: [VideoItem] = []
+    ///
+    /// 4.466：**从「单槽」改成「最近 4 份」。**
+    ///
+    /// 12-19 那份 4.465 报告里有一条 27 秒的主线程卡顿（自检「等下一区」本该 500ms，
+    /// 实际等了 27744ms，进 LTXDA 合集 前）。时间线一摆出来就清楚了：卡顿紧跟在
+    /// Sophia 区之后，这一段没有任何阶段打点 —— 是这一格自己的活：
+    ///   界面 `rebuild()` 拿的是 `explodedVideoItems()`（摊开后的全量版本），
+    ///   顶栏 `headerCountText` 拿的是 `store.items` —— 两份片单交替调 `pickCached`，
+    ///   而这里只有**一个槽**，key 一变就从头 `pick(from:)` 把两万多条重认一遍，
+    ///   下一次换回另一份又重认一遍，来回抖。每次几秒 × 来回几次 = 卡住半分钟。
+    /// 现在留最近 4 份 key → 两份交替也各自命中，不再互相顶掉。
+    private static var cacheEntries: [String: [VideoItem]] = [:]
+    private static var cacheOrder: [String] = []
     /// 预热现在会在后台线程也调一次（整库认名字要几秒，不能再压在主线程），
     /// 跟界面那条调用会撞在一起，读写这把锁。
     private static let cacheLock = NSLock()
@@ -156,16 +167,21 @@ enum SophiaVault {
         let mid = all.count > 2 ? all[all.count / 2].id : ""
         let key = "\(all.count)|\(all.first?.id ?? "")|\(all.last?.id ?? "")|\(mid)"
         cacheLock.lock()
-        if key == cacheKey {
-            let hit = cacheList
+        if let hit = cacheEntries[key] {
             cacheLock.unlock()
             return hit
         }
         cacheLock.unlock()
         let list = pick(from: all)
         cacheLock.lock()
-        cacheKey = key
-        cacheList = list
+        if cacheEntries[key] == nil {
+            cacheEntries[key] = list
+            cacheOrder.append(key)
+            while cacheOrder.count > 4 {
+                let old = cacheOrder.removeFirst()
+                cacheEntries.removeValue(forKey: old)
+            }
+        }
         cacheLock.unlock()
         return list
     }

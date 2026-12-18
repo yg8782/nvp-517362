@@ -85,6 +85,7 @@ enum StudioDisk {
         }
         lastLoadedRows = raw.rows.count
         lastLoadedScenes = raw.scenes.count
+        noteBestRows(raw.rows.count)
         lastLoadNote = "读到厂牌 \(raw.rows.count) 行 · 场景 \(raw.scenes.count) 条"
             + (raw.catalogReady ? " · 总账已就绪" : " · 总账未就绪（只当占位）")
             + " · \(ms)ms"
@@ -259,12 +260,42 @@ enum StudioDisk {
         return d
     }
 
+    /// 4.466：**「这份缓存最多到过多少行」记进 UserDefaults，不再只看盘上那个文件头。**
+    ///
+    /// 12-19 那份 4.465 报告又出现了老戏：`这次读 读到厂牌 0 行 · 场景 3333 条`，
+    /// 可同一行后面写着 `上次存 已存厂牌 22919 行（970KB · 回读校验通过）`。
+    /// 4.462 那道「盘上那份比这次大 4 倍就不动它」没拦住，因为它是**只看盘上文件头**：
+    /// 只要盘上那份先被清成 0 行（或者压根没写成功过），守卫就以为「盘上本来就没有」，
+    /// 空快照照样写下去；再加上两次异步存盘同时读文件头、各自都判定「可以写」，
+    /// 谁后落盘谁赢 —— 0 行那份赢了，下一次开机又得从头算 2.5 万条厂牌。
+    ///
+    /// 现在两道一起上：
+    /// · 写盘整段加锁（两次异步存盘不再抢着写）；
+    /// · 「见过的最好记录」落进 UserDefaults，盘上文件没了也记得 ——
+    ///   本次这份不到历史最好记录的四分之一（或厂牌直接是 0 行）就一律不覆盖。
+    private static let saveLock = NSLock()
+    private static let bestRowsKey = "nv.studio.bestRows"
+
+    private static var bestRowsEver: Int {
+        let remembered = UserDefaults.standard.integer(forKey: bestRowsKey)
+        let onDisk = headerCounts(from: primaryURL)?.rows ?? 0
+        return max(remembered, onDisk)
+    }
+
+    private static func noteBestRows(_ n: Int) {
+        guard n > 0 else { return }
+        let old = UserDefaults.standard.integer(forKey: bestRowsKey)
+        if n > old { UserDefaults.standard.set(n, forKey: bestRowsKey) }
+    }
+
     static func save(rows: [String: Row], scenes: [String: WesternScene.Info],
                      catalogReady: Bool) {
         guard !rows.isEmpty || !scenes.isEmpty else {
             lastSaveNote = "这一轮没有可写的解析结果"
             return
         }
+        saveLock.lock()
+        defer { saveLock.unlock() }
         // 4.462：**不许用一份小得离谱的快照盖掉盘上那份好的。**
         //
         // 12-18 那份 4.461 报告：
@@ -275,8 +306,19 @@ enum StudioDisk {
         // 而这里的老守卫只要求「两个都不全空」，于是照写不误。
         // 结果就是下一次开机又得把 2.5 万条厂牌从头算一遍 —— `等预热 80919ms` 的老路。
         //
-        // 现在写之前只看 19 字节的文件头（不解码整份）：盘上那份比这次大得多，就不动它。
-        if let cur = headerCounts(from: primaryURL) ?? headerCounts(from: fallbackURL) {
+        // 现在写之前看两处：盘上那份的 19 字节文件头 + UserDefaults 里记着的历史最好成绩。
+        // 任何一处说「以前比这份全得多」，就不动它（4.466）。
+        let curHeader = headerCounts(from: primaryURL) ?? headerCounts(from: fallbackURL)
+        let best = bestRowsEver
+        if best > 500 && rows.count * 4 < best {
+            lastSaveNote = "跳过覆盖（以前存过 厂牌 \(best) 行；这次只有 \(rows.count) 行 / \(scenes.count) 条）"
+            return
+        }
+        if rows.isEmpty {
+            lastSaveNote = "跳过覆盖（这次厂牌是 0 行 / 场景 \(scenes.count) 条，不拿空表盖盘上那份）"
+            return
+        }
+        if let cur = curHeader {
             let rowsShrunk = cur.rows > 500 && rows.count * 4 < cur.rows
             let scenesShrunk = cur.scenes > 500 && scenes.count * 4 < cur.scenes
             if rowsShrunk || scenesShrunk {
@@ -299,6 +341,7 @@ enum StudioDisk {
         lastSavedBytes = d.count
         if let back = readBinary(from: url), back.rows.count == rows.count,
            back.scenes.count == scenes.count, back.schema == schema {
+            noteBestRows(rows.count)
             lastSaveNote = "已存厂牌 \(rows.count) 行 · 场景 \(scenes.count) 条"
                 + "（\(d.count / 1024)KB · 回读校验通过）"
         } else {

@@ -198,7 +198,15 @@ enum ZoneDiag {
         var wallCovers = Set<String>()
         let snap = VideoItem.maskSnapshot()
         var scanned = 0
-        var sinceYield = 0
+        // 4.466：**按时间让，不按条数让。**
+        //
+        // 12-19 那份 4.465 报告：`点诊断：2211ms · 其中主线程卡 1029ms`，
+        // 判定那一行因此写着「不通过（≥500ms，这版不能发）」。
+        // 以前是「每 40 条交一次控制权」，可一位条的代价不固定 —— 位表没建全时
+        // 一条 `inZone` 要按规则现算（欧美TVB 还要对官网总账逐场比），
+        // 40 条就是 1 秒，一口气按住主线程一整秒。改成占用超过 20 毫秒就让，
+        // 单次占用从此跟「一条多贵」无关。
+        var sliceAt = CFAbsoluteTimeGetCurrent()
         for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
             if scanned >= 600 { break }
             scanned += 1
@@ -209,13 +217,10 @@ enum ZoneDiag {
                                             date: it.date) != nil {
                 wallCovers.insert(it.id)
             }
-            // 4.424：**每 40 条让出一帧。** 600 条 × 一次缓存查找 ≈ 0.9ms（压测实测），
-            // 一口气跑完就是 547ms 的主线程僵住 —— 用户点「诊断」那一下就是它。
-            // 分段让路之后，整份报告还是同一个时刻的快照，只是不再按住界面。
-            sinceYield += 1
-            if sinceYield >= 40 {
-                sinceYield = 0
-                try? await Task.sleep(nanoseconds: 2_000_000)
+            if (CFAbsoluteTimeGetCurrent() - sliceAt) * 1000 > 20 {
+                sliceAt = CFAbsoluteTimeGetCurrent()
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 1_000_000)
             }
         }
         return await Task.detached(priority: .userInitiated) {

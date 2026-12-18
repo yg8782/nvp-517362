@@ -34,6 +34,8 @@ struct SophiaSpecialView: View {
     @State private var coverMap: [String: URL] = [:]
     /// 合并封面表重建的那一个任务（见 scheduleCovers）
     @State private var coverWork: DispatchWorkItem?
+    /// 4.466：后台挑片那一条（见 rebuild）
+    @State private var pickTask: Task<Void, Never>?
 
     private var shown: [VideoItem] {
         let k = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -106,12 +108,29 @@ struct SophiaSpecialView: View {
     private func rebuild() {
         // 主片库把「同一部片的 4K / 1080 / 中字」合成了一条，专题这边看不到被合并掉的版本，
         // 也就挑不出最高画质。这里拿摊开后的全量版本再交给 SophiaVault 去重。
+        //
+        // 4.466：**重活挪到后台。** 12-19 那份报告里那条 27 秒主线程卡顿就在这一格：
+        // `.task { rebuild() }` 在主线程上把两万多条摊开、认人、挑片，再搭封面表 ——
+        // 自检切进来那一下整个人僵住（「等下一区 本该 500ms · 实际 27744ms」）。
+        // 现在先用缓存里那份把屏铺上，全量那份在后台算好再换上来。
         let flat = CloudLibrary.shared.explodedVideoItems()
         let pool = flat.isEmpty ? store.items : flat
-        let list = SophiaVault.pickCached(from: pool)
-        all = list
-        loading = list.isEmpty && store.items.isEmpty
-        rebuildCovers()
+        let quick = SophiaVault.pickCached(from: store.items)
+        if !quick.isEmpty {
+            all = quick
+            loading = false
+            rebuildCovers()
+        }
+        pickTask?.cancel()
+        pickTask = Task { @MainActor in
+            let list = await Task.detached(priority: .userInitiated) {
+                SophiaVault.pick(from: pool)
+            }.value
+            guard !Task.isCancelled else { return }
+            all = list
+            loading = list.isEmpty && store.items.isEmpty
+            rebuildCovers()
+        }
     }
 
     /// 这一格「一部片一张图」的最终表。

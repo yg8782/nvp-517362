@@ -2337,6 +2337,9 @@ struct VideoItem: Identifiable, Hashable {
         let rows = exportStudioDisk()
         let scenes = WesternScene.exportCache()
         if rows.isEmpty && scenes.isEmpty { return }
+        // 4.466：厂牌一行都没有、只有场景 —— 这种快照写下去就是「读到厂牌 0 行」那份坏文件，
+        // 直接不发起（见 StudioDisk.save 那段的现场）。
+        if rows.isEmpty { return }
         StudioDisk.saveAsync(rows: rows, scenes: scenes, catalogReady: catalogReady)
     }
 

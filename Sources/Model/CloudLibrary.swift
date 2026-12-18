@@ -3516,7 +3516,16 @@ final class CloudLibrary {
     /// 它得先能看见所有版本，不然 4K 被合成了备选，专区里就只剩 1080。
     ///
     /// 同步执行、当场还原，不会有别的地方看到这个临时状态。
+    ///
+    /// 4.466：按片库签名缓存。以前每进一次 Sophia 区（`.task { rebuild() }`）
+    /// 都要把两万多条重新摊开 + 逐条建条目，全在主线程上 —— 自检那份 27 秒卡顿
+    /// 有一半是它。片库没变就直接用上一份。
+    private var explodedRev = -1
+    private var explodedCache: [VideoItem] = []
+
     func explodedVideoItems() -> [VideoItem] {
+        let sig = itemsSignature
+        if sig == explodedRev { return explodedCache }
         let backup = nodes
         var flat: [Node] = []
         for n in backup {
@@ -3537,6 +3546,8 @@ final class CloudLibrary {
         nodes = flat
         let out = buildVideoItems()
         nodes = backup
+        explodedCache = out
+        explodedRev = sig
         return out
     }
 
