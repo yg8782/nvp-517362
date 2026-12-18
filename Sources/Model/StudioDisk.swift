@@ -104,6 +104,29 @@ enum StudioDisk {
         return decode(d, quiet: quiet)
     }
 
+    /// 只读 19 字节文件头，拿「盘上这份有多少行」——不解码整份（几百毫秒）。
+    ///
+    /// 用途只有一个：写盘前判断这次要写的是不是比盘上那份小得离谱（4.462）。
+    private static func headerCounts(from url: URL?) -> (rows: Int, scenes: Int)? {
+        guard let url else { return nil }
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        guard let d = try? h.read(upToCount: 19), d.count >= 19 else { return nil }
+        let b = [UInt8](d)
+        for (i, m) in magic.enumerated() where b[i] != m { return nil }
+        var p = magic.count
+        guard b[p] == formatVersion else { return nil }
+        p += 1
+        func i32at(_ q: Int) -> Int {
+            Int(Int32(bitPattern: UInt32(b[q]) | (UInt32(b[q + 1]) << 8)
+                        | (UInt32(b[q + 2]) << 16) | (UInt32(b[q + 3]) << 24)))
+        }
+        let rows = i32at(p + 5)          // schema(4) + 总账标记(1) 之后
+        let scenes = i32at(p + 9)
+        guard rows >= 0, scenes >= 0 else { return nil }
+        return (rows, scenes)
+    }
+
     /// 从字节解出内容。落盘往返自检走的是同一条路 —— 存的格式要是读不回来，这里就会说话。
     private static func decode(_ d: Data, quiet: Bool = false) -> Raw? {
         func note(_ s: String) { if !quiet { lastLoadNote = s } }
@@ -241,6 +264,26 @@ enum StudioDisk {
         guard !rows.isEmpty || !scenes.isEmpty else {
             lastSaveNote = "这一轮没有可写的解析结果"
             return
+        }
+        // 4.462：**不许用一份小得离谱的快照盖掉盘上那份好的。**
+        //
+        // 12-18 那份 4.461 报告：
+        //   `厂牌缓存落盘：这次读 读到厂牌 0 行 · 场景 2 条 · 4ms`
+        //   `上次存 已存厂牌 22900 行 · 场景 4360 条（970KB · 回读校验通过）`
+        // 盘上那份 970KB 的好文件被一份「0 行 + 2 条场景」盖了 —— 覆盖源是自检压测收尾
+        // 的 `restoreAfterStress`：那一次快照里 `studioRows` 恰好是空的，`scenes` 只有两条，
+        // 而这里的老守卫只要求「两个都不全空」，于是照写不误。
+        // 结果就是下一次开机又得把 2.5 万条厂牌从头算一遍 —— `等预热 80919ms` 的老路。
+        //
+        // 现在写之前只看 19 字节的文件头（不解码整份）：盘上那份比这次大得多，就不动它。
+        if let cur = headerCounts(from: primaryURL) ?? headerCounts(from: fallbackURL) {
+            let rowsShrunk = cur.rows > 500 && rows.count * 4 < cur.rows
+            let scenesShrunk = cur.scenes > 500 && scenes.count * 4 < cur.scenes
+            if rowsShrunk || scenesShrunk {
+                lastSaveNote = "跳过覆盖（盘上那份更全：厂牌 \(cur.rows) 行 / 场景 \(cur.scenes) 条，"
+                    + "这次只有 \(rows.count) 行 / \(scenes.count) 条）"
+                return
+            }
         }
         let d = encode(rows: rows, scenes: scenes, catalogReady: catalogReady)
         var wrote: URL?

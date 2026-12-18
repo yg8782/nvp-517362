@@ -98,6 +98,7 @@ final class NVSelfCheck: ObservableObject {
         NVSelfCheckProbe.shared.start()
         NVSelfCheckProbe.shared.setPhase("开始")
         NVStage.reset()
+        NVStage.clearTimeline()   // 4.462：时间线只在自检开跑时清，收尾那次 reset 不能清（报告在它之后生成）
 
         // 一开跑就先落一份（哪怕还是空的）：云端至少能确认「自检真的起来了」。
         Self.writePartial(version: Self.versionText, began: began,
@@ -578,13 +579,24 @@ final class NVSelfCheck: ObservableObject {
                           "topSegShare": segTotal > 0 ? topSeg.ms / segTotal : 0,
                           "pageNote": pageNote,
                           "sample": samples])
+            // 4.462：115 库那格 0 条时，直接把「为什么空」写在行尾。
+            // 12-18 连着两份报告（4.459 / 4.461）都写着「115 库：0 条」，可 115 里明明有两万多部 ——
+            // 光看这个 0 分不清是「没登录」「没挂目录」还是「挂载了但这条规则把它筛掉了」。
+            var zeroWhy = ""
+            if cat == .cloud115, shownCount == 0 {
+                let logged = Cloud115.shared.isLoggedIn
+                let nodeCount = CloudLibrary.shared.nodes.count
+                zeroWhy = " · 为什么空：115 \(logged ? "已登录" : "**没登录**") · 库里 \(nodeCount) 档"
+                if !logged { zeroWhy += "（先在「设置 → 115 网盘」扫码登录，再扫盘）" }
+                else if nodeCount == 0 { zeroWhy += "（登录了但还没扫到东西：挂载页勾目录 → 扫描本机网盘）" }
+            }
             if standalone {
-                lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms")
+                lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms\(zeroWhy)")
             } else {
                 let worst = coverMS > 800
                     ? " · 单张最贵 \(Int(coverWorstMS.rounded()))ms（\(coverWorstName)）"
                     : ""
-                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms · 几何 \(geoMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)")
+                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms · 几何 \(geoMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)\(zeroWhy)")
             }
             // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
@@ -717,6 +729,17 @@ final class NVSelfCheck: ObservableObject {
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         if let fg = Self.foregroundNote() { out += "  \(fg)\n" }
+        // 4.462：最慢那一次，把卡之前那几步按时刻列出来。
+        // 「最后进入的阶段」会说谎（名字设上去以后没人换回，后面所有卡都算在它头上），
+        // 一列时间线就露馅：卡了 29 秒，可前一条打点和它的间隔只有几百毫秒。
+        if let worst = stalls.max(by: { $0.ms < $1.ms }), worst.ms > 1000 {
+            let tl = NVStage.timelineNear(worst.at, startedAt: NVStallWatcher.shared.startedAt,
+                                          before: 5, after: 2)
+            if tl.count > 1 {
+                out += "  最慢那次（\(Int(worst.ms.rounded()))ms@\(String(format: "%.1f", worst.at))s）前后走到哪：\n"
+                for l in tl { out += "    \(l)\n" }
+            }
+        }
         if let sp = waitSpikes.max(by: { $0.1 < $1.1 }) {
             out += "  等下一区：最长一次实际等了 \(Int(sp.1.rounded()))ms（本该 500ms）· 进 \(sp.0) 前\n"
         }
@@ -1148,7 +1171,7 @@ final class NVStallWatcher {
     var currentZone: String = ""
     private var timer: Timer?
     private var lastTick: CFAbsoluteTime = 0
-    private var startedAt: CFAbsoluteTime = 0
+    private(set) var startedAt: CFAbsoluteTime = 0
 
     // MARK: - 4.459：App 不在前台的那一段，不是「界面卡顿」
     //

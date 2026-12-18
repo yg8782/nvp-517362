@@ -1291,10 +1291,20 @@ struct VideoItem: Identifiable, Hashable {
             }
             NVTrace.mark("stress-restore", "压测收尾：位表放回 \(masks.count) 行")
         }
-        if !b.studioRows.isEmpty || !b.scenes.isEmpty {
+        // 4.462：快照里那两样是空的，就别拿去盖盘上那份好的。
+        //
+        // 12-18 的 4.461 报告：盘上本来躺着「厂牌 22900 行 · 场景 4360 条（970KB）」，
+        // 被一次「0 行 + 2 条场景」的收尾写了回去 → 下次开机又从头算 2.5 万条，
+        // 报告里就是「这次读 读到厂牌 0 行」+ 开机 80 秒。
+        // StudioDisk.save 那边现在也会拦，这里再拦一道：压根不发起这次写。
+        let studioWorthSaving = b.studioRows.count >= 200 || b.scenes.count >= 200
+        if studioWorthSaving {
             StudioDisk.saveAsync(rows: b.studioRows, scenes: b.scenes,
                                  catalogReady: b.studioCatalogReady)
             NVTrace.mark("stress-restore", "压测收尾：厂牌缓存放回 \(b.studioRows.count) 行 · 场景 \(b.scenes.count) 条")
+        } else if !b.studioRows.isEmpty || !b.scenes.isEmpty {
+            NVTrace.mark("stress-restore",
+                         "压测收尾：快照太小（\(b.studioRows.count) 行 / \(b.scenes.count) 条），不覆盖盘上那份")
         }
         postWarmDone()
     }
@@ -2097,6 +2107,37 @@ struct VideoItem: Identifiable, Hashable {
     ///   ① 片名里有假名 → 日片，没有例外；
     ///   ② 认得出合法番号（`item.code` 是 JavCode v6 算出来的，日期 / 厂牌 / 画质
     ///      那些假号已经被挡掉）→ 日片。
+    /// 片名 / 真文件名里认得出这个人吗（`Melissa Stratton` / `Melissa.Stratton` / `melissastratton`）。
+    ///
+    /// 只给「演员名那一格」兜底用（4.462）：那几格的片名写法五花八门 ——
+    /// `sweetsinner.26.02.03.melissa.stratton.stepmother.seductions`、
+    /// `Blacked 26 10 05 Jessi Rae …`、`Westcoastproductions · Melissa Stratton`。
+    /// 归一成「小写 + 标点当空格」以后按整词比，连写（`jessirae`）再单独比一次。
+    /// 不碰 tags、不碰番号：日本番号片由调用方用 `looksJapanese` 挡住。
+    func mentionsActorName(_ name: String) -> Bool {
+        let want = name.lowercased()
+        let wantTight = want.replacingOccurrences(of: " ", with: "")
+        if wantTight.isEmpty { return false }
+        for raw in [title, fileName] where !raw.isEmpty {
+            if raw.count > 400 { continue }        // 病态长串不猜
+            var scalars = String.UnicodeScalarView()
+            var lastWasSpace = false
+            for ch in raw.lowercased().unicodeScalars {
+                if CharacterSet.alphanumerics.contains(ch) {
+                    scalars.append(ch)
+                    lastWasSpace = false
+                } else if !lastWasSpace {
+                    scalars.append(" ")
+                    lastWasSpace = true
+                }
+            }
+            let s = String(scalars)
+            if s.contains(want) { return true }
+            if s.replacingOccurrences(of: " ", with: "").contains(wantTight) { return true }
+        }
+        return false
+    }
+
     /// 不看标签：标签正是出错的那一层。
     var looksJapanese: Bool {
         for u in title.unicodeScalars where (0x3040...0x30FF).contains(u.value) { return true }
@@ -2862,7 +2903,12 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     var isTagDirect: Bool {
         if isFolderMirror { return true }
         switch self {
-        case .jasna, .ltx, .missav: return true
+        // 4.462：Melissa / Jessi 两格并进来。判据本来就只有一句「标签 + 不是日本番号」，
+        // 25k 条走一遍是几毫秒；走位表反而会被旧位卡死 ——
+        // 12-18 那份 4.461 报告里 Melissa 从 132 条掉成 0 条，同库里的片其实都在
+        // （Jasna 区第一张卡就是 `sweetsinner.26.02.03.melissa.stratton.stepmother.seductions`），
+        // 只是扫盘那一轮没把「Melissa Stratton」这个目录标打上，位表那一行就永远是 0。
+        case .jasna, .ltx, .missav, .melissa, .jessi: return true
         default: return false
         }
     }
@@ -3101,11 +3147,17 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 2026-12-01：再加一道「这条本身得说得清是她那一类片」。
             // 她的标是 115 扫盘按文件夹名打的，文件夹里混进日本片就会一路混进这一格，
             // 屏幕上出现演员 / 片名 / 封面三样对不上的卡（用户截图那张 sns-476）。
-            guard item.tags.contains("Melissa Stratton") else { return false }
-            return !item.looksJapanese
+            //
+            // 4.462：**标签打不上时按片名认。**
+            // 12-18 报告：这一格 132 → 0 条，而库里 `Melissa Stratton` 的片一张不少
+            // （`sweetsinner.…melissa.stratton.stepmother.seductions` 就摆在 Jasna 区第一张）。
+            // 标签只在「扫盘扫到了那个目录」时才有，目录没挂 / 这轮没扫到 → 整格空。
+            // 片名里写着她名字的，本来就该进这一格。日本番号片照旧挡住（`looksJapanese`）。
+            if item.tags.contains("Melissa Stratton") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Melissa Stratton")
         case .jessi:
-            guard item.tags.contains("Jessi Rae") else { return false }
-            return !item.looksJapanese
+            if item.tags.contains("Jessi Rae") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Jessi Rae")
         case .sophia:
             // 跟磁力库 / XXXClub 一样：条目不在片单里，这一格有专门页面渲染。
             // 这里返回 false，别让 store 把整库片当她的片筛一遍。

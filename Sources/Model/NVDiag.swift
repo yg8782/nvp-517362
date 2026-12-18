@@ -18,12 +18,55 @@ enum NVStage {
     private static var spotSince: CFAbsoluteTime = 0
     private static var lastThrottle: CFAbsoluteTime = 0
 
+    // MARK: - 4.462：阶段时间线（卡顿到底卡在哪一步，别再靠倒推）
+    //
+    // 12-18 的 4.461 报告里有两条 30 秒级的卡顿：
+    //   `30094ms@85.4s（压测） ← 列表·其它·已 30532ms`
+    //   `29883ms@39.6s（Sophia Locke） ← 自检·等下一区·已 26882ms`
+    // 可「等下一区」那段代码只有一句 500ms 的 sleep —— 29 秒的卡不可能发生在它里面，
+    // 只是那个名字设上去以后一直没被换掉，后面所有的卡都算在它头上。
+    // 光有「最后进入的阶段」不够，得知道**卡之前那几步是什么顺序**。
+    //
+    // 这里留最近 60 次阶段切换（时刻 + 名字），卡顿报告里把该时刻前后几条列出来。
+    private static var timeline: [(t: CFAbsoluteTime, name: String)] = []
+    private static let timelineCap = 60
+
+    private static func appendTimeline(_ name: String, at t: CFAbsoluteTime) {
+        // 锁已经在调用方拿了
+        timeline.append((t, name))
+        if timeline.count > timelineCap { timeline.removeFirst(timeline.count - timelineCap) }
+    }
+
+    /// 某个时刻前后的阶段切换（报告用）。
+    /// - Parameters:
+    ///   - at: 卡顿发生的时刻（相对自检开始的秒数，和 `NVStallHit.at` 同一套）
+    ///   - startedAt: 自检开始时刻（绝对时间），用来把 `at` 换成绝对时间
+    static func timelineNear(_ at: Double, startedAt: CFAbsoluteTime, before: Int = 4, after: Int = 2) -> [String] {
+        let abs = at > 0 ? startedAt + at : CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        var pre: [String] = []
+        var post: [String] = []
+        for e in timeline {
+            let rel = e.t - startedAt
+            if e.t <= abs {
+                pre.append(String(format: "%.1fs %@", rel, e.name))
+            } else if post.count < after {
+                post.append(String(format: "%.1fs %@", rel, e.name))
+            }
+        }
+        lock.unlock()
+        let head = pre.suffix(before)
+        return Array(head) + post
+    }
+
     /// 进入一个新阶段（每进一个贵函数调一次，随便调，便宜）
     static func enter(_ name: String) {
         lock.lock()
+        let now = CFAbsoluteTimeGetCurrent()
         spotName = name
-        spotSince = CFAbsoluteTimeGetCurrent()
-        lastThrottle = spotSince
+        spotSince = now
+        lastThrottle = now
+        appendTimeline(name, at: now)
         lock.unlock()
     }
 
@@ -54,6 +97,14 @@ enum NVStage {
         spotSince = 0
         lastThrottle = 0
         backgroundName = "-"
+        lock.unlock()
+    }
+
+    /// 只在自检开跑时清一次。**`reset()` 不清它** —— 自检收尾会 `reset()` 一次，
+    /// 而报告是在那之后生成的，清早了报告里就只剩一条 `-.`
+    static func clearTimeline() {
+        lock.lock()
+        timeline.removeAll(keepingCapacity: true)
         lock.unlock()
     }
 
