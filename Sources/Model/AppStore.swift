@@ -2320,8 +2320,13 @@ final class AppStore: ObservableObject {
             // 两万四千条光锁就几十毫秒；而且在主线程上。
             // 表里还没有的条目（预热没轮到）**不在主线程现算**：先跳过，
             // 交给 `fillZoneInBackground` 在后台补，补一批刷一次。
-            if category.isFolderMirror {
+            if category.isTagDirect {
                 // 4.438：**目录镜像区不走位表。**（`VaultCategory.isFolderMirror`）
+                //
+                // 4.460：Jasna / LTX 无码破解 / MissAV 无码破解 三格也并进这一路
+                // （`VaultCategory.isTagDirect`）—— 它们判据就是一句标签/来源，
+                // 而位表里那几位可能是「115 库 / MissAV 还没并进来」时算的 0 位，
+                // 按 id 复用之后就再也翻不了身（12-18 报告：三区 0 条，片其实都在）。
                 //
                 // LTXDA 合集这一格用户报了三次「新丢进文件夹的片压根不进区」。根子不在
                 // 归区规则，而在「表里这一行在位是 0」—— 老表是这部片还叫普通 LTX 时建的位，

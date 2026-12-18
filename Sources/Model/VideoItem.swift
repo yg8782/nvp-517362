@@ -313,10 +313,10 @@ struct VideoItem: Identifiable, Hashable {
     /// 这条在不在某个专区。位图命中就直接给答案；没预热到（新条目）才退回真判定。
     func inZone(_ c: VaultCategory, favorites: Set<String>) -> Bool {
         if c == .favorite { return favorites.contains(id) }
-        // 4.438：目录镜像区（LTXDA 合集 / 卡卡中字 / 欧美TVB 中文合集）按标签直判，
-        // 不问位表 —— 见 `isFolderMirror`。位表里这位是 0 也好、表里根本没这行也好，
-        // 只要扫盘把目录标打上了，这一条就在区里。
-        if c.isFolderMirror { return c.matches(self, favorites: favorites) }
+        // 4.438 / 4.460：目录镜像区 + 「按标签/来源直判」那几格（jasna / ltx / missav）
+        // 一律不听位表 —— 见 `isTagDirect`。位表里这位是 0 也好、表里没这行也好，
+        // 判据自己说了算。
+        if c.isTagDirect { return c.matches(self, favorites: favorites) }
         // 4.397：中文合集永远不进「欧美TVB」区 —— 这一条**不看位图表**。
         //
         // 4.396 只改了 matches，可老用户盘上那份位图表是 4.3xx 建的，
@@ -369,8 +369,8 @@ struct VideoItem: Identifiable, Hashable {
     func inZone(_ c: VaultCategory, favorites: Set<String>,
                 snapshot: [String: UInt64]) -> Bool {
         if c == .favorite { return favorites.contains(id) }
-        // 4.438：目录镜像区按标签直判，位表不参与（见 `isFolderMirror`）。
-        if c.isFolderMirror { return c.matches(self, favorites: favorites) }
+        // 4.438 / 4.460：目录镜像区 + 标签/来源直判那几格，位表不参与（见 `isTagDirect`）。
+        if c.isTagDirect { return c.matches(self, favorites: favorites) }
         if c == .eutvb {
             let pre = Self.preFlag(self)
             if pre.pack || pre.cn { return false }
@@ -1220,7 +1220,86 @@ struct VideoItem: Identifiable, Hashable {
     /// 写进位图表并且落盘。下一次启动读到这张表，真正的一千多条一条都不在里面
     /// → 每个专区都显示 0 条（4.424 第一次云端自检就是这么红的）。
     /// 压测跑完必须收回现场：清缓存、删盘上那张表，临时条目不留在全局状态里。
-    static func resetForStressTest() {
+    /// 4.460：压测开跑前拍一张「真正的表长什么样」的快照。
+    ///
+    /// 12-18 那份 4.459 报告：`等预热 80919ms` · `厂牌缓存落盘：这次读 盘上没有这份缓存`。
+    /// 真因不在预热本身 —— 是**上一次自检收尾的压测把盘上的厂牌缓存和位表擦掉了**
+    /// （`resetForStressTest` 里的 `StudioDisk.wipe()` / `ZoneMaskDisk.wipe()`），
+    /// 压测完只等 4 秒重建，没跑完也没保存 → 下一次开机这两万五千条厂牌从头算，
+    /// 一等就是 80 秒。现在压测前把盘上那两份记下来，压测结束原样放回去。
+    struct StressBackup {
+        var masks: [String: UInt64]
+        var ids: [String]
+        var catalogReady: Bool
+        var studioRows: [String: StudioDisk.Row]
+        var scenes: [String: WesternScene.Info]
+        var studioCatalogReady: Bool
+    }
+
+    static func snapshotForStress(_ list: [VideoItem]) -> StressBackup {
+        let m = maskSnapshot()
+        maskLock.lock()
+        let cat = maskHasCatalog
+        maskLock.unlock()
+        return StressBackup(masks: m,
+                            ids: list.map { $0.id },
+                            catalogReady: cat,
+                            studioRows: exportStudioDisk(),
+                            scenes: WesternScene.exportCache(),
+                            studioCatalogReady: VixenGroupCatalog.shared.ready)
+    }
+
+    /// 压测收尾：把快照原样放回内存 + 盘上，别再让用户为一次自检多等 80 秒。
+    static func restoreAfterStress(_ b: StressBackup, list: [VideoItem]) {
+        guard !b.masks.isEmpty || !b.studioRows.isEmpty || !b.scenes.isEmpty else { return }
+        if !b.masks.isEmpty {
+            maskLock.lock()
+            maskCache = b.masks
+            maskHasCatalog = b.catalogReady
+            maskGen &+= 1
+            maskLock.unlock()
+            maskComplete = true
+            warmFinished = true
+            factsWarmed = true
+        }
+        studioLock.lock()
+        studioCache.removeAll(keepingCapacity: true)
+        studiosDoneIDs.removeAll(keepingCapacity: true)
+        for (id, r) in b.studioRows {
+            studioCache[id + "|s"] = StudioEntry(stamp: 0, value: r.strict, pinned: true)
+            studioCache[id + "|a"] = StudioEntry(stamp: 0, value: r.loose, pinned: true)
+            studiosDoneIDs.insert(id)
+        }
+        studioLock.unlock()
+        if !b.scenes.isEmpty { WesternScene.install(b.scenes) }
+        warmStudiosSettled = true
+        warmStudiosNote = ""
+        warmStudiosRunning = false
+        warmAllDone = true
+        studioDiskLock.lock()
+        studioDiskInstalled = true
+        studioDiskBusy = false
+        studioDiskSavedAt = 0
+        studioDiskLock.unlock()
+        // 盘上那两份：刚才 wipe 过（或压测时被 stress-* 覆盖过），现在把好的写回去。
+        if !b.masks.isEmpty {
+            let ids = list.map { $0.id }
+            let masks = b.masks
+            let cat = b.catalogReady
+            DispatchQueue.global(qos: .utility).async {
+                ZoneMaskDisk.save(masks: masks, ids: ids, catalogReady: cat)
+            }
+            NVTrace.mark("stress-restore", "压测收尾：位表放回 \(masks.count) 行")
+        }
+        if !b.studioRows.isEmpty || !b.scenes.isEmpty {
+            StudioDisk.saveAsync(rows: b.studioRows, scenes: b.scenes,
+                                 catalogReady: b.studioCatalogReady)
+            NVTrace.mark("stress-restore", "压测收尾：厂牌缓存放回 \(b.studioRows.count) 行 · 场景 \(b.scenes.count) 条")
+        }
+        postWarmDone()
+    }
+
+    static func resetForStressTest(keepDisk: Bool = false) {
         _ = nextWarmToken()              // 让还在跑的那一轮作废
         maskLock.lock()
         maskCache.removeAll(keepingCapacity: true)
@@ -1243,11 +1322,15 @@ struct VideoItem: Identifiable, Hashable {
         studioDiskSavedAt = 0
         studioDiskLock.unlock()
         preLock.lock(); preCache.removeAll(keepingCapacity: true); preLock.unlock()
-        ZoneMaskDisk.wipe()
-        // 4.425：压测那两万四千条 `stress-*` 的厂牌结论同样不能留在盘上，
-        // 否则下一轮启动会读到一堆假条目、真正的片反而要重算。
+        // 4.460：压测完会把快照原样放回去（见 `restoreAfterStress`），
+        // 那就没必要先把盘上两份好的擦掉 —— 擦掉又写回，中间只要被杀一次就白丢。
+        if !keepDisk {
+            ZoneMaskDisk.wipe()
+            // 4.425：压测那两万四千条 `stress-*` 的厂牌结论同样不能留在盘上，
+            // 否则下一轮启动会读到一堆假条目、真正的片反而要重算。
+            StudioDisk.wipe()
+        }
         WesternScene.clearCache()
-        StudioDisk.wipe()
     }
 
     /// 表已经全了、阶段二却一个人都没在跑 —— 补点一次火（4.419）。
@@ -2758,6 +2841,28 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     var isFolderMirror: Bool {
         switch self {
         case .ltxLadaPack, .kakaSub, .eutvbPack: return true
+        default: return false
+        }
+    }
+
+    /// 4.460：**按标签 / 来源直判、不走位表**的那几格。
+    ///
+    /// 12-18 那份 4.459 自检报告里：`Jasna 无码破解 0 条 · LTX 无码破解 0 条 ·
+    /// MissAV 无码破解 0 条`，可同一份报告写着 `位图表 25172 条（25172 条带专区位）`、
+    /// `115 来源 22900`、`片单 25170` —— 片在库里、表也建全了，就是这三个区空着。
+    ///
+    /// 根子还是位表「按 id 复用」：开机头几秒片单先从本地缓存铺上屏（那一刻 115 库
+    /// 还没并进来、站上 MissAV 那批带 `MissAV` 标签的还没合并），这一轮算出来的
+    /// 那三格位就是 0；4.458.1 改成「表里有的 id 一律认、0 位也是结论」，于是
+    /// 后面片单补齐了也不会重判 —— 0 位就这么钉死了。
+    ///
+    /// 这三格的判据本来就只有一句 `tags.contains(...)` / `source == "missav"`，
+    /// 两万多条扫一遍几毫秒，比查表还便宜。跟 `isFolderMirror` 一样，判据自己说了算，
+    /// 位表只留给诊断看。
+    var isTagDirect: Bool {
+        if isFolderMirror { return true }
+        switch self {
+        case .jasna, .ltx, .missav: return true
         default: return false
         }
     }

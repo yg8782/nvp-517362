@@ -290,13 +290,24 @@ final class NVSelfCheck: ObservableObject {
                                      .xxxclub, .melissa, .jessi, .sophia,
                                      .ltxLadaPack, .local, .cloud115]
 
+        // 4.460：等下一区这 500ms 到底等了多久 —— 上一份报告里 27 秒的卡顿就挂在这个名字下，
+        // 可这段代码只有一句 sleep。把「实际等了多久」单独量出来写进报告：
+        // 要是实际远超 500ms，说明主线程是被别的活按住的（下面那一行自会点名）。
+        var waitSpikes: [(String, Double)] = []
         for (i, cat) in cats.enumerated() {
             NVSelfCheckProbe.shared.setPhase("切区 \(cat.title)（\(i + 1)/\(cats.count)）")
             if i > 0 {
                 // 4.459：这 500ms 是在等界面把上一屏画完，属于「让路」不是「切区」。
                 // 以前没名字，上一区的名字一直挂着，这一段就被算进上一区里。
                 NVStage.enter("自检·等下一区")
+                let w0 = CFAbsoluteTimeGetCurrent()
                 try? await Task.sleep(nanoseconds: 500_000_000)
+                let waitedMS = (CFAbsoluteTimeGetCurrent() - w0) * 1000
+                if waitedMS > 1500 {
+                    waitSpikes.append((cat.title, waitedMS))
+                    NVTrace.mark("selfcheck-wait",
+                                 "等下一区（进 \(cat.title) 前）实际等了 \(Int(waitedMS.rounded()))ms · 本该 500ms")
+                }
             }
             // 片单可能在这期间被别的加载任务刷掉（模拟器里又没有网），每轮补灌一次
             #if targetEnvironment(simulator)
@@ -706,6 +717,9 @@ final class NVSelfCheck: ObservableObject {
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         if let fg = Self.foregroundNote() { out += "  \(fg)\n" }
+        if let sp = waitSpikes.max(by: { $0.1 < $1.1 }) {
+            out += "  等下一区：最长一次实际等了 \(Int(sp.1.rounded()))ms（本该 500ms）· 进 \(sp.0) 前\n"
+        }
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         if !geoLines.isEmpty {
             out += "\n【封面几何】（卡框比例 vs 缓存里图片的实际像素，不用截图）\n"
@@ -717,6 +731,12 @@ final class NVSelfCheck: ObservableObject {
         out += " · "
         out += "建表时总账\(mask.hasCatalog ? "已就绪" : "未就绪") · "
         out += "表\(mask.complete ? "建全了" : "没建全")\(mask.finished ? "" : " · 这一轮预热还没结束")\n"
+        // 4.460：那三个「0 条」的区（Jasna / LTX 无码破解 / MissAV）到底断在哪一层 ——
+        // 是片单里没带标，还是带了标但没进区。下一份报告一行就能分清。
+        let tagLada = store.items.filter { $0.tags.contains("115·Lada") }.count
+        let tagLtx = store.items.filter { $0.tags.contains("115·LTX") }.count
+        let srcMsv = store.items.filter { $0.source == "missav" || $0.tags.contains("MissAV") }.count
+        out += "  区标计数（直判依据）：115·Lada \(tagLada) · 115·LTX \(tagLtx) · MissAV 源 \(srcMsv)\n"
         out += "  阶段二（厂牌/欧美解析）"
         if mask.studiosDone {
             out += "已跑完（这层缓存是热的）"
@@ -1345,6 +1365,10 @@ enum NVPerf {
 extension NVSelfCheck {
     func runStress24k(store: AppStore) async -> [String] {
         let backup = store.items
+        // 4.460：压测前把盘上那两份缓存（位表 + 厂牌）拍一张快照 —— 压测收尾会把它们
+        // 清掉，上一版就是「清掉 → 只等 4 秒重跑 → 没跑完也没存上」，用户下次开机
+        // 厂牌缓存没了、25134 条从头算，报告里写着「等预热 80919ms」。
+        let stateBackup = VideoItem.snapshotForStress(backup)
         var list: [VideoItem] = []
         list.reserveCapacity(24_000)
         for n in 0..<24_000 {
@@ -1469,13 +1493,16 @@ extension NVSelfCheck {
         // 收回现场：压测灌进去的两万四千条不能留在全局状态里（位图表、facts、厂牌缓存、
         // 盘上那张表）。不收回的话，下一次启动读到的就是一张 `stress-*` 的表，
         // 真实片单一律查不到 → 每个专区 0 条（4.424 第一次云端自检就是这么红的）。
-        VideoItem.resetForStressTest()
+        // 4.460：`keepDisk: true` —— 盘上那两份好的不擦；压测期间被 stress-* 顶掉的
+        // 那一份，下面 `restoreAfterStress` 会把快照原样写回去。
+        VideoItem.resetForStressTest(keepDisk: true)
         if !backup.isEmpty {
             store.items = backup
             store.category = .magnet
-            // 用真实片单把位图表重建一遍，别让这台机器停在「没有表」的状态
-            VideoItem.warmFactsInBackground(backup)
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            // 4.460：不再靠「等 4 秒重新预热」（4 秒根本建不完 2.5 万条，表还落不下盘，
+            // 下一次开机又整库重算）。直接把压测前那张表 + 厂牌缓存放回内存和盘上。
+            VideoItem.restoreAfterStress(stateBackup, list: backup)
+            try? await Task.sleep(nanoseconds: 300_000_000)
         }
         return out
     }
