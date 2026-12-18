@@ -282,15 +282,25 @@ final class VixenGroupCatalog {
             // `bySeries[series]`（系列内数组）——Blacked 823 场、Tushy 681 场，
             // 全局下标最高到 3087，一进 compute 就是数组越界，Swift 直接 trap。
             // 377 之后「进去就卡死/闪退」的真病根就是这一行。
-            let at = bs[s.series]?.count ?? 0
+            // 4.470：索引键**一律小写**。
+            //
+            // 服务器那份 `vixen-group.json` 里 `series` 是小写（`deeper` / `blackedraw`），
+            // 而客户端认片名时返回的是显示名（`Deeper` / `Blacked Raw`）——
+            // 两边大小写不一样，`bySeries["Deeper"]` 永远查不到东西。
+            // 于是：八大系列的官图一张都借不到（Jessi Rae / Melissa 那几格全是截帧）、
+            // 「今天官网发了什么」永远是 0、「下一场」永远是 nil。
+            // 用户连着几版报的「封面不对/不显示」，有一大半是这一个字。
+            // 现在统一在这里折成小写建索引，查询侧再折一次，两边都不挑写法。
+            let sk = s.series.lowercased()
+            let at = bs[sk]?.count ?? 0
             list.append(e)
-            bs[s.series, default: []].append(e)
-            bsd[s.series + "|" + s.date, default: []].append(e)
+            bs[sk, default: []].append(e)
+            bsd[sk + "|" + s.date, default: []].append(e)
             // 每场按片名里的词建倒排：同一个词在这个系列里出现在哪几场
             var seen: Set<String> = []
             for t in e.tokens where t.count >= 4 && !seen.contains(t) {
                 seen.insert(t)
-                bst[s.series, default: [:]][t, default: []].append(at)
+                bst[sk, default: [:]][t, default: []].append(at)
             }
             ids[s.id] = s
         }
@@ -332,7 +342,7 @@ final class VixenGroupCatalog {
     func scenes(series: String, from: String, through: String, limit: Int = 6) -> [VGScene] {
         guard !from.isEmpty, !through.isEmpty, from <= through else { return [] }
         lock.lock()
-        let list = bySeries[series] ?? []
+        let list = bySeries[series.lowercased()] ?? []
         lock.unlock()
         var out = list.map(\.scene).filter {
             !$0.cover.isEmpty && $0.date >= from && $0.date <= through
@@ -345,7 +355,7 @@ final class VixenGroupCatalog {
     /// 某系列里严格晚于 `date` 的最近一场（官网预排的那一场就是它）。
     func nextScene(series: String, after date: String) -> VGScene? {
         lock.lock()
-        let list = bySeries[series] ?? []
+        let list = bySeries[series.lowercased()] ?? []
         lock.unlock()
         return list.map(\.scene).filter { $0.date > date }.sorted { $0.date < $1.date }.first
     }
@@ -408,7 +418,9 @@ final class VixenGroupCatalog {
             // 会兜住误认，不会因为这里放宽就把别家的片挂进来。
             if let v = MagnetParse.studioVerdict(clean), !v.isEmpty { foundSeries = v }
         }
-        guard let series = foundSeries else { return nil }
+        // 4.470：查询侧也折小写 —— 上面 `series(in:)` / `studioVerdict` 给的是显示名
+        // （`Deeper` / `Blacked Raw`），索引键是小写，不折就一条都查不到。
+        let series = foundSeries.lowercased()
         lock.lock()
         let pool = bySeries[series] ?? []
         let index = bySeriesDate

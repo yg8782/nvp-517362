@@ -1,3 +1,30 @@
+## 4.470.0 / 537（2026-12-18）— 官网总账索引大小写不一致：八大系列官图一条都借不到
+
+**用户截图**：Jessi Rae 区三张卡全是视频截帧（带 4K 角标），片名是文件名
+`deeper.26.09.10.jessi.rae.equilibrium.ep.5.xxx`。要求：封面一律官方原图 + 官方尺寸。
+
+### 根子：`bySeries` 的键是小写，查询用的是显示名
+
+服务器那份 `vixen-group.json` 里 `series` 是小写（`deeper` / `blackedraw` / `tushyraw`），
+而客户端认片名走 `MagnetParse.studioLeading`，返回的是**显示名**（`Deeper` / `Blacked Raw`）。
+`bySeries["Deeper"]` 永远查不到东西 → `guard !pool.isEmpty else { return nil }` 直接返回 nil。
+
+后果（不是一张卡，是整条链）：
+- 115 库里的欧美片 `vixenScene` 恒为 nil → **Jessi Rae / Melissa 那几格全是截帧**
+- 片墙「今天官网发了什么」恒为 0（`scenes(series:)` 同样查不到）
+- 状态条「下一场」恒为 nil（`nextScene(series:)` 用 `seriesNames` 显示名去查）
+
+实测核对：总账里 `deeper | 2026-09-10 | Equilibrium Ep 5 | Jessi Rae, Alex Jones` 这场是有的，
+片名里的日期/厂牌/片名全能对上，纯粹是被一个字卡住。
+
+**改**：`install` 建索引时统一 `lowercased()`，`compute` / `scenes(series:)` / `nextScene(series:)`
+查询侧也折一次 —— 两边都不挑写法，服务器以后给显示名也不会再坏。
+
+### 顺带
+- 4.468 编译失败（`NVSelfCheck.swift:620` 把静态方法当实例方法调）的修复补进仓库：
+  上一轮改在本地没提交，4.469 推上去照样编不过。
+- 版本 4.470.0 / 537。
+
 ## 4.461.0 / 524（2026-12-18）— 切区空列表交错：14 个区里 13 个 0 条
 
 **上一轮（4.460）自检红了**：固定样本 1432 条，Jasna / LTX / 115 库 / LTXDA 四个必过区全是 0 条。

@@ -617,7 +617,7 @@ final class NVSelfCheck: ObservableObject {
         // 判据只有一条：**期间主线程最长卡顿 < 500ms**。
         // 4.468：判据自测（判错不崩、只让片进错区，报告里必须留一行）
         NVSelfCheckProbe.shared.setPhase("判据自测")
-        rulesSelfCheck().forEach { lines.append($0) }
+        Self.rulesSelfCheck().forEach { lines.append($0) }
 
         NVStage.enter("压测·2.4万条")
         NVSelfCheckProbe.shared.setPhase("压测 2.4 万条")
