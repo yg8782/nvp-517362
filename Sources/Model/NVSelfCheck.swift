@@ -113,6 +113,9 @@ final class NVSelfCheck: ObservableObject {
         #if targetEnvironment(simulator)
         var t0 = CFAbsoluteTimeGetCurrent()
         NVSelfCheckProbe.shared.setPhase("准备：灌样本")
+        // 固定样本是脱敏纯番号名（JUQ-775.mp4 这种），新的「无破解标记=有码原档」判据
+        // 会把它整区挡空、CI 断言当场红。自检期间用内存开关打开显示，不碰用户设置。
+        VideoItem.showCensoredJpOriginalsOverride = true
         store.nvInjectSampleLibrary()
         let seedMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         prep.append(("灌样本", Int(seedMS.rounded())))

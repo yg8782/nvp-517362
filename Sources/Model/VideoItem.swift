@@ -2384,6 +2384,19 @@ struct VideoItem: Identifiable, Hashable {
         }
         // ① 明写 restored（只修了分辨率，马赛克没动）
         if titleSaysRestoredJp { return true }
+        // ①' 4.474（用户连着三轮截图都是这个）：**不再靠目录出身猜，逐条按片名判。**
+        //
+        // 用户截图那批 `JUR-356` / `JUR-618` / `JUR-748` / `ADN-804` 就是这种：
+        // 名字里光秃秃一个番号，马赛克原封不动，可它躺在「Lada 原档破解」里 ——
+        // 目录名一改、或者深扫只记到子目录，靠目录那套判据就整批漏过去。
+        // 现在把话说死：**名字里没有真破解标记、又认得出日本番号的，就是有码原档。**
+        // 欧美片不算（Blacked / Vixen 那些本来就没有马赛克一说），
+        // 真无码厂牌（FC2 / 1pondo / heyzo…）和 `-U` / `_LTX` / `prob4` / `^WM` 这些
+        // 真破过的标记，都在 `hasJpCrackMark` 里放过了。
+        // 只对 115 扫进来的片生效：MissAV / 全网无码 / 无码破解合集这些源本来就是无码站抓的，
+        // 片名清一色只有番号，套这条会把整区挡空。
+        if source == "115", !tags.contains("欧美"), !tags.contains("MissAV"),
+           !titleSaysWestern, titleSaysCensoredJp { return true }
         let path = folderPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return false }
         let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
@@ -2409,8 +2422,16 @@ struct VideoItem: Identifiable, Hashable {
     /// 4.473：无码区里也显示有码原档（默认关）。
     private static let showCensoredKey = "nv.showCensoredJpOriginal"
 
+    /// 自检专用：模拟器里那份固定样本是脱敏过的纯番号名（`JUQ-775.mp4`），
+    /// 按「没破解标记就算原档」会把整区挡空、断言当场红。自检期间用这个内存开关
+    /// 打开显示，测完就清掉 —— **不写 UserDefaults**，免得把用户的设置带偏。
+    static var showCensoredJpOriginalsOverride: Bool?
+
     static var showCensoredJpOriginals: Bool {
-        get { UserDefaults.standard.bool(forKey: showCensoredKey) }
+        get {
+            if let o = showCensoredJpOriginalsOverride { return o }
+            return UserDefaults.standard.bool(forKey: showCensoredKey)
+        }
         set { UserDefaults.standard.set(newValue, forKey: showCensoredKey) }
     }
 

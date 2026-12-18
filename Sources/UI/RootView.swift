@@ -738,7 +738,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— ① 黑卡补图：JUR-356 / JUR-618 / JUR-748 / JUR-811 / SSIS-936 这批随包带上了，镜像站也补齐了，不再显示「文件夹」占位 ② 「欧美TVB」只留认得出 8 家厂牌的片（`06魔.mkv` 这类国产切片不再进这一区），分区表版本抬到 5、装上整份重算 ③ 「诊断这一区」改成金色描边整颗按钮（筛选条下面），顶栏也有一颗听诊器；诊断里现在会列出本区缺封面的番号，点分享发我")
+            Text("已更新到 \(AppBuildStamp.short) —— ① 无码区（Jasna / LTX / 4K无码 / MissAV）现在逐条按片名判：片名里没有真破解标记（-U、_LTX、prob4、^WM 这类）、又能认出日本番号的，一律当有码原档挡在外面，不再靠目录名猜 —— 你截图那批 JUR-356 / JUR-618 / JUR-748 / ADN-804 就是这一刀 ② 挡下的片没删，去「115 库」或搜索里还能找到；想排查可以在设置里打开「有码原档也显示」 ③ 欧美片和 FC2 / 1pondo / heyzo 这些真无码厂牌不受影响，照旧显示")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)
