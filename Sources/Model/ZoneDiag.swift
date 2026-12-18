@@ -181,6 +181,16 @@ enum ZoneDiag {
                    + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
                    + " · 厂牌预热：" + warmText
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
+        // 4.454：**卡顿看护（用户报「打开就卡住 / 切区卡 / 手划失灵」）。**
+        //
+        // 之前几版查卡顿全靠猜：报告里只有功能数字，没有一行说「这一轮主线程被按住过没有」。
+        // 批活闸（HeavyGuard）本来就在盯着主线程，只是结论只在设置里的日志里。
+        // 现在把它摆到诊断头上：轻量模式开没开、这一轮有没有被掐、最近一次掐在干什么。
+        out.append("卡顿看护：" + (HeavyGuard.lightMode
+                                  ? "轻量模式开着（上次批活把界面按死过，顶栏可恢复）"
+                                  : "正常（批活全开）")
+                   + " · 这一轮批活" + (HeavyGuard.aborted ? "已被掐停" : "没被掐")
+                   + (NVTrace.lastHeavyAbort.isEmpty ? "" : " · 最近一次：" + NVTrace.lastHeavyAbort))
         // 4.443：把「115 目录 → 专区」这次重建的结论摆出来。
         // 用户报「以前的设置现在都不扫描了、新片进不去专区」，
         // 这条能直接看出：目录认出来几个、新挂了几个、哪些目录认不出。
@@ -333,10 +343,10 @@ enum ZoneDiag {
         // 用户报的是「区里有不属于这个文件夹的片，点开说被删」——
         // 对账清掉几条、还是这轮压根没核，必须写在报告里，别让他自己猜。
         if category == .ltxLadaPack {
-            let note = CloudLibrary.shared.packScanNote
+            let note = CloudLibrary.packNoteText
             if !note.isEmpty { out.append("合集自查：\(note)") }
             let rc = CloudLibrary.packReconcileLog
-            let gone = CloudLibrary.shared.goneInLibrary
+            let gone = CloudLibrary.goneHint
             out.append("目录对账："
                        + (rc.isEmpty ? "这轮没走到（还没扫过片库就先看了诊断）" : rc)
                        + (gone > 0

@@ -58,6 +58,8 @@ enum HeavyGuard {
         // · 卡 5 秒以上：这才是真把这台机器按死过，落盘轻量，等用户点恢复。
         let persist = stalled >= 5
         if persist { lightMode = true }
+        // 4.454：留一份给诊断报告直接读（查「打开就卡住」时不用再翻设置里的日志）
+        NVTrace.lastHeavyAbort = "\(stalled)s 时停在「\(step.isEmpty ? "启动" : step)」"
         NVTrace.note("heavy-abort · 批活卡住界面 \(stalled)s · 停在「\(step.isEmpty ? "启动" : step)」"
                      + (persist
                         ? " · 本轮停手并记住（下次启动走轻量，顶栏可恢复）"
@@ -268,6 +270,8 @@ enum NVLiteUI {
 ///    所以这个探子跑在独立线程上，主线程 1.5 秒没回拍就自己写一笔「main-hang Ns」。
 ///    这样「看门狗判死（0x8BADF00D）」和「内存不够被收掉」两种情况能当场分开。
 enum NVTrace {
+    /// 4.454：最近一次「批活把主线程按住」的结论（诊断报告读它）。
+    nonisolated(unsafe) static var lastHeavyAbort = ""
     private enum K {
         static let alive = "nv.trace.alive"
         static let last = "nv.trace.last"

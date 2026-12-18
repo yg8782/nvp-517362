@@ -1268,6 +1268,14 @@ final class CloudLibrary {
     /// 「LTX&LADA 合集」这一格上一轮扫盘的自查记录
     /// （目录里列出多少条视频 / 入库多少条 / 片库多少部），对不上时一眼看出卡在哪
     static let packNoteKey = "nv.115.packNote"
+    /// 4.454：给非隔离的诊断代码读的几个结论（ZoneDiag 不在 MainActor 上，碰不了实例属性）。
+    nonisolated static var packNoteText: String {
+        UserDefaults.standard.string(forKey: packNoteKey) ?? ""
+    }
+    nonisolated static var goneHint: Int {
+        (UserDefaults.standard.stringArray(forKey: "nv.115.gone.v1") ?? []).count
+    }
+
     /// 4.454：最近一次「合集目录对账」的结论（诊断报告直接读）。
     nonisolated(unsafe) static var packReconcileLog = ""
 
