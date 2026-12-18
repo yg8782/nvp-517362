@@ -268,9 +268,10 @@ struct RootView: View {
             }
 
             // 免登录源索引 + 自动配对：不挡首屏，丢到后台慢慢补，补完自己刷一次。
-            // 4.329/378：先让首屏安静 12 秒，别一打开就跟主线程抢。
+            // 4.463：12 秒 → 90 秒。autoMatch 是一部部去公开源试，
+            // 撞在开机高峰（片单落地 + 位表预热 + 厂牌阶段二）上会一起抢那两颗核。
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                try? await Task.sleep(nanoseconds: 90_000_000_000)
                 guard HeavyGuard.heavyAllowed else { return }
                 NVTrace.step("免登录源索引")
                 await FreeSource.shared.refreshIfNeeded(base: Defaults.site)
@@ -283,21 +284,15 @@ struct RootView: View {
                 NVTrace.step("")
             }
 
-            // 每次冷启动都对一遍 115 网盘：你在「LTX与LADA无码破解合集」这类
-            // 文件夹里刚丢进去的片，开 App 就自己出现在对应的区里，不用手动刷新。
-            // 走快扫——只入档、不探分辨率，几秒出一版，不挡你打开就用。
+            // 115 网盘：**冷启动不再扫**（4.463）。
             //
-            // 4.329/378：这一遍以前是「一进主屏就扫」，几千个文件的标题清洗 / 认番号
-            // 全在 CloudLibrary（@MainActor）上，扫的时候主线程一直被占着。
-            // 现在先让首屏安静 20 秒再扫；批活被掐过就整个跳过。
-            if Cloud115.shared.isLoggedIn {
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                guard HeavyGuard.heavyAllowed else { NVTrace.step(""); return }
-                NVTrace.step("115 冷启动快扫")
-                _ = await CloudLibrary.shared.scan(quick: true)
-                NVTrace.step("")
-                await store.reload()
-            }
+            // 这里原来排着「首帧后 20 秒扫一遍」，跟 NightVaultApp 那条 25 秒的、
+            // 回前台那条，一共三处会自动起扫盘。一轮扫盘 = 9 个已挂目录 × 每个最多 75 秒，
+            // 串起来十分钟，而且 @MainActor 上一直在跑「清标题 / 认番号 / 建条目」。
+            // 用户那句「新版和好几个旧版打开都卡住十分钟」就是它，不是某一版的 bug。
+            //
+            // 现在：打开 App 只铺盘上那份片单（秒开）。要看新片就进「115 库」页、
+            // 进对应专区（镜像目录补扫），或者点「同步片库」—— 那几处都会扫。
         }
         .task {
             // 自检：云端 iPad 模拟器自动跑；真机只在带 -nvSelfCheck 时才跑。

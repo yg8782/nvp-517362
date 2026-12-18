@@ -668,21 +668,40 @@ final class CloudLibrary {
         UserDefaults.standard.double(forKey: catalogStampKey)
     }
 
-    /// 多久没跟网盘对一遍了。新片要尽快看得见，所以卡得比较短。
-    private static let autoScanGap: TimeInterval = 5 * 60
+    /// 多久没跟网盘对一遍了。
+    ///
+    /// 4.463：5 分钟 → 30 分钟。
+    /// 5 分钟的意思等于「差不多每次回前台都要扫一遍」，而扫一轮是 9 个目录、
+    /// 每个目录最多 75 秒，串起来就是十分钟 —— 这就是「打开就卡住十分钟」。
+    private static let autoScanGap: TimeInterval = 30 * 60
 
     /// 该不该自动对一遍网盘
     var needsAutoScan: Bool {
+        // 4.463：**开机头 90 秒一律不自动扫网盘。**
+        //
+        // 扫盘本来挂在「冷启动 20 秒 / 25 秒」和「每次回前台」两处，
+        // 而一轮扫盘是 9 个已挂目录 × 每个最多 75 秒的逐层翻 —
+        // 用户看到的就是「打开就卡住十分钟、手划不动」，而且每个旧版都这样。
+        // 现在开机和回前台都不自动扫：进「115 库」页、进对应专区、或手动点同步才扫。
+        if HeavyGuard.bootAge < 90 { return false }
         if nodes.isEmpty { return true }
         guard let at = lastScanAt else { return true }
-        // 5 分钟对一次：你刚往 115 里丢进去的 LTX / Jasna 新片，
-        // 回到 App 或者点一下刷新就能在专区里看到，不用等下次冷启动
         return Date().timeIntervalSince(at) > CloudLibrary.autoScanGap
     }
 
-    /// 只入档、不补分辨率的那种快扫（回前台 / 进 115 库页时用）
-    func quickSyncIfStale() async {
-        guard Cloud115.shared.isLoggedIn, needsAutoScan else { return }
+    /// 只入档、不补分辨率的那种快扫（进 115 库页时用）
+    ///
+    /// 4.463：**自动路径（回前台 / 开机）一律不整盘扫。**
+    /// 一轮扫盘是 9 个已挂目录 × 每个最多 75 秒，串起来十分钟；
+    /// 它以前挂在开机和每次回前台，用户看到的就是「打开就卡住十分钟」。
+    /// 现在只有「用户就在 115 库页 / 刚点同步 / 刚登录」这种 interactive 路径才扫。
+    func quickSyncIfStale(interactive: Bool = false) async {
+        guard Cloud115.shared.isLoggedIn else { return }
+        guard interactive else {
+            NVTrace.note("auto-scan-skip · 回前台 / 开机不自动整盘扫（进「115 库」页或点同步才扫）")
+            return
+        }
+        guard needsAutoScan else { return }
         _ = await scan(quick: true)
     }
 
@@ -2241,6 +2260,9 @@ final class CloudLibrary {
     func scan(quick: Bool = false, force: Bool = false) async -> Int {
         guard !scanning else { return 0 }
         scanning = true
+        // 4.463：这一轮扫盘的总预算。手点同步给足（用户就在等），自动/快扫短。
+        // 到点收手，已扫完的目录都已经落盘，剩下的下一轮接着扫。
+        scanRoundDeadline = Date().addingTimeInterval(force ? 300 : (quick ? 60 : 150))
         // 4.447：收尾时把「扫盘途中进过目录镜像区、被排队挡下」的补扫立刻执行掉。
         defer {
             scanning = false
@@ -2606,6 +2628,17 @@ final class CloudLibrary {
             var scannedNames: [String] = []
 
             for t in targets {
+                // 4.463：**这一轮扫盘总时长到点就收手。**
+                // 9 个目录各守 75 秒，合起来能到十分钟 —— 以前没人管这一层。
+                // 现在到点就停，剩下的目录下一轮接着扫（已扫的都已落盘）。
+                if !force, Date() > scanRoundDeadline {
+                    scanInterrupted = true
+                    aborted = true
+                    progressText = "这一轮扫盘时间到（\(quick ? 60 : 150) 秒），剩下的目录下次接着扫"
+                    NVTrace.note("scan-budget · 扫盘总时长到点（\(quick ? 60 : 150)s），"
+                                 + "这一轮扫了 \(scannedNames.count)/\(targets.count) 个目录，剩下的下一轮接着扫")
+                    break
+                }
                 // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
                 // 这个类是 @MainActor 的，扫的时候每一部片的标题清洗 / 认番号都占着主线程；
                 // 停下来最多是这一轮少发现几部新片，下次进「115 库」手动同步一样能补上。
@@ -3349,6 +3382,15 @@ final class CloudLibrary {
     /// 到点就停手、记 incomplete，下一轮接着补，绝不让它拖着界面。
     private var walkDeadline = Date.distantFuture
 
+    /// 4.463：**一整轮扫盘的总时长上限。**
+    ///
+    /// 用户连着好几个版本报「打开就卡住十分钟」—— 算一下就是这个数：
+    /// 9 个已挂目录 × 每个最多 75 秒（深扫 deadline）≈ 11 分钟，
+    /// 而这轮扫盘以前是开机 20/25 秒就自动起、每次回前台又来一遍。
+    /// 每个目录各自守 75 秒，合起来没人管 —— 现在给它一个整轮的总闸。
+    /// 到点就收手、记 incomplete，剩下的目录下一轮接着扫（已扫的都已落盘，不会白跑）。
+    private var scanRoundDeadline = Date.distantFuture
+
     /// 递归列目录（深度有限，避免扫太狠被 115 限流）
     /// 返回的每一项都带上「这个文件在哪个目录」，找同目录字幕要用
     ///
@@ -3370,7 +3412,7 @@ final class CloudLibrary {
         // 300 个目录足够把「搜索取不到的那一截」补上；没扫完会记 incomplete，下次接着补。
         walkBudget = depth > 1 ? 300 : 520
         walkShort = false
-        walkDeadline = Date().addingTimeInterval(depth > 1 ? 75 : 45)
+        walkDeadline = min(Date().addingTimeInterval(depth > 1 ? 75 : 45), scanRoundDeadline)
         // 第一层列不出来要能上报，所以这里用 throws 版本
         let (folders, files) = try await Cloud115.shared.listFolder(cid: cid)
         for f in files where f.isVideo && !Cloud115.isFragmentName(f.name) {

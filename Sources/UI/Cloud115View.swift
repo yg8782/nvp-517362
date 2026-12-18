@@ -627,7 +627,7 @@ struct Cloud115LibraryView: View {
                 }
                 // 你刚往网盘里丢进去的 LTX / Jasna 新片：进来这一页就补一次，
                 // 只列目录、不探画质，几秒就完，扫完立刻能在专区里看到（走 115 直链播）
-                await CloudLibrary.shared.quickSyncIfStale()
+                await CloudLibrary.shared.quickSyncIfStale(interactive: true)
                 store.refreshCloud()
             } else if !autoLoginTried {
                 autoLoginTried = true
@@ -639,7 +639,7 @@ struct Cloud115LibraryView: View {
                     loggedIn = Cloud115.shared.isLoggedIn
                     verifiedText = Cloud115Session.shared.verifiedText
                     if loggedIn { error = nil }
-                    await CloudLibrary.shared.quickSyncIfStale()
+                    await CloudLibrary.shared.quickSyncIfStale(interactive: true)
                     store.refreshCloud()
                 }
             }
@@ -664,7 +664,7 @@ struct Cloud115LibraryView: View {
                 Task {
                     await load()
                     // 刚登上来就顺手跟网盘对一遍：不用你再点第二次同步
-                    await CloudLibrary.shared.quickSyncIfStale()
+                    await CloudLibrary.shared.quickSyncIfStale(interactive: true)
                     store.refreshCloud()
                     refreshFreeText()
                 }
@@ -819,7 +819,7 @@ struct Cloud115LibraryView: View {
                 error = nil
                 verifiedText = Cloud115Session.shared.verifiedText
                 await load()
-                await CloudLibrary.shared.quickSyncIfStale()
+                await CloudLibrary.shared.quickSyncIfStale(interactive: true)
                 store.refreshCloud()
             } else if !r.pending {
                 error = r.message

@@ -287,6 +287,27 @@ enum ZoneDiag {
                    + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
                    + " · 厂牌预热：" + warmText
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
+        // 4.463：**扫盘状态（「打开就卡住十分钟」的那条链）。**
+        //
+        // 一轮扫盘 = 9 个已挂目录 × 每个最多 75 秒，串起来十分钟。它以前挂在
+        // 开机 20/25 秒和每次回前台，所以每一版都「打开就卡」。
+        // 现在这行直接把「这轮要不要自动扫、为什么」写出来，
+        // 下一份报告不用再靠读代码猜是哪一处起的扫。
+        let autoSkipReason: String
+        if HeavyGuard.bootAge < 90 {
+            autoSkipReason = "开机不到 90 秒，不扫"
+        } else if CloudLibrary.shared.nodes.isEmpty {
+            autoSkipReason = "库是空的，等进「115 库」页扫"
+        } else if let at = CloudLibrary.shared.lastScanAt,
+                  Date().timeIntervalSince(at) < 30 * 60 {
+            autoSkipReason = "\(Int(Date().timeIntervalSince(at) / 60)) 分钟前刚扫过（30 分钟内不重扫）"
+        } else {
+            autoSkipReason = "超过 30 分钟没扫，进「115 库」页会扫一轮"
+        }
+        out.append("扫盘：上次 \(CloudLibrary.shared.lastScanText)"
+                   + " · 回前台 / 开机自动整盘扫：关（4.463 起）"
+                   + " · 这一轮：" + autoSkipReason
+                   + (CloudLibrary.shared.scanning ? " · 此刻正在扫" : ""))
         // 4.454：**卡顿看护（用户报「打开就卡住 / 切区卡 / 手划失灵」）。**
         //
         // 之前几版查卡顿全靠猜：报告里只有功能数字，没有一行说「这一轮主线程被按住过没有」。
