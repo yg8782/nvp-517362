@@ -323,6 +323,16 @@ struct XxxClubView: View {
                     XxxClub.onlyStudios = onlyStudios
                 }
 
+                // 4.455：进「欧美TVB」区的日期线摆在这儿，别让它是个隐形规则。
+                // 用户的口径是「12-12 以后的新片才进欧美TVB 区、并统一落进 2026欧美TVB4K合集」。
+                Text("进「欧美TVB」区：\(XxxClub.vaultCutoverDay) 起")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Theme.gold.opacity(0.75))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Theme.gold.opacity(0.10))
+                        .overlay(Capsule().stroke(Theme.gold.opacity(0.28), lineWidth: 1)))
+
                 Button {
                     Task { await club.refreshFeed(force: true) }
                 } label: {

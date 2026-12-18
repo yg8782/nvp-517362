@@ -211,6 +211,26 @@ final class XxxClub: ObservableObject {
         }
     }
 
+    /// 「欧美TVB」区 / 「2026欧美TVB4K合集」从哪天开始收片。
+    ///
+    /// 用户口径（2026-12-18）：
+    /// 「欧美TVB区 XXXClub 抓的 4K 画质 8 大系列，**12月12号以后**的新片，
+    ///   统一进 115 网盘『2026欧美TVB4K合集』这个文件夹。」
+    ///
+    /// 所以这里两条：①并入「欧美TVB」区的必须是这天（含）之后发行的；
+    /// ②送 115 一律落进「2026欧美TVB4K合集」（见 `startDownload` 里的 `ensureSaveFolder`）。
+    /// 以前只比「8 大厂 + 4K」，八家几年攒下来的老片也一起进区、一起占墙，
+    /// 用户看到的就是「这区里一半是旧片」。
+    static let vaultCutoverDay = "2026-12-12"
+
+    /// 这部 XXXClub 的片算不算「12-12 以后的新片」。
+    /// 日期抠不出来（空）的一律放行 —— 宁可多一条，也别把刚发的新片挡在外面。
+    static func isVaultFresh(_ r: Record) -> Bool {
+        let d = issueDate(r)
+        guard !d.isEmpty else { return true }
+        return d >= vaultCutoverDay
+    }
+
     /// 这条算不算 4K。
     ///
     /// 用户点出来的是这一种：卡片角标明写 1080P，却躺在「只收 4K」的片区里。
@@ -954,6 +974,8 @@ final class XxxClub: ObservableObject {
         // 那个区本来是 8 大厂 4K 的地盘，混进来看着就不对。
         records.compactMap { r in
             guard Self.isBigStudio(Self.studioName(r)), Self.is4K(r) else { return nil }
+            // 4.455：只并 \(vaultCutoverDay)（含）之后发行的那一批 —— 见常量注释。
+            guard Self.isVaultFresh(r) else { return nil }
             return Self.card(r)
         }
     }
@@ -3324,8 +3346,15 @@ final class XxxClub: ObservableObject {
         }
 
         // 没提交过：丢进 115 云下载
+        //
+        // 4.455：**先确保目录是「2026欧美TVB4K合集」。**
+        // 以前直接用 `StudioWeekly.saveCid` —— 那是「8 大厂周更」跑完才解析出来的；
+        // 用户没跑过周更、刚清过设置、或者换过目录名时它是 "0"（= 根目录），
+        // XXXClub 下的一整批就全掉 115 根目录里了，跟他要的「统一进这个文件夹」正好相反。
+        // 现在送之前先 ensureSaveFolder（按名字找，没有就建），再提交。
+        let target = await StudioWeekly.shared.ensureSaveFolder()
         let r = await Cloud115Offline.shared.submit(magnet: magnet,
-                                                    cid: StudioWeekly.saveCid)
+                                                    cid: target.cid)
         if r.ok {
             // 115 回 state:true 不等于真建了任务，落记录前核一遍
             let check = await Cloud115Offline.shared.confirmInList(infohash: records[i].infohash)
