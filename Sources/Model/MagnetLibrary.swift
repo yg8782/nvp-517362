@@ -31,7 +31,20 @@ struct MagnetItem: Identifiable, Hashable {
     let fallback: String
     let pageURL: String
 
-    var isWest: Bool { region == "west" }
+    /// 欧美片吗 —— **现判，不信存下来的 region**。
+    ///
+    /// 4.468：用户截图里那部 `[中文字幕]Vixen.26.12.08.Zofia.Dao 海景别墅…`
+    /// 送 115 时进了「LTX 与 LADA 无码破解合集」。根因是抓取时 region 判据里的
+    /// 番号识别用错了函数（`matchKey` 认不出番号会把整串原样吐回来），
+    /// 于是每一条都被判成日本片、region 恒为 "jp"，欧美片全落进日本合集。
+    ///
+    /// 老库里已经存成 "jp" 的条目不会自己变，所以这里拿片名再判一遍：
+    /// 现判出欧美片就按欧美片走，存下来的值只当兜底。
+    var isWest: Bool {
+        if region == "west" { return true }
+        let t = cardTitle
+        return !t.isEmpty && MagnetLibrary.regionForTitle(t) == "west"
+    }
 
     var cardTitle: String {
         let d = display.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -294,7 +307,7 @@ final class MagnetLibrary: ObservableObject {
     private static let autoDailyKey = "nv.magnet.autoDaily"
     private static let autoCrawlKey = "nv.magnet.autoCrawl"
     /// 4.457：老条目「片种」一次性重判的旗（以前 crawlToday 写死 jp，欧美帖全被标成日本片）
-    private static let regionFixKey = "nv.magnet.regionFix.v1"
+    private static let regionFixKey = "nv.magnet.regionFix.v2"
 
     /// 进磁力库那一页时，用本机抓当天的新帖（默认开，一天只跑一趟）。
     ///
@@ -482,7 +495,7 @@ final class MagnetLibrary: ObservableObject {
                                                      reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
-            let code = JavCode.matchKey(title)
+            let code = JavCode.extract(from: title)
             let dict: [String: Any] = [
                 "id": t.tid,
                 "num": code,
@@ -548,10 +561,24 @@ final class MagnetLibrary: ObservableObject {
     ///
     /// 两条路现在统一走这里：
     ///   · 认得出番号（SSIS-001 / START-123 这类）→ 日本片
-    ///   · 片名里还有中日文字符（国产 / 带中字的日系帖）→ 也算日本片，别往欧美合集里塞
-    ///   · 其余（纯拉丁片名、带厂牌/日期那种）→ 欧美片
+    ///   · 认得出欧美厂牌 / 带 xxx 标记（Vixen、Blacked、Tushy…）→ 欧美片，
+    ///     **哪怕帖名外面挂着「[中文字幕]」「《顿悟》」「[自译征用]」这些中日文**
+    ///     （那是字幕组 / 站上加的，不代表片子产地）
+    ///   · 剩下带中日文的（国产 / 日系无番号帖）→ 日本片，别往欧美合集里塞
+    ///   · 其余（纯拉丁片名、按日期命名那种）→ 欧美片
     nonisolated static func regionForTitle(_ title: String) -> String {
-        if !JavCode.matchKey(title).isEmpty { return "jp" }
+        // 4.468：**这里以前写的是 `JavCode.matchKey(title)`，等于永远 "jp"。**
+        //
+        // matchKey 是「给已知番号归一比对键」用的，认不出番号时它把整串原样吐回来
+        // （`[中文字幕]Vixen.26.12.08.Zofia.Dao 海景别墅…` → 整条贴回来，非空），
+        // 于是 `!matchKey.isEmpty` 恒真，4.457 那版「按片种分目录」根本没生效：
+        // 欧美片照样全被送进「LTX 与 LADA 无码破解合集」（用户截图）。
+        // 认番号要用 extract（认不出返回空串）。
+        if !JavCode.extract(from: title).isEmpty { return "jp" }
+        // 欧美厂牌（Vixen / Blacked / Tushy…）认出来就是欧美片 —— 帖名外面那层
+        // 「[中文字幕]」「《顿悟》」「[自译征用]」是字幕组加的中日文，不代表片子产地。
+        let info = WesternScene.info(title)
+        if !info.brand.isEmpty || info.tokens.contains("xxx") { return "west" }
         for u in title.unicodeScalars {
             // 汉字 + 平假名 + 片假名：有这些就不当欧美片
             if (0x4E00...0x9FFF).contains(u.value)
@@ -692,7 +719,7 @@ final class MagnetLibrary: ObservableObject {
                                                      reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
-            let code = JavCode.matchKey(title)
+            let code = JavCode.extract(from: title)
             let dict: [String: Any] = [
                 "id": t.tid,
                 "num": code,
@@ -1089,6 +1116,10 @@ final class MagnetLibrary: ObservableObject {
         // 用户要的「欧美片 → 历年欧美TVB4K中文精选」一条都没进过。
         // 光改新抓的没用 —— 他已经抓下来的两千多条全是错的，所以这里整库重判一次。
         // 只在启动时跑一趟（用户默认里记个旗），之后靠新数据自己的 region。
+        //
+        // 4.468：旗子从 v1 抬到 v2。v1 那一趟判据本身是坏的（番号识别用错函数，
+        // 永远返回日本片），跑完还把旗子翻上了 —— 老库一点没纠正，却被记成「已修复」。
+        // 判据改对以后必须再跑一趟，不然已经升级过的机器永远不动。
         var regionFixed = 0
         if !UserDefaults.standard.bool(forKey: Self.regionFixKey) {
             for i in merged.indices {

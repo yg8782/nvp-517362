@@ -615,6 +615,10 @@ final class NVSelfCheck: ObservableObject {
         // 是在一份小库上量出来的，说明不了他那台机器。这一轮专门造一份同样大的库，
         // 把「切区 / 数数 / 筛选条 / 诊断」逐项按一遍，卡不卡看数字。
         // 判据只有一条：**期间主线程最长卡顿 < 500ms**。
+        // 4.468：判据自测（判错不崩、只让片进错区，报告里必须留一行）
+        NVSelfCheckProbe.shared.setPhase("判据自测")
+        rulesSelfCheck().forEach { lines.append($0) }
+
         NVStage.enter("压测·2.4万条")
         NVSelfCheckProbe.shared.setPhase("压测 2.4 万条")
         NVStallWatcher.shared.currentZone = "压测"
@@ -1083,6 +1087,58 @@ final class NVSelfCheck: ObservableObject {
         let v = info?["CFBundleShortVersionString"] as? String ?? "?"
         let b = info?["CFBundleVersion"] as? String ?? "?"
         return "\(v)(\(b))"
+    }
+
+    /// 4.468：片种 / 原档判据自测。
+    ///
+    /// 这两条判据判错**不会崩**，只会让片进错区 —— 用户就是这么发现的：
+    /// 一部 Vixen 的欧美片被「送 115」进了「LTX 与 LADA 无码破解合集」。
+    /// 云端自检只跑界面和耗时，这类「算法判错但程序不报错」的事一条都抓不到，
+    /// 所以这里拿几条定点样本自己验一遍，对不上就直接写进报告。
+    static func rulesSelfCheck() -> [String] {
+        var bad: [String] = []
+        let regionCases: [(String, String)] = [
+            ("[中文字幕]Vixen.26.12.08.Zofia.Dao 海景别墅奢靡的海风吹起了两个平凡人的欲望[自译征用]", "west"),
+            ("《顿悟》Deeper.26.09.12.Lily.Phillips.And.Melztube.1080p", "west"),
+            ("Blacked 23.10.14 Bonni Gee 1080P", "west"),
+            ("[自译征用] Tushy.26.01.02.Jane.Doe.4K", "west"),
+            ("SSIS-724 4K60FPS", "jp"),
+            ("中文字幕 人妻の浮気 ADN-732", "jp"),
+            ("01人鬼情.1993.4K修复.HD国语中字", "jp"),
+        ]
+        for (t, want) in regionCases {
+            let got = MagnetLibrary.regionForTitle(t)
+            if got != want { bad.append("片种·\(want) 判成 \(got)：\(t)") }
+        }
+        let censoredCases: [(String, Bool)] = [
+            // 有码原档：只有 `.restored` / 画质标记 / 光秃秃一个番号
+            ("CAWD-538_4K.restored.mp4", true),
+            ("SSIS-724-4K60FPS.restored.mp4", true),
+            ("PRED-465_4K.restored.mp4", true),
+            ("SSIS-001.mp4", true),
+            // 真破解 / 真无码：一个都不许挡住
+            ("SSIS-001-UC.mp4", false),
+            ("SSIS-724-4K60FPS-U.mp4", false),
+            ("IPX-3271080P_000@BVPP^WM_iris2.mp4", false),
+            ("259LUXU-1054_000@BVPP^WM.mp4", false),
+            ("FC2-PPV-4591021.mp4", false),
+            ("1pondo_080616_355.mp4", false),
+            ("www.98t.la@SSIS-001 无码破解.mp4", false),
+            // 欧美片 / 认不出番号的：不当原档
+            ("Vixen.26.12.08.Zofia.Dao.4k.mp4", false),
+        ]
+        for (n, want) in censoredCases {
+            let got = VideoItem.isCensoredJpName(n)
+            if got != want { bad.append("原档·应\(want ? "挡" : "留") 却\(got ? "挡了" : "放进来了")：\(n)") }
+        }
+        var out = ["## 片种 / 原档判据（4.468）"]
+        if bad.isEmpty {
+            out.append("片种 \(regionCases.count) 条、原档 \(censoredCases.count) 条，全部判对")
+        } else {
+            out.append("判错 \(bad.count) 条")
+            for b in bad { out.append("    " + b) }
+        }
+        return out
     }
 
     /// 这条是不是自检自己灌进去的样本（不是用户盘里的真片）。

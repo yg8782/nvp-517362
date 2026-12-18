@@ -125,7 +125,9 @@ struct MagnetLibraryView: View {
     private var filtered: [MagnetItem] {
         let kw = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return lib.items.filter { it in
-            if region != "all" && it.region != region { return false }
+            // 4.468：按 `isWest`（现判片名）筛，不按存下来的 region ——
+            // 老条目里那一格是坏的（欧美片全标成 jp），重判跑完之前也得筛得对。
+            if region != "all" && (region == "west") != it.isWest { return false }
             if !studio.isEmpty && it.studio != studio { return false }
             if kw.isEmpty { return true }
             if it.cardTitle.lowercased().contains(kw) { return true }

@@ -2250,6 +2250,57 @@ struct VideoItem: Identifiable, Hashable {
     private static var westernTitleCache: [String: Bool] = [:]
     private static let westernTitleLock = NSLock()
 
+    // MARK: - 日本有码原档闸（4.468）
+
+    /// 这一条是不是「日本有码原档」——躺在无码目录里、片子其实没破码的那种。
+    ///
+    /// 用户截图：Jasna 无码破解区头三张卡 `CAWD-538_4K.restored`、
+    /// `SSIS-724-4K60FPS.restored`、`PRED-465_4K.restored` 打开还是有码。
+    /// 「Lada 原档破解」那个目录本来就是一半一半：`-U` / `-UC`、`_LTX`、`_prob4`、
+    /// `@BVPP^WM`、`iris2` 这些是真做过破解的；`.restored` / `4K60FPS` / 光秃秃一个番号的
+    /// 是**原档**（只是修了分辨率，马赛克原封不动）。
+    /// 以前扫盘只看目录名就整块打标，原档于是整片灌进无码区。
+    ///
+    /// 判据（只看文件名 / 片名，不看标签）：
+    ///   · 带破解 / 无码标记 → 不是原档（-U/-UC、ltx、probN、BVPP、irisN、^WM、
+    ///     uncensored / leak / 无码 / 破解 / 流出 / モザイク）
+    ///   · 认得出真无码厂牌（FC2、1pondo、caribbeancom、heyzo、10musume…）→ 同上
+    ///   · 其余认得出日本番号的 → 原档，挡掉
+    var titleSaysCensoredJp: Bool {
+        Self.censoredJpLock.lock()
+        if let v = Self.censoredJpCache[id] {
+            Self.censoredJpLock.unlock()
+            return v
+        }
+        Self.censoredJpLock.unlock()
+        let hay = fileName.isEmpty ? title : fileName
+        var v = Self.isCensoredJpName(hay)
+        if v, hay != title { v = Self.isCensoredJpName(title) }
+        Self.censoredJpLock.lock()
+        if Self.censoredJpCache.count > 40_000 {
+            Self.censoredJpCache.removeAll(keepingCapacity: true)
+        }
+        Self.censoredJpCache[id] = v
+        Self.censoredJpLock.unlock()
+        return v
+    }
+
+    nonisolated static func isCensoredJpName(_ raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        let full = NSRange(location: 0, length: (raw as NSString).length)
+        if let re = jpCrackMarkRx, re.firstMatch(in: raw, options: [], range: full) != nil { return false }
+        if let re = jpUncensoredBrandRx, re.firstMatch(in: raw, options: [], range: full) != nil { return false }
+        // 认不出日本番号的一律不当原档 —— 宁可多留，也不能把真无码挡掉
+        return !JavCode.extract(from: raw).isEmpty
+    }
+
+    private static let jpCrackMarkRx: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:^|[^a-z0-9])u(?:c)?(?:$|[^a-z0-9])|ltx|prob\d|bvpp|iris\d|\^wm|(?:^|[^a-z0-9])wm(?:$|[^a-z0-9])|uncensored|leak|decensor|无码|無碼|破解|流出|モザイク"#)
+    private static let jpUncensoredBrandRx: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?:^|[^a-z0-9])(fc2ppv|fc2|fc\d{6,}|heyzo|1pondo|1pon|caribbeancom|carib|10musume|pacopacomama|paco|muramura|tokyo-?hot|mesubuta|heydouga|gachinco|shinaryen)(?:[^a-z0-9]|$)"#)
+    private static var censoredJpCache: [String: Bool] = [:]
+    private static let censoredJpLock = NSLock()
+
     /// 这条是「中文原盘 / 国产剧集」那类东西吗 —— 115 里 `01人鬼情`、`02不准吸烟`、
     /// `03变异的火种` 这种，一个汉字片名、认不出任何一家欧美厂牌。
     ///
@@ -3130,15 +3181,18 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 现在只认扫盘时按目录打的标（`115·Lada` = jasna / lada 那几个目录），
             // 一条片进这区的前提只有一个：它确实躺在那个网盘文件夹里。
             return item.tags.contains("115·Lada") && !item.titleSaysWestern
+                && !item.titleSaysCensoredJp
         case .lada:
-            return item.tags.contains("Lada") || item.playPath.contains("/lada")
+            return (item.tags.contains("Lada") || item.playPath.contains("/lada"))
+                && !item.titleSaysCensoredJp
         case .ltx:
             // 同上：LTX 无码破解区只认扫盘按目录打的 `115·LTX`（名字带 ltx / 有码破解的目录）。
             return item.tags.contains("115·LTX") && !item.titleSaysWestern
+                && !item.titleSaysCensoredJp
         case .lada4k:
-            return item.tags.contains("Lada4K")
+            return item.tags.contains("Lada4K") && !item.titleSaysCensoredJp
         case .ltx4k:
-            return item.tags.contains("LTX4K")
+            return item.tags.contains("LTX4K") && !item.titleSaysCensoredJp
         case .missav:
             // 4.463：**这一格只收日本片。**
             //
