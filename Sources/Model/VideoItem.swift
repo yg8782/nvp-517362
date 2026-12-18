@@ -2146,6 +2146,38 @@ struct VideoItem: Identifiable, Hashable {
         return false
     }
 
+    // MARK: - 片种闸（4.465）
+
+    /// 片名判「这条是不是欧美片」。带缓存，切区时整库问一遍也不心疼。
+    ///
+    /// 为什么在**分区判据**里再挡一道（4.464 已经在建库时摘过标）：
+    /// 用户的库是增量重建的，盘上那份条目还带着上一版打的「115·Lada / 115·LTX」旧标；
+    /// 站上片单那一路也会往这几格里灌。判据自己问一次片名，两条来源都兜住。
+    ///
+    /// 只看片名 / 真文件名，**不看标签** —— 标签正是出错的那一层。
+    /// 中日文片名一律 false（`WesternScene.hasCJK` 先挡），日本番号片不受影响。
+    var titleSaysWestern: Bool {
+        Self.westernTitleLock.lock()
+        if let v = Self.westernTitleCache[id] {
+            Self.westernTitleLock.unlock()
+            return v
+        }
+        Self.westernTitleLock.unlock()
+        let stem = fileName.isEmpty ? title : fileName
+        var v = WesternScene.gateIsWestern(stem)
+        if !v, stem != title { v = WesternScene.gateIsWestern(title) }
+        Self.westernTitleLock.lock()
+        if Self.westernTitleCache.count > 40_000 {
+            Self.westernTitleCache.removeAll(keepingCapacity: true)
+        }
+        Self.westernTitleCache[id] = v
+        Self.westernTitleLock.unlock()
+        return v
+    }
+
+    private static var westernTitleCache: [String: Bool] = [:]
+    private static let westernTitleLock = NSLock()
+
     /// 这条是「中文原盘 / 国产剧集」那类东西吗 —— 115 里 `01人鬼情`、`02不准吸烟`、
     /// `03变异的火种` 这种，一个汉字片名、认不出任何一家欧美厂牌。
     ///
@@ -3002,7 +3034,11 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             return false
         case .western:
             // 七大厂 + 115 网盘里扫出来的欧美片（Brazzers / RickysRoom / 按日期命名那批）
-            return item.isWesternContent
+            //
+            // 4.465：日本那几格挡住的那批欧美片，得有个地方落脚 ——
+            // 否则「Jasna 里没有它了」会变成「整个客户端找不到它」。
+            // 所以这里也认片名（不看标签），被片种闸摘掉标的照样能在这格翻到。
+            return item.isWesternContent || item.titleSaysWestern
         case .star:
             // 站上预先筛过的那批：人气白人女优 + 熟女，黑人和大码的已经剔掉了
             return item.tags.contains("知名女优")
@@ -3018,12 +3054,12 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 盘里删掉的条目也不会因为站上还有就从这区消失。
             // 现在只认扫盘时按目录打的标（`115·Lada` = jasna / lada 那几个目录），
             // 一条片进这区的前提只有一个：它确实躺在那个网盘文件夹里。
-            return item.tags.contains("115·Lada")
+            return item.tags.contains("115·Lada") && !item.titleSaysWestern
         case .lada:
             return item.tags.contains("Lada") || item.playPath.contains("/lada")
         case .ltx:
             // 同上：LTX 无码破解区只认扫盘按目录打的 `115·LTX`（名字带 ltx / 有码破解的目录）。
-            return item.tags.contains("115·LTX")
+            return item.tags.contains("115·LTX") && !item.titleSaysWestern
         case .lada4k:
             return item.tags.contains("Lada4K")
         case .ltx4k:
@@ -3036,17 +3072,18 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 所以这里按片名再挡一道：纯拉丁片名 + 认得出欧美厂牌 = 欧美片，不进这格。
             // 日本片这边不受影响 —— 中文译名、日文假名、有番号的都照收。
             guard item.source == "missav" || item.tags.contains("MissAV") else { return false }
-            if WesternScene.isWestern(item.title, folder: "") { return false }
-            return true
+            // 4.465：判据换成带缓存的那一个（`titleSaysWestern`），
+            // 真文件名也一起看 —— 站上 title 是加工过的，判不准的常常是真名露了馅。
+            return !item.titleSaysWestern
         case .wumaweb:
             // 全网无码专区：javmix モザイク除去 / javtiful Uncensored 这些公开专区抓来的
             return item.source == "wumaweb" || item.tags.contains("全网无码")
         case .cloudLada:
-            return item.tags.contains("115·Lada")
+            return item.tags.contains("115·Lada") && !item.titleSaysWestern
         case .cloudLtx:
-            return item.tags.contains("115·LTX")
+            return item.tags.contains("115·LTX") && !item.titleSaysWestern
         case .cloud4k:
-            return item.tags.contains("115·4K无码")
+            return item.tags.contains("115·4K无码") && !item.titleSaysWestern
         case .cloudOther:
             return item.tags.contains("115·无码破解")
         case .domestic:
@@ -3065,7 +3102,8 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .ltxLadaPack:
             // LTX&LADA 合集：115 里那个合集文件夹的镜像。
             // 扫网盘时整块目录给了这个标，这里只认它——别的区的片不会混进来。
-            return item.tags.contains(VideoItem.packTag)
+            // 4.465：合集里那批欧美片也别再串进来（它们有「欧美大厂 / 欧美TVB」那一格）。
+            return item.tags.contains(VideoItem.packTag) && !item.titleSaysWestern
         case .eutvb:
             // 欧美TVB = 8 大厂的新片专区，只放 4K。
             //

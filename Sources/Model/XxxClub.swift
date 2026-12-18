@@ -1556,6 +1556,76 @@ final class XxxClub: ObservableObject {
         }
     }
 
+    // MARK: - 严格借（4.465）
+
+    /// 「严格借」的结果缓存：只有**厂牌 + 日期 + 片名词表**三样全对上才写进去。
+    ///
+    /// 为什么另开一张表（用户的「Melissa Stratton 区 / Jessi Rae 区封面不少都是错误的」）：
+    /// 这两格以前走的是模糊借（`cover` 那条「桶 + 相似度 + 词对」的路）。
+    /// 那套的门槛是「撞上三个词、覆盖率 0.66」——对「厂牌 + 日期 + 人名」这种片名够用，
+    /// 对「同一家公司、同一个演员、差几天」的两部片就会配错，屏幕上就是
+    /// 一张别人的剧照挂在这部片上。宁可这张卡先空着、让它自己去截本片画面，
+    /// 也不贴一张错的 —— 这是用户从 4.3xx 一直说到现在的那条口径。
+    private var strictMemo: [String: String] = [:]
+
+    /// 只查表、绝不现算的严格借。卡片渲染走这条（微秒级）。
+    func coverStrictIfCached(title: String, studio: String, date: String) -> String? {
+        guard !coverIndex.isEmpty else { return nil }
+        let mk = memoKey(title, studio, date)
+        coverMemoLock.lock()
+        let hit = strictMemo[mk]
+        coverMemoLock.unlock()
+        guard let hit else { return nil }
+        return hit.isEmpty ? nil : hit
+    }
+
+    /// 后台把「严格借」这一圈跑掉（界面上只做查表）。
+    ///
+    /// 每条只是一次哈希桶查找 + 词表比对，比模糊借便宜得多；同样每 4ms 让一次 runloop，
+    /// 用户手指在滑的时候它自己退让。
+    func warmBorrowStrict(_ snapshot: [(title: String, studio: String, date: String)]) {
+        guard !snapshot.isEmpty else { return }
+        guard HeavyGuard.heavyAllowed else { return }
+        let sig = "S|\(snapshot.count)|\(snapshot.first?.title ?? "")|\(snapshot.last?.title ?? "")"
+        if sig == lastStrictSig, strictWarmTask != nil { return }
+        lastStrictSig = sig
+        strictWarmTask?.cancel()
+        strictWarmTask = Task { @MainActor in
+            NVTrace.step("严格借封面预热")
+            let wait = max(0.5, AppStore.launchQuietSeconds - AppStore.launchAge)
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            defer { NVTrace.step("") }
+            guard HeavyGuard.heavyAllowed else { return }
+            var sliceStart = CFAbsoluteTimeGetCurrent()
+            var computed = 0
+            for one in snapshot {
+                if Task.isCancelled || HeavyGuard.aborted { return }
+                if computed >= 400 { break }
+                let mk = memoKey(one.title, one.studio, one.date)
+                coverMemoLock.lock()
+                let known = strictMemo[mk] != nil
+                coverMemoLock.unlock()
+                if known { continue }
+                let found = coverStrict(title: one.title, studio: one.studio, date: one.date) ?? ""
+                coverMemoLock.lock()
+                if strictMemo.count > 20_000 { strictMemo.removeAll(keepingCapacity: true) }
+                strictMemo[mk] = found
+                coverMemoLock.unlock()
+                computed += 1
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - sliceStart > 0.004 {
+                    await Task.yield()
+                    try? await Task.sleep(nanoseconds: 12_000_000)
+                    sliceStart = CFAbsoluteTimeGetCurrent()
+                }
+            }
+            if computed > 0 { borrowRev &+= 1 }
+        }
+    }
+
+    private var strictWarmTask: Task<Void, Never>?
+    private var lastStrictSig = ""
+
     /// 片墙数据换了：记忆化整批作废（不然新片的图永远借不出来）。
     private func dropCoverMemo() {
         // 正在跑的预热算的是旧片墙：一并取消，别把旧结果又写回新表。
@@ -1563,7 +1633,10 @@ final class XxxClub: ObservableObject {
         lastBorrowSig = ""
         coverMemoLock.lock()
         coverMemo.removeAll(keepingCapacity: true)
+        strictMemo.removeAll(keepingCapacity: true)
         coverMemoLock.unlock()
+        strictWarmTask?.cancel()
+        lastStrictSig = ""
     }
 
     private func coverUncached(title: String, studio: String, date: String) -> String? {

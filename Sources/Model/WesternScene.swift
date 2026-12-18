@@ -318,6 +318,29 @@ enum WesternScene {
         return false
     }
 
+    /// 「分区片种闸」专用：比 `isWestern` 更严一档，宁可漏判也不误判。
+    ///
+    /// 为什么不直接用 `isWestern`（4.465）：
+    /// 它有一条很软的路 —— **片名里带发行日期就算欧美片**。
+    /// 可日本那批老片常用日期式文件名（`010120_001`、`123120-01`），
+    /// 这条软路会把它们判成欧美片、从 Jasna / LTX 里踢出去。
+    /// 分区判据上用错一次，用户看到的就是「我的日本片不见了」，比混几张欧美片糟得多。
+    ///
+    /// 所以这里只认两件事，两件都很硬：
+    ///   · 片名里认得出欧美厂牌（Blacked / Vixen / Tushy / Brazzers…）
+    ///   · 片名里带 `xxx` 标记
+    /// 再加半条：日期 + **至少两个西文词**（`sweetsinner.26.02.03.melissa.stratton…`）——
+    /// 光是「日期」不算，得有个像样的片名；`010120_001` 这种只有数字的过不了。
+    static func gateIsWestern(_ title: String) -> Bool {
+        let stem = (title as NSString).deletingPathExtension
+        guard !stem.isEmpty, !hasCJK(stem) else { return false }
+        let info = info(stem)
+        if !info.brand.isEmpty { return true }
+        if info.tokens.contains("xxx") { return true }
+        if info.date != nil, info.words.count >= 2 { return true }
+        return false
+    }
+
     /// 115 里这一条是不是欧美片。
     ///
     /// 判据（从硬到软）：厂牌词 / `xxx` 标记 / 目录是欧美目录 / 片名带发行日期。

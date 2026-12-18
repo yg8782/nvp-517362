@@ -993,6 +993,8 @@ final class AppStore: ObservableObject {
             .map { (title: $0.title, studio: $0.studio, date: $0.date) }
         lastBorrowSnap = borrowSnap
         XxxClub.shared.warmBorrow(borrowSnap)
+        // 4.465：欧美那几格的封面改走「严格借」，这条预热只算「厂牌 + 日期 + 片名全对上」的
+        XxxClub.shared.warmBorrowStrict(borrowSnap)
 
         if Self.inLaunchQuiet {
             queueHeavyAfterLaunch(merged, sameContent: sameContent)
@@ -1010,7 +1012,10 @@ final class AppStore: ObservableObject {
         coverURLCache.removeAll(keepingCapacity: true)
         coverURLNil.removeAll(keepingCapacity: true)
         XxxClub.shared.resetBorrowWarm()
-        if !lastBorrowSnap.isEmpty { XxxClub.shared.warmBorrow(lastBorrowSnap) }
+        if !lastBorrowSnap.isEmpty {
+            XxxClub.shared.warmBorrow(lastBorrowSnap)
+            XxxClub.shared.warmBorrowStrict(lastBorrowSnap)
+        }
         runHeavy(items, sameContent: false)
     }
 
@@ -2059,13 +2064,19 @@ final class AppStore: ObservableObject {
 
     /// 去 XXXClub 片墙上借同一部片的封面（只认外链原图，别的形态当作没借到）
     ///
-    /// 4.328/377：改走 `coverIfCached`——卡片渲染时只能查表。
+    /// 4.328/377：改走缓存——卡片渲染时只能查表。
     /// 以前这里是模糊搜索，一屏 132 张 115 卡就卡 3.5 秒（自检实测）。
-    /// 真正的搜索交给预热（`warmBorrow`），算完发进度号，卡片自己换图。
+    ///
+    /// 4.465：**从「模糊借」换成「严格借」。**
+    /// 用户连着几版说「Melissa Stratton 区和 Jessi Rae 区封面不少都是错误的」——
+    /// 错的那批就是模糊借配出来的：同一家公司、同一个演员、差几天的两部片，
+    /// 撞上三个词就配成同一部，屏幕上就是一张别人的剧照挂在 A 片上。
+    /// 现在只认「厂牌 + 日期 + 片名词表」三样全对上的那张；对不上就先空着，
+    /// 卡片自己会去截这部片自己的画面（那一定是这一部的）。
     private static func xxxClubCover(_ item: VideoItem) -> URL? {
-        guard let raw = XxxClub.shared.coverIfCached(title: item.title,
-                                                    studio: item.studio,
-                                                    date: item.date),
+        guard let raw = XxxClub.shared.coverStrictIfCached(title: item.title,
+                                                          studio: item.studio,
+                                                          date: item.date),
               raw.lowercased().hasPrefix("http"),
               let u = URL(string: raw) else { return nil }
         return u
@@ -2406,6 +2417,18 @@ final class AppStore: ObservableObject {
         }
         mark("分区筛选")
         stage.mask = list.count
+
+        // 4.465：**115 亲口说「文件不存在」的，当场不显示。**
+        //
+        // 播放踩到 20018 时 `markGone` 会记一笔，但以前只有建库那一步剔它，
+        // 而建库是异步的、还要等下一次片单变动 —— 用户点开报错、退回来，
+        // 那张卡还在原地，再点还报错（「区里还有播不出的片子」）。
+        // 这里直接按这份名单过一遍，记一笔就从界面上消失，不用等重建。
+        // 本地库那一页不过滤（那页是用来管理文件的）。
+        let goneNow = CloudLibrary.shared.goneIDs
+        if !goneNow.isEmpty, section != .local {
+            list.removeAll { goneNow.contains($0.id) }
+        }
 
         // 移除名单：主屏各专区、新片榜、历史、收藏，连「站内现搜出来的那批」一起过一遍。
         // 以前只在 rebuild() 里过，而 missavHits 是算这一层时才并进 pool 的 ——

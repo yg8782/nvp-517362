@@ -459,9 +459,13 @@ enum KernelSettings {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: coverSizeKey) }
     }
 
-    private static let coverSizeForceKey = "nv.kernel.coverSize.forceLarge.v2"
+    private static let coverSizeForceKey = "nv.kernel.coverSize.forceLarge.v3"
 
-    /// 4.457 / 4.463 一次性迁移：**整个客户端统一用大封面。**
+    /// 4.457 / 4.463 / 4.465 一次性迁移：**整个客户端统一用大封面。**
+    ///
+    /// v3（4.465）：用户又提了一次「客户端封面全设置大尺寸 这条也没改」。
+    /// 上一版装过的机器旗子已经是 v2，再改默认值对它们一律无效；抬到 v3 再锁一次。
+    /// 只在这一版锁一次，之后他在设置里改成中/小照样生效，不会被反复覆盖。
     ///
     /// 4.463 把旗子抬到 v2：v1 那一次之后，用户手动选过的档会一直生效，
     /// 而他又连着几版说「封面还是中图」。这一版的大档也真放大了（290 → 340），

@@ -138,7 +138,19 @@ enum ZoneDiag {
     ///     是「分区筛选」「排序」还是「去重·欧美」吃了那几分钟。
     ///     前十一版都只有总数（「最慢一次 Xms」），只能证明慢、证明不了哪一步慢，
     ///     于是每版都在猜一步改一步 —— 这两行就是为了止住这个循环。
-    static let reportSchema = 12
+    /// v13：加一行「片种闸」—— 这一区按片名挡掉了多少条欧美片（4.465）。
+    static let reportSchema = 13
+
+    /// 这一格按「目录标」收片时，那个标叫什么（只有日本那几格有）。
+    static func westernGateTag(_ c: VaultCategory) -> String? {
+        switch c {
+        case .jasna, .cloudLada: return "115·Lada"
+        case .ltx, .cloudLtx:    return "115·LTX"
+        case .cloud4k:           return "115·4K无码"
+        case .ltxLadaPack:       return VideoItem.packTag
+        default:                 return nil
+        }
+    }
 
     /// 一个区最多列多少条明细。整库几万条全列出来发不动，也看不出重点。
     private static let sampleLimit = 40
@@ -547,6 +559,21 @@ enum ZoneDiag {
             if gone > 0 {
                 out.append("115 亲口说「文件不存在」的 \(gone) 条还在库里（播放踩到 20018 时记的，片库页「整理」里可一键剔掉）")
             }
+        }
+        // 4.465：**片种闸挡掉了多少条。**
+        //
+        // 用户连着几版说「Jasna / LTX / MissAV 里还有欧美片」。这一版在分区判据里
+        // 按片名再挡一道（不看标签），这里把挡掉的数量摆出来 ——
+        // 下一份报告里这行有数字、而「前 40 条」里没有拉丁片名，就说明真挡住了。
+        if let tag = ZoneDiag.westernGateTag(category) {
+            let blocked = items.filter { $0.tags.contains(tag) && $0.titleSaysWestern }.count
+            out.append("片种闸：带「\(tag)」标、但片名是欧美片的 \(blocked) 条已挡在外面"
+                       + "（它们归「欧美大厂 / 欧美TVB」，不再串进日本这几格）")
+        } else if category == .missav {
+            let blocked = items.filter {
+                ($0.source == "missav" || $0.tags.contains("MissAV")) && $0.titleSaysWestern
+            }.count
+            out.append("片种闸：标着 missav、但片名是欧美片的 \(blocked) 条已挡在外面")
         }
         out.append("这一区：列表 \(listCount) 部 · 标题计数 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"

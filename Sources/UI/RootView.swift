@@ -1465,7 +1465,7 @@ struct RootView: View {
         GeometryReader { geo in
             // 一列多宽由「封面大小」这档决定（设置 → 主屏封面）。以前写死 190，
             // 12.9 寸横屏一排挤 7 张，封面太小。
-            let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .medium
+            let cover = KernelSettings.CoverSize(rawValue: coverLevel) ?? .large
             let gap = cover.gap
             // 所有分区同一套卡片：同一列宽、同一个 2:3 竖框。
             //
