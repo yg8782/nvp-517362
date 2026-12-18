@@ -2773,14 +2773,23 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 站上预先筛过的那批：人气白人女优 + 熟女，黑人和大码的已经剔掉了
             return item.tags.contains("知名女优")
         case .jasna:
-            // 日本区两大源之一：非 LTX 的那批无码破解（站上打的 Jasna 标）。
-            // 判定结果在 facts 里按条目缓存，切区时不做闭包遍历。
-            return item.facts.isJasna
+            // 4.455（用户口径）：**这两区只走 115 网盘对应文件夹这一条线路。**
+            //
+            // 用户原话：「Jasna 区、LTX 无码破解区出现不属于这个区的片子，
+            // 还出现已经删掉的片子，有的都不能播了 —— 这两个区的片子就只走 115 网盘
+            // 对应文件夹这一条线路。」
+            //
+            // 以前这里按站上打的标判（`facts.isJasna`），于是站上片单那一路也进来：
+            // 它跟 115 里那个文件夹不是同一份数据 —— 站上有、盘里没有的片点开就是「文件不存在」，
+            // 盘里删掉的条目也不会因为站上还有就从这区消失。
+            // 现在只认扫盘时按目录打的标（`115·Lada` = jasna / lada 那几个目录），
+            // 一条片进这区的前提只有一个：它确实躺在那个网盘文件夹里。
+            return item.tags.contains("115·Lada")
         case .lada:
             return item.tags.contains("Lada") || item.playPath.contains("/lada")
         case .ltx:
-            // 日本区两大源之一：LTX 系（含 LTX 4K）
-            return item.facts.isLTX
+            // 同上：LTX 无码破解区只认扫盘按目录打的 `115·LTX`（名字带 ltx / 有码破解的目录）。
+            return item.tags.contains("115·LTX")
         case .lada4k:
             return item.tags.contains("Lada4K")
         case .ltx4k:

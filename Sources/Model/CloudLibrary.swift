@@ -1278,6 +1278,10 @@ final class CloudLibrary {
 
     /// 4.454：最近一次「合集目录对账」的结论（诊断报告直接读）。
     nonisolated(unsafe) static var packReconcileLog = ""
+    /// 4.455：Jasna / LTX 两区「目录对账」的结论（诊断直接读）。
+    /// 用户报「这两区出现已删掉的片子、有的不能播」——把「核过没核过、清了几个」写进报告，
+    /// 免得下一轮又只能猜是没核还是真没死卡。
+    nonisolated(unsafe) static var mirrorReconcileLog: [String: String] = [:]
 
     /// 周更落地目录（2026欧美TVB4K合集）上一轮扫盘的自查记录。
     /// 「欧美TVB 区怎么少了那批新片」时先看这一行：是没读到目录，还是读到了没进区。
@@ -2594,6 +2598,11 @@ final class CloudLibrary {
             // 4.437：这一轮真正扫完的目录名，以及被批活闸跳过的。
             // 扫完一轮后「没扫到的」会落盘成 pending，下一轮从它们接着扫。
             var scannedNames: [String] = []
+            // 4.455：**Jasna / LTX 两区做目录对账用。**
+            // cat（115·Lada / 115·LTX）→ 这一轮真正扫到的目录名（规范化后）
+            var scannedCatNames: [String: Set<String>] = [:]
+            // 该 cat 里有目录「子文件夹没翻完」的，记一笔 —— 这种轮次不能对账
+            var catShort: Set<String> = []
 
             for t in targets {
                 // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
@@ -2653,6 +2662,11 @@ final class CloudLibrary {
                 var freshHere = 0
                 var touched = 0
                 scannedNames.append(t.name)
+                // 4.455：记下「这一格这一轮真扫到了哪个目录」——对账要靠它判断整格是不是都扫完了。
+                if let p = CloudLibrary.plan(for: t.name) {
+                    scannedCatNames[p.cat, default: []].insert(CloudLibrary.normalizedFolderName(t.name))
+                    if walkShort { catShort.insert(p.cat) }
+                }
                 for pair in files { seenThisRound.insert(pair.0.pickcode) }
                 // 这一轮扫的目录是不是「卡卡欧美中文字幕」那个文件夹：
                 // 是的话，里面所有片都归到那一格，不看片名也不逐条降级
@@ -3114,6 +3128,47 @@ final class CloudLibrary {
                     + (names.isEmpty ? "" : " · 根目录现有：\(names)")
             }
             UserDefaults.standard.set(note, forKey: CloudLibrary.packNoteKey)
+        }
+
+        // 4.455：**Jasna / LTX 无码破解两区的目录对账。**
+        //
+        // 用户报：「这两个区出现不属于这个区的片子、已经删掉的片子也出现在这里，
+        // 有的都不能播了 —— 这两个区的片子就只走 115 网盘对应文件夹这一条线路。」
+        // 归区那条已经改成只认扫盘按目录打的标签（见 `VaultCategory.matches`），
+        // 这里补最后一层：网盘里真删掉 / 搬走的条目从片库清掉 ——
+        // 不清的话它们照样带着标签留在区里，点开就是「文件不存在」。
+        //
+        // 条件卡死：这一格的**所有**挂载目录这一轮都扫到了、没有列失败、没被掐断、
+        // 子文件夹也翻完了，才敢拿「这一轮没看到」当依据。少一条都可能把整格误删。
+        if !hadFailure, !aborted {
+            for cat in ["115·Lada", "115·LTX"] {
+                let want = mounts
+                    .filter { CloudLibrary.plan(for: $0.name)?.cat == cat }
+                    .map { CloudLibrary.normalizedFolderName($0.name) }
+                guard !want.isEmpty else { continue }
+                if catShort.contains(cat) {
+                    CloudLibrary.mirrorReconcileLog[cat] = "这轮跳过（有目录的子文件夹没翻完）"
+                    continue
+                }
+                let got = scannedCatNames[cat] ?? []
+                guard want.allSatisfy({ got.contains($0) }) else {
+                    CloudLibrary.mirrorReconcileLog[cat] =
+                        "这轮跳过（挂载 \(want.count) 个目录，这轮扫到 \(got.count) 个，不全）"
+                    continue
+                }
+                let gone = nodes.filter { $0.cat == cat && !seenThisRound.contains($0.id) }
+                if !gone.isEmpty {
+                    let ids = Set(gone.map(\.id))
+                    nodes.removeAll { ids.contains($0.id) }
+                    CloudLibrary.mirrorReconcileLog[cat] =
+                        "核过 \(nodes.filter { $0.cat == cat }.count) 条 · 清掉 \(gone.count) 条网盘里已不在的"
+                    NVTrace.note("对账 \(cat) · 清掉 \(gone.count) 条网盘里已不在的")
+                    save()
+                } else {
+                    CloudLibrary.mirrorReconcileLog[cat] =
+                        "核过 \(nodes.filter { $0.cat == cat }.count) 条 · 没有网盘里已不在的"
+                }
+            }
         }
 
         // 周更落地目录的自查：读了几条、库里现在多少条欧美片。

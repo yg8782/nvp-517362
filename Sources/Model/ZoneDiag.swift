@@ -396,6 +396,18 @@ enum ZoneDiag {
                             + "片库页「整理」里可一键剔掉）"
                           : ""))
         }
+        // 4.455：Jasna / LTX 无码破解这两格「只走 115 对应文件夹」，
+        // 所以要把「这一轮核过没核过、清了几个网盘里已不在的」写出来。
+        if category == .jasna || category == .ltx {
+            let cat = category == .jasna ? "115·Lada" : "115·LTX"
+            let rc = CloudLibrary.mirrorReconcileLog[cat] ?? ""
+            out.append("目录对账（只走 115 对应文件夹）："
+                       + (rc.isEmpty ? "这轮没走到（还没扫过片库就先看了诊断）" : rc))
+            let gone = CloudLibrary.goneHint
+            if gone > 0 {
+                out.append("115 亲口说「文件不存在」的 \(gone) 条还在库里（播放踩到 20018 时记的，片库页「整理」里可一键剔掉）")
+            }
+        }
         out.append("这一区：列表 \(listCount) 部 · 标题计数 \(shown) 部 · 查表 \(maskHit) 部"
                    + " · 现判抽样 \(liveChecked) 条里 \(liveHit) 条"
                    + "（其中查表说进的 \(maskChecked) 条）"
