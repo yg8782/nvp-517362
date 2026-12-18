@@ -1503,6 +1503,26 @@ struct VideoItem: Identifiable, Hashable {
         return warmToken == t
     }
 
+    /// 每块之后歇多久 —— **4.459：跟着主线程的压力走，不再是死数。**
+    ///
+    /// 以前是「正常 45ms、拉闸 200ms」。可「正常」这两个字在两万五千条上是
+    /// 157 块 × 45ms：后台一直有活，主线程在旁边抢同一颗核。
+    ///
+    /// 12-18 那份报告的现场很直白：每一条 300ms 以上的卡顿后面都跟着
+    /// 「此时后台：预热·位图表 20160/24000」。位表该建，但手指优先：
+    /// · 手指在快滚（网格正在造格子、一屏都在要图）→ 多歇一档
+    /// · 最近 4 秒主线程真被按住过 → 再多歇一档
+    /// · 系统已经拉闸 → 按老规矩 200ms
+    ///
+    /// 代价是首次建表慢几秒；换来的是「滑的时候不顿」。
+    private static func warmGap() -> TimeInterval {
+        if HeavyGuard.aborted { return 0.2 }
+        var gap: TimeInterval = 0.045
+        if CoverDemandGate.shared.bursting { gap = 0.12 }
+        if NVStallWatcher.shared.recentStall(within: 4) { gap = max(gap, 0.15) }
+        return gap
+    }
+
     /// 预热的分块后台版：**边算边写回**，而且每块之间歇 6ms。
     ///
     /// 为什么不用上面那一口气整份的版本（4.327/376）：
@@ -1767,7 +1787,13 @@ struct VideoItem: Identifiable, Hashable {
                 NVTrace.mark("warm-block", "\(i)/\(list.count) · 本块 \(Int(((CFAbsoluteTimeGetCurrent() - blockAt) * 1000).rounded()))ms"
                              + " · 内存里已 \(Self.maskSnapshot().count) 行")
                 if i < list.count {
-                    Thread.sleep(forTimeInterval: HeavyGuard.aborted ? 0.2 : 0.045)
+                    let gap = Self.warmGap()
+                    Thread.sleep(forTimeInterval: gap)
+                    if gap > 0.045 {
+                        NVTrace.mark("warm-pace", "\(i)/\(list.count) · 让路 \(Int((gap * 1000).rounded()))ms"
+                                     + (CoverDemandGate.shared.bursting ? " · 手指在滚" : "")
+                                     + (NVStallWatcher.shared.recentStall(within: 4) ? " · 主线程刚被按住过" : ""))
+                    }
                 }
             }
             // 4.418：全部条目都算过了，就按「表是全的」收尾 —— 见循环上方 `superseded` 那段。

@@ -1553,6 +1553,32 @@ final class AppStore: ObservableObject {
 
     // MARK: - 片单
 
+    /// 上一次**成功**拉到片单的时刻（4.459）。
+    private var lastReloadAt: CFAbsoluteTime = 0
+    /// 回前台时「多久之内不重复整份重拉」。
+    ///
+    /// 用户的原话：「切换分区以后都必须卡住几分钟手才能划动」。
+    /// 除了切区那一层，还有一条被忽略的：**每次回到前台都整份重拉一遍片单**
+    /// （RootView 和 App 两处 `.active` 都挂着 `store.reload()`）。
+    /// 两万五千条的片单是几 MB 的 JSON，拉下来解析一遍、再走一次重建；
+    /// 而他只是切出去看了条微信又切回来。切几次就叠几次。
+    ///
+    /// 三分钟：正常情况下够「出去瞄一眼再回来」，真要新片他下拉刷新就行了。
+    /// 网盘的快扫（`quickSyncIfStale`）不受影响，它有自己的时间窗。
+    private let foregroundReloadQuiet: CFAbsoluteTime = 180
+
+    /// 回前台走这一条，别直接调 `reload()`。
+    func foregroundRefresh() async {
+        let now = CFAbsoluteTimeGetCurrent()
+        if lastReloadAt > 0, now - lastReloadAt < foregroundReloadQuiet {
+            NVTrace.mark("fg-reload",
+                         "回前台 · 距上次成功拉取才 \(Int(now - lastReloadAt)) 秒，跳过整份重拉")
+            return
+        }
+        NVTrace.mark("fg-reload", "回前台 · 距上次 \(lastReloadAt > 0 ? Int(now - lastReloadAt) : -1) 秒，重拉片单")
+        await reload()
+    }
+
     func loadIfNeeded() async {
         guard !didLoadOnce else { return }
         didLoadOnce = true
@@ -1583,6 +1609,7 @@ final class AppStore: ObservableObject {
             self.lastUpdated = DateFormatter.localizedString(from: Date(),
                                                              dateStyle: .none,
                                                              timeStyle: .short)
+            lastReloadAt = CFAbsoluteTimeGetCurrent()
 
             // MissAV 无码破解自动更新：源站最新几页里站上还没有的番号，补进本地片单。
             // 列表页不给直链，播放器会开内核现抓，所以不带 play 也能播。

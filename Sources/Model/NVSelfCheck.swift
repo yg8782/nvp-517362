@@ -292,7 +292,12 @@ final class NVSelfCheck: ObservableObject {
 
         for (i, cat) in cats.enumerated() {
             NVSelfCheckProbe.shared.setPhase("切区 \(cat.title)（\(i + 1)/\(cats.count)）")
-            if i > 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
+            if i > 0 {
+                // 4.459：这 500ms 是在等界面把上一屏画完，属于「让路」不是「切区」。
+                // 以前没名字，上一区的名字一直挂着，这一段就被算进上一区里。
+                NVStage.enter("自检·等下一区")
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
             // 片单可能在这期间被别的加载任务刷掉（模拟器里又没有网），每轮补灌一次
             #if targetEnvironment(simulator)
             store.nvInjectSampleLibrary()
@@ -507,16 +512,22 @@ final class NVSelfCheck: ObservableObject {
 
             // 已经问过一遍的（含「确定没有」的那些）不再重算：426 里这一层对 nil 的卡
             // 又走了一遍完整借图路径，等于 60 张算了 1.5 遍。
-            // 地址算完，阶段名立刻交回去。428 报告里那一条 5282ms 的卡顿被记成
-            // 「自检·封面采样」，可采样这一段只算了 120ms —— 卡的是这一屏卡片
-            // 自己在解码，采样器只是站在旁边等。名字不换，下一份报告还会把这笔账算错。
-            NVStage.enter("切区 \(cat.title)")
-            NVStage.enter("自检·封面几何")
+            //
+            // 4.459：**这里以前把名字设回「切区 X」，然后就一直挂着。**
+            //
+            // 那个名字下的秒表 (`spotSince`) 也跟着从这一刻重新起算，于是后面这一区
+            // 的收尾、下个区开头的 500ms 等待、写报告，全被记在「切区 X」名下。
+            // 12-18 报告里那两条「已 27907ms / 已 30322ms」就是这么来的 ——
+            // 卡顿是真卡了 30 秒，可它挂在「切区 Sophia Locke」这个名字下，
+            // 而同一份报告写着「Sophia 列表 117ms」。名字骗了我好几版。
+            //
+            // 现在收尾一律换成自己的名字，别再借切区的。
+            NVStage.enter("自检·封面几何 \(cat.title)")
             let tGeo = CFAbsoluteTimeGetCurrent()
             let geo = NVLayoutProbe.sample(category: cat, section: store.section, list: list,
                                            coverURL: { coverMap[$0.id] ?? (nilIDs.contains($0.id) ? nil : store.coverURL(for: $0)) })
             let geoMS = Int(((CFAbsoluteTimeGetCurrent() - tGeo) * 1000).rounded())
-            NVStage.enter("切区 \(cat.title)")
+            NVStage.enter("自检·收尾 \(cat.title)")
             geoLines.append(NVLayoutProbe.line(title: cat.title, geo))
             var geoRow = NVLayoutProbe.dict(geo)
             geoRow["zone"] = cat.title
@@ -694,6 +705,7 @@ final class NVSelfCheck: ObservableObject {
                                       coldNote: coldNote)
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
+        if let fg = Self.foregroundNote() { out += "  \(fg)\n" }
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         if !geoLines.isEmpty {
             out += "\n【封面几何】（卡框比例 vs 缓存里图片的实际像素，不用截图）\n"
@@ -1002,6 +1014,7 @@ final class NVSelfCheck: ObservableObject {
             // 冷缓存那句在跑完的主报告里判定（这里只写准备了多久）。
         }
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
+        if let fg = Self.foregroundNote() { out += "  \(fg)\n" }
         out += "\n【各专区】\n" + lines.map { "  " + $0 }.joined(separator: "\n") + "\n"
         out += "\n【片库】总 \(items) 条\n"
         out += "\n（这份是跑到一半先落盘的：后面那个区卡住了 / 挂了，数据只到这里）\n"
@@ -1060,6 +1073,30 @@ final class NVSelfCheck: ObservableObject {
         guard !picked.isEmpty else { return nil }
         return picked.suffix(limit).map { "  " + $0 }.joined(separator: "\n")
     }
+
+    // MARK: - 4.459：这份报告里的卡顿到底算不算数
+
+    /// 「自检期间 App 有没有离开过前台」。
+    ///
+    /// 为什么非要有这一行：主线程探针是个 `Timer`，挂在主 runloop 上。
+    /// App 一被切到后台 / 锁屏 / 被系统挂起，runloop 一起停，回来时那一拍的
+    /// 「迟到」等于整段离开的时间 —— 它会原样记成「界面卡了 31 秒」。
+    ///
+    /// 12-18 那份 91 秒的报告里最狠的两条就是这么来的：
+    ///   31598ms（Sophia Locke） / 29878ms（压测）
+    /// 而同一份报告上明写着「列表重算：开机到现在 1 次 · 共 0ms」——
+    /// 列表压根没重算过，那两个 30 秒不可能是它。
+    ///
+    /// 所以这份报告必须先说清：这些卡顿是在前台量的，还是把离开的时间也算进去了。
+    static func foregroundNote() -> String? {
+        let w = NVStallWatcher.shared
+        if w.awayCount == 0 {
+            return "界面前台：自检全程在前台 —— 上面这些卡顿都是界面真卡，照它改就对了"
+        }
+        let secs = Int(w.awaySeconds.rounded())
+        return "界面前台：中途离开前台 \(w.awayCount) 次 · 共 \(secs) 秒"
+            + " —— 那段时间主线程本来就不跑，已经从卡顿里剔掉，不算界面卡"
+    }
 }
 
 
@@ -1093,16 +1130,85 @@ final class NVStallWatcher {
     private var lastTick: CFAbsoluteTime = 0
     private var startedAt: CFAbsoluteTime = 0
 
+    // MARK: - 4.459：App 不在前台的那一段，不是「界面卡顿」
+    //
+    // 12-18 那份 91 秒自检里有两条 30 秒级的「卡顿」：
+    //   `31598ms@40.7s（Sophia Locke） ← 切区 Sophia Locke·已 27907ms`
+    //   `29878ms@85.3s（压测） ← 列表·其它·已 30322ms`
+    // 而同一份报告里「列表重算：开机到现在 1 次 · 共 0ms」—— 列表压根没重算过。
+    //
+    // 主线程探针是个 Timer，挂在主 runloop 上。**App 被切到后台、锁屏、被系统挂起，
+    // runloop 一起停**，回来时第一次 tick 的「迟到」就是整段离开的时间。
+    // 它被原样记成「界面卡了 31 秒」，然后我们就照这个数去改代码 —— 连着好几版
+    // 都在追一个不存在的东西。
+    //
+    // 现在把这两件事分开：离开前台的时长单独统计，报告里单列一行；
+    // 只统计**真在前台**时主线程被按住的时间。
+    private(set) var awayCount = 0
+    private(set) var awaySeconds: Double = 0
+    private var isForeground = true
+    private var awayAt: CFAbsoluteTime = 0
+    private var appObservers: [NSObjectProtocol] = []
+
+    /// 卡顿探针醒来时会问这一句：最近 `sec` 秒里主线程被按住过吗。
+    /// 预热那条后台链用它决定「要不要多歇一会儿，把 CPU 让给手指」。
+    private var lastStallCF: CFAbsoluteTime = 0
+    private let lastStallLock = NSLock()
+
+    func recentStall(within sec: Double) -> Bool {
+        lastStallLock.lock(); defer { lastStallLock.unlock() }
+        return lastStallCF > 0 && CFAbsoluteTimeGetCurrent() - lastStallCF <= sec
+    }
+
+    private func noteStallAt(_ t: CFAbsoluteTime) {
+        lastStallLock.lock()
+        lastStallCF = t
+        lastStallLock.unlock()
+    }
+
+    private func watchAppState() {
+        guard appObservers.isEmpty else { return }
+        let c = NotificationCenter.default
+        // 队列给 .main：这两个通知本来就在主线程发，别在别的线程上改状态。
+        appObservers.append(c.addObserver(forName: UIApplication.willResignActiveNotification,
+                                          object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.isForeground else { return }
+            self.isForeground = false
+            self.awayAt = CFAbsoluteTimeGetCurrent()
+        })
+        appObservers.append(c.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                          object: nil, queue: .main) { [weak self] _ in
+            guard let self, !self.isForeground else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if self.awayAt > 0 {
+                self.awaySeconds += now - self.awayAt
+                self.awayCount += 1
+            }
+            self.awayAt = 0
+            self.isForeground = true
+            // **关键**：把秒表就地按到「现在」。不重置的话，回来那一拍的「迟到」
+            // 正好等于离开的那几分钟，又会被记成一次巨型卡顿。
+            self.lastTick = now
+        })
+    }
+
     func start() {
         timer?.invalidate()
         stalls.removeAll()
         startedAt = CFAbsoluteTimeGetCurrent()
         lastTick = startedAt
+        awayCount = 0
+        awaySeconds = 0
+        awayAt = 0
+        isForeground = (UIApplication.shared.applicationState != .background)
+        watchAppState()
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
             let late = (now - self.lastTick - 0.1) * 1000
-            if late > 300 {
+            // 不在前台、或者刚回来那一拍：整段离开时间不算界面卡顿。
+            if late > 300, self.isForeground {
+                self.noteStallAt(now)
                 let spot = NVStage.current()
                 let bg = NVStage.backgroundNow()
                 let dec = ImageStore.decodeBusy

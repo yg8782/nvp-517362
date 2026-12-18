@@ -354,7 +354,9 @@ struct RootView: View {
                 // 回前台：网盘里刚丢进去的片补进来（时间窗内不重复扫）
                 Task { @MainActor in
                     await CloudLibrary.shared.quickSyncIfStale()
-                    await store.reload()
+                    // 4.459：以前这里是 `reload()` —— 每次切走再回来都整份重拉两万五千条。
+                    // 现在三分钟内只走缓存，真要新片下拉刷新。
+                    await store.foregroundRefresh()
                 }
                 Task { await store.checkMissAV(force: false, silent: true) }
                 // 回前台问一次 XXXClub 那边在下的片：下完了就能直接播
