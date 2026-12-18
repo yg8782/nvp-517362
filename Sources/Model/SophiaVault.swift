@@ -99,7 +99,13 @@ enum SophiaVault {
                     "h264", "h265", "hevc", "x264", "x265", "avc", "aac", "ac3", "10bit", "8bit",
                     "hdr", "中字", "中文字幕", "简中", "繁中", "字幕", "无码", "破解", "流出",
                     "uncensored", "leak", "leaked", "p2p", "xxx", "mp4", "mkv", "mov", "avi",
-                    "www", "98t", "la", "com", "net", "hhd800", "bvpp", "iris", "wm", "restored"]
+                    "www", "98t", "la", "com", "net", "hhd800", "bvpp", "iris", "wm", "restored",
+                    // 4.471:同一部片另存成「样片 / 预告 / 分段」的，也得并回主线那一份。
+                    // 「…stepmom.makes.the.first.move.4k」和「…4k-sample」以前是两个键,
+                    // 专区里并排摆两张卡(用户截图里同一部片占了右上 + 左下两格)。
+                    "sample", "samples", "trailer", "preview", "teaser",
+                    "extended", "remastered", "uncut", "cd1", "cd2", "cd3", "cd4",
+                    "part", "part1", "part2", "part3", "part4"]
         var words: [String] = []
         for w in t.split(separator: " ").map(String.init) {
             if junk.contains(w) { continue }
