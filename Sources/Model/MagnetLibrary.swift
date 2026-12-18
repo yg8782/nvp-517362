@@ -21,7 +21,10 @@ struct MagnetItem: Identifiable, Hashable {
     let day: String
     let magnet: String
     /// west / jp
-    let region: String
+    ///
+    /// 4.457：从 `let` 改成 `var` —— 老条目里这一格是错的（`crawlToday` 以前写死 jp，
+    /// 欧美片全被标成日本片，「送 115」就永远落进 LTX 合集），要能一次性重判回来。
+    var region: String
     /// 站上存了这个帖子几张图
     let imgN: Int
     /// 站上没存图时退回原图床那一张
@@ -290,6 +293,8 @@ final class MagnetLibrary: ObservableObject {
 
     private static let autoDailyKey = "nv.magnet.autoDaily"
     private static let autoCrawlKey = "nv.magnet.autoCrawl"
+    /// 4.457：老条目「片种」一次性重判的旗（以前 crawlToday 写死 jp，欧美帖全被标成日本片）
+    private static let regionFixKey = "nv.magnet.regionFix.v1"
 
     /// 进磁力库那一页时，用本机抓当天的新帖（默认开，一天只跑一趟）。
     ///
@@ -477,9 +482,10 @@ final class MagnetLibrary: ObservableObject {
                                                      reuse: true) else { continue }
             let day = Self.normalizedDay(t.day)
             let title = t.title.isEmpty ? post.title : t.title
+            let code = JavCode.matchKey(title)
             let dict: [String: Any] = [
                 "id": t.tid,
-                "num": JavCode.matchKey(title),
+                "num": code,
                 "name": title,
                 "display": title,
                 "studio": MagnetParse.studio(title),
@@ -487,7 +493,13 @@ final class MagnetLibrary: ObservableObject {
                 "size": "", "mb": 0,
                 "magnet": post.magnet,
                 "date": "\(day) 00:00:00", "day": day,
-                "region": "jp",
+                // 4.457：**这一行以前写死 "jp"。**
+                //
+                // 后果很实在：本机抓来的帖子每一条都被当成日本片，
+                // 「送 115 离线」按片种落目录时，欧美片也全进了「LTX与LADA无码破解合集」，
+                // 用户要的「欧美片 → 历年欧美TVB4K中文精选」等于根本没生效。
+                // 他报「磁力库要求的片子离线下载进对应文件夹没改掉」，根子就在这一行。
+                "region": Self.regionForTitle(title),
                 "fallback": post.images.first ?? "",
                 "imgN": 0,
                 "url": ""
@@ -525,6 +537,30 @@ final class MagnetLibrary: ObservableObject {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
         return f.string(from: Date())
+    }
+
+    /// 一条帖子算日本片还是欧美片 —— **决定「送 115 离线」落哪个合集目录**。
+    ///
+    /// 4.457：`crawlToday` 里原来写死 `"region": "jp"`，于是本机抓来的每一条都是日本片，
+    /// 欧美片也被送进「LTX与LADA无码破解合集」，用户要的
+    /// 「欧美 → 历年欧美TVB4K中文精选」等于没生效（他报的「离线进对应文件夹没改掉」）。
+    /// 补空档那条路以前写 `code.isEmpty ? "west" : "jp"`，会把中文片名的国产帖丢进欧美合集。
+    ///
+    /// 两条路现在统一走这里：
+    ///   · 认得出番号（SSIS-001 / START-123 这类）→ 日本片
+    ///   · 片名里还有中日文字符（国产 / 带中字的日系帖）→ 也算日本片，别往欧美合集里塞
+    ///   · 其余（纯拉丁片名、带厂牌/日期那种）→ 欧美片
+    nonisolated static func regionForTitle(_ title: String) -> String {
+        if !JavCode.matchKey(title).isEmpty { return "jp" }
+        for u in title.unicodeScalars {
+            // 汉字 + 平假名 + 片假名：有这些就不当欧美片
+            if (0x4E00...0x9FFF).contains(u.value)
+                || (0x3040...0x30FF).contains(u.value)
+                || (0xAC00...0xD7AF).contains(u.value) {
+                return "jp"
+            }
+        }
+        return "west"
     }
 
     // MARK: - 补空档（站上那份停住的那些天）
@@ -667,7 +703,7 @@ final class MagnetLibrary: ObservableObject {
                 "size": "", "mb": 0,
                 "magnet": post.magnet,
                 "date": "\(day) 00:00:00", "day": day,
-                "region": code.isEmpty ? "west" : "jp",
+                "region": Self.regionForTitle(title),
                 "fallback": post.images.first ?? "",
                 "imgN": 0,
                 "url": ""
@@ -797,8 +833,20 @@ final class MagnetLibrary: ObservableObject {
         return fixed.count
     }
 
-    private var cacheFilePath: URL? {
-        guard let dir = FileManager.default.urls(for: .cachesDirectory,
+    /// 4.457：把当前 `items`（带着重判过的片种）写回本机缓存。
+    ///
+    /// 平时缓存文件是「从网络拿到什么就原样写什么」，不会带上内存里改过的字段。
+    /// 片种纠正只跑一次（旗子翻过就不再跑），所以那一次必须当场落盘，
+    /// 否则下次启动读回来又是旧的 region，「送 115 进对应合集」照样不生效。
+    private func saveCacheNow() {
+        guard let f = cacheFilePath, !items.isEmpty else { return }
+        let rows = items.map { $0.jsonDict }
+        guard JSONSerialization.isValidJSONObject(rows),
+              let data = try? JSONSerialization.data(withJSONObject: rows) else { return }
+        try? data.write(to: f, options: .atomic)
+    }
+
+    private var cacheFilePath: URL? {        guard let dir = FileManager.default.urls(for: .cachesDirectory,
                                                  in: .userDomainMask).first else { return nil }
         return dir.appendingPathComponent("nv-magnets.json")
     }
@@ -1034,7 +1082,32 @@ final class MagnetLibrary: ObservableObject {
             }
             merged.sort { $0.date > $1.date }
         }
+        // 4.457 一次性修复：**把「日本片 / 欧美片」按片名重判一遍。**
+        //
+        // `crawlToday` 以前把 region 写死成 "jp"，本机抓来的欧美帖也成了「日本片」，
+        // 于是「送 115 离线」永远落进「LTX与LADA无码破解合集」，
+        // 用户要的「欧美片 → 历年欧美TVB4K中文精选」一条都没进过。
+        // 光改新抓的没用 —— 他已经抓下来的两千多条全是错的，所以这里整库重判一次。
+        // 只在启动时跑一趟（用户默认里记个旗），之后靠新数据自己的 region。
+        var regionFixed = 0
+        if !UserDefaults.standard.bool(forKey: Self.regionFixKey) {
+            for i in merged.indices {
+                let want = Self.regionForTitle(merged[i].cardTitle)
+                if merged[i].region != want {
+                    merged[i].region = want
+                    regionFixed += 1
+                }
+            }
+            UserDefaults.standard.set(true, forKey: Self.regionFixKey)
+            if regionFixed > 0 {
+                NVTrace.note("磁力库·片种纠正 \(regionFixed) 条（以前欧美帖被标成日本片，送 115 会进错合集）")
+            }
+        }
         items = merged
+        // 纠正过的片种要**立刻写回本机缓存**。
+        // 缓存文件平时是「拿到网络那份就原样写盘」，不会带着这里的内存改动走 ——
+        // 不写一次的话，下次启动旗子已经翻过、不再重判，region 又变回旧的。
+        if regionFixed > 0 { saveCacheNow() }
         var order: [String] = []
         var bucket: [String: [MagnetItem]] = [:]
         for it in merged {
