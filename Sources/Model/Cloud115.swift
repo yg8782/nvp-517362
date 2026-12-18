@@ -1262,6 +1262,49 @@ final class Cloud115: @unchecked Sendable {
         return pick(root)
     }
 
+    // MARK: - 磁力库「送 115 离线」的目标目录
+
+    /// 磁力库里的片丢 115 离线时该进哪个网盘目录。
+    ///
+    /// 用户口径（2026-12-18）：
+    ///   · 欧美片 → 「历年欧美TVB4K中文精选」
+    ///   · 日本片 → 「LTX与LADA无码破解合集」
+    /// 以前一律丢根目录，下完之后还得自己一个个挪；现在按片种直接落进对应合集，
+    /// 扫盘下一轮就能把它们归进「欧美TVB 中文合集」/「LTXDA 合集」两格。
+    ///
+    /// **名字不能死比**：网盘里那个目录实际叫「历年欧美TVB4K中文精选**合集**」，
+    /// 用户口头说的是「…精选」。死比的结果是「找不到 → 新建一个空目录」，
+    /// 片子进了空目录，他打开真目录当然看不见 —— 比不进目录还糟。
+    /// 所以先用关键词在这一层里找最像的那个，实在没有才按用户给的名字建。
+    func folderForMagnet(isWest: Bool) async -> (cid: String, note: String) {
+        let want = isWest ? "历年欧美TVB4K中文精选" : "LTX与LADA无码破解合集"
+        let kws = isWest ? ["欧美", "tvb", "中文"] : ["ltx", "lada"]
+        if let res = try? await listFolder(cid: "0"),
+           let hit = Self.bestFolder(in: res.folders.map { (cid: $0.pickcode, name: $0.name) },
+                                     keywords: kws) {
+            return (hit.cid, "进了「\(hit.name)」")
+        }
+        let made = await folder(named: want)
+        if !made.cid.isEmpty {
+            return (made.cid, made.created ? "网盘里没这个合集，已按「\(want)」建好并放进去" : made.note)
+        }
+        return ("0", "没找到也没建上「\(want)」，这一条先丢根目录了")
+    }
+
+    /// 关键词全含 → 取名字最长（最完整）的那个目录。
+    /// 只用「只剩字母数字」的那份比，空格 / 全角括号 / 大小写都不影响。
+    nonisolated static func bestFolder(in list: [(cid: String, name: String)],
+                                       keywords: [String]) -> (cid: String, name: String)? {
+        var best: (cid: String, name: String)?
+        for f in list {
+            let flat = flatFolder(f.name.lowercased())
+            guard !flat.isEmpty, !f.cid.isEmpty else { continue }
+            guard keywords.allSatisfy({ flat.contains($0) }) else { continue }
+            if best == nil || f.name.count > (best?.name.count ?? 0) { best = f }
+        }
+        return best
+    }
+
     // MARK: - 文件夹
 
     /// 在网盘的某个目录下按名字找一个文件夹，没有就当场建一个。

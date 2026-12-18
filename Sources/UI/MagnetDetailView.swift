@@ -214,11 +214,16 @@ struct MagnetDetailView: View {
         sending = true
         sentNote = ""
         Task { @MainActor in
-            let r = await Cloud115Offline.shared.submit(magnet: item.magnet)
+            // 4.455：**按片种落进对应的网盘合集，不再一律丢根目录。**
+            // 欧美片 → 「历年欧美TVB4K中文精选」；日本片 → 「LTX与LADA无码破解合集」。
+            // 目录名不做死比（网盘里那个实际叫「…精选合集」），由 `folderForMagnet`
+            // 用关键词找最像的那个；真没有才建。
+            let dest = await Cloud115.shared.folderForMagnet(isWest: item.isWest)
+            let r = await Cloud115Offline.shared.submit(magnet: item.magnet, cid: dest.cid)
             sending = false
             if r.ok {
-                sentNote = "已丢进 115 云下载（根目录），下完在 115 库里就能看。"
-                ToastHub.shared.show("已提交到 115 云下载")
+                sentNote = "已丢进 115 云下载 · \(dest.note)，下完在 115 库里就能看。"
+                ToastHub.shared.show(r.duplicate ? "115 那边已经有这条了" : "已提交到 115 云下载 · \(dest.note)")
             } else {
                 sentNote = "没提交上：\(r.note)"
                 ToastHub.shared.show(r.note)
