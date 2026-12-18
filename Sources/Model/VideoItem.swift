@@ -3191,8 +3191,12 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 盘里删掉的条目也不会因为站上还有就从这区消失。
             // 现在只认扫盘时按目录打的标（`115·Lada` = jasna / lada 那几个目录），
             // 一条片进这区的前提只有一个：它确实躺在那个网盘文件夹里。
+            // 4.472：**只挡明写 `restored` 的原档**，不按「没破解标就算原档」一刀切 ——
+            // Lada 原档目录里破解过的那批有些也只写番号，一刀切会把整个区清空
+            // （模拟器固定样本就是这种名字，自检当场红）。判据里 `isCensoredJpName`
+            // 留在自检里，线上筛选只认实打实的 restored 标。
             return item.tags.contains("115·Lada") && !item.titleSaysWestern
-                && !item.titleSaysCensoredJp
+                && !item.titleSaysRestoredJp
         case .lada:
             return (item.tags.contains("Lada") || item.playPath.contains("/lada"))
                 && !item.titleSaysCensoredJp
