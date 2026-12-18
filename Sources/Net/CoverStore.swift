@@ -989,6 +989,12 @@ final class CoverStore: ObservableObject {
     /// 必须和界面那套判定一致 —— 入库时按这个比例把图做好，卡片那头才是 1:1 贴合；
     /// 对不上的话，`.fill` 会裁掉大半（看着歪）、`.fit` 会缩成一小块（大小不一）。
     static func targetAspect(for item: VideoItem) -> CGFloat {
+        // 4.472：Melissa / Jessi 两格（她俩自己的专区）按官网竖版主图 640×724（0.884）摆框。
+        // 这两格的条目 source 也是 115，以前被 `isJapanPoster` 的 `source == "115"`
+        // 判成日系横图、存成 1.487 —— 框 0.884 塞 1.487 的图，左右各切一截。
+        if item.mentionsActorName("Melissa Stratton") || item.mentionsActorName("Jessi Rae") {
+            return VGScene.portraitAspect
+        }
         // 4.388：日本区按官网那张 800×538 原样摆框（不裁右半了，见 RootView 的 zoneAspect）。
         // 入库这一层跟着走同一个比例，卡片那头才是 1:1 贴合。
         if isJapanPoster(item) { return officialWideAspect }
@@ -1830,6 +1836,25 @@ private enum CoverNet {
             // 只有「网络真的不通」才记一笔。番号官网本来就没图的那种不算，
             // 否则几部冷门片就能把整批打进静默，静默期全部退到二手修复图。
             if CoverNet.vendorNetFailed { CoverNet.vendorFailed() }
+        }
+
+        // 4.472：**非 8 大系列的欧美片先去片商官网（`vendorHosts` 那张表）找官方海报。**
+        //
+        // 以前这一步只在 `vendorFirst`（日系带番号）时走；欧美片的 `vendorFirst` 是 false，
+        // 于是「自家站上预先备好的那张」（/eu/ 托图 / 旧的二手图）先把位置占了、
+        // 当场 return —— 片商官网一次都没去问。用户要的「非 8 大系列自动找厂牌官网抓封面」
+        // 就是卡在这一句顺序上。
+        // 只有认得出厂牌 + 片名的（`vendorQuery`）才走这条；认不出照旧往下走老路。
+        if !vendorFirst, CoverNet.vendorAllowed(),
+           let q = CoverNet.vendorQuery(title),
+           let remote = await CoverNet.vendorCover(q),
+           let url = URL(string: remote),
+           let data = await download(url),
+           let img = UIImage(data: data),
+           img.size.width >= 400, img.size.height >= 400, !isBlank(img),
+           let name = save(img, key: key, dir: dir, keepOriginal: true, aspect: aspect) {
+            CoverNet.vendorOK()
+            return Outcome(name, "片商官网", official: 1)
         }
 
         // 第一优先：自家站上预先备好的官方封面。国内直连，没有墙也没有人机校验。

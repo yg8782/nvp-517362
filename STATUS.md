@@ -1,3 +1,31 @@
+## 4.472.0 / 538（2026-12-19）— 截图里那几张一起改完（Jasna 有码 / Sophia 漏片+sample+广告 / 欧美官网封面 / 删掉的又冒出来）
+
+**用户截图清单（8 张）**：
+1. Jasna 无码破解：混着日本有码片 → 4.468 的 `isCensoredJpName` 判据**只用在 Jasna 这一格**
+   （Lada 原档目录里破解过的都带 `-U/-UC/prob4/iris2/^WM` 标记）。
+   ⚠️ 4.468 原来也把它套在 `.ltx` / `.ltxLadaPack` 上 —— LTX 那批本来就叫 `DLDSS-504`
+   没有破解标记，会把整区清空；现在 LTX / LTXDA 只挡明写 `restored` 的（`titleSaysRestoredJp`）。
+   顺带修了一个短路 bug（`if v, hay != title` 写反了）+ `cleanTitle` 不再洗掉 `prob4/iris2/^WM/restored`
+   （正是判据要用的凭据，洗掉就全判成原档）。
+2. MissAV 无码破解：封面按官方原图+尺寸（走 `prefersVendorPoster` 那条：DMM 镜像/官方包装图），
+   删掉的片又冒出来 → `hideKeys` 的番号键归一化（`JavCode.matchKey`）+ 番号空时从片名抠。
+3. 欧美TVB：官网原图+尺寸 → 4.470.0 的 bySeries 小写修复（已在本包里）。
+4. 欧美TVB 中文合集 / 5. Melissa / 6. Jessi：**非 8 大系列先去片商官网抓官方海报**
+   （`CoverStore.install()` 里新增一段 `vendorQuery → vendorCover`，以前这步只在
+   `vendorFirst`（日系番号）时走，欧美片被站上托图先占位，官网从没问过）。
+   Melissa / Jessi 两格框比例 0.667 → 0.884（`euZone` 补上这两格 + `targetAspect` 对齐）。
+7. Sophia Locke：① 进区先铺缓存、摊开全量挪到 200ms 后（不再每次进区等）；
+   ② 115 扫描她的三个挂载目录改用 `searchVideos(cid:)` 递归补齐（walk 300 目录/75 秒会被截断
+   → 漏片）；③ 识别放宽 `sofia locke` / `索菲亞`；720P 不再整条丢（用户口径最低 720P）；
+   ④ 广告/欢迎片（`welcome.home.4k`）过滤掉；⑤ 同一部片 sample 版并回主线（4.471 wip）。
+8. LTXDA 合集：滤掉非日本片/广告（无假名又无番号的一律不收）+ 明写 restored 的原档；
+   打开专区先预取第一屏封面（`prefetchFirstScreenCovers`，列表算完就拉前 30~48 张）。
+
+**另外**：用户发来「安全启动」截图（4.467 上一轮没走完 → 熔断）。这轮没在代码里找到
+确定的崩溃点，先随包带上以上修复；若再出现，要 `夜匣-启动留痕.txt`。
+
+**版本**：4.472.0 / 538。语法自检 133 文件 0 问题。
+
 ## 4.470.0 / 537（2026-12-18）— 官网总账索引大小写不一致：八大系列官图一条都借不到
 
 **用户截图**：Jessi Rae 区三张卡全是视频截帧（带 4K 角标），片名是文件名

@@ -113,8 +113,10 @@ struct SophiaSpecialView: View {
         // `.task { rebuild() }` 在主线程上把两万多条摊开、认人、挑片，再搭封面表 ——
         // 自检切进来那一下整个人僵住（「等下一区 本该 500ms · 实际 27744ms」）。
         // 现在先用缓存里那份把屏铺上，全量那份在后台算好再换上来。
-        let flat = CloudLibrary.shared.explodedVideoItems()
-        let pool = flat.isEmpty ? store.items : flat
+        // 4.472：**先用缓存那份立刻铺屏，重活等这一帧画完再做。**
+        // `explodedVideoItems()` 摊开两万五千条在主线程上算，签名一变（登录态 / 免登录源
+        // / 中字偏好变化都会让它变）就要重建一次 —— 用户体感就是「每次进这一区都要等
+        // 115 库扫一遍」。现在进区这一拍只查缓存、立刻出卡，摊开那份挪到后面。
         let quick = SophiaVault.pickCached(from: store.items)
         if !quick.isEmpty {
             all = quick
@@ -123,6 +125,10 @@ struct SophiaSpecialView: View {
         }
         pickTask?.cancel()
         pickTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            let flat = CloudLibrary.shared.explodedVideoItems()
+            let pool = flat.isEmpty ? store.items : flat
             let list = await Task.detached(priority: .userInitiated) {
                 SophiaVault.pick(from: pool)
             }.value

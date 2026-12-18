@@ -1475,7 +1475,8 @@ struct RootView: View {
             let euZone = store.section == .home
                 && (store.category == .eutvb || store.category == .eutvbPack
                     || store.category == .western || store.category == .eu4k
-                    || store.category == .kakaSub)
+                    || store.category == .kakaSub
+                    || store.category == .melissa || store.category == .jessi)
             // 这四个欧美区（欧美TVB / 欧美4K / 欧美大厂 / 卡卡中字 + 中文合集）：
             // 卡框不再按官网横图摆 —— 见下面 zoneAspect 那段（86% 的条目只有竖版海报）。
             // 日系三个破解区（Jasna / LTX / LTX&LADA 合集）：按 FANZA 官网 package 图

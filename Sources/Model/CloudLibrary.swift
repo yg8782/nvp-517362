@@ -1100,11 +1100,15 @@ final class CloudLibrary {
     /// 根本不写她的名字（`Madrid Shoot BTS 1080p.mp4` 这种），只看片名会漏掉一半。
     nonisolated static func isSophiaFolder(_ name: String) -> Bool {
         let low = name.lowercased()
-        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") {
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚")
+            || low.contains("索菲亞") {
             return true
         }
         let flat = low.filter { $0.isLetter || $0.isNumber }
-        return flat.contains("sophia") && flat.contains("locke")
+        if flat.contains("sophialocke") || flat.contains("sofialocke") { return true }
+        if (flat.contains("sophia") || flat.contains("sofia")) && flat.contains("locke") { return true }
+        // 只写名字的目录（「Sophia」「SOPHIA 合集」）同样算她的
+        return flat == "sophia" || flat == "sofia" || flat == "sophia合集" || flat == "sophia合集"
     }
 
     /// 115 里「LTX与LADA无码破解合集」这类目录：整块镜像成一格。
@@ -1749,10 +1753,12 @@ final class CloudLibrary {
         // 剩下的就是片名本体。番号留在标题里 —— 搜番号、按番号找字幕都要用。
         var t = JavCode.stripNoise(name)
         t = t.replacingOccurrences(of: "_", with: " ")
-        // 尾部压出来的 `_000^WM`、`prob4`、`iris2` 这类压制标记，看着干净点
-        for junk in ["^WM", "^wm", "prob4", "prob3", "iris2", "iris3", "restored"] {
-            t = t.replacingOccurrences(of: junk, with: "", options: .caseInsensitive)
-        }
+        // 4.472：`prob4` / `iris2` / `^WM` / `restored` 这几个**一个都不洗了**。
+        //
+        // 无码区现在按文件名判「是不是有码原档」（VideoItem.isCensoredJpName）：
+        // 认得出番号、又没有破解标记的 → 判成原档挡住。这几个尾巴正是「这条做过破解 /
+        // 它只是修了分辨率没破码」的唯一凭据 —— 以前 cleanTitle 顺手把它们洗了，
+        // 结果真无码的片子被当成原档全躲起来了（4.468 那版装上就会把 Jasna 砍掉一大半）。
         return t.trimmingCharacters(in: .whitespaces)
     }
 
@@ -2713,7 +2719,27 @@ final class CloudLibrary {
                                  || weeklyFolder
                                  || sophiaFolders.contains(t.cid)) ? 3
                               : (weeklyLoose ? 2 : 1)
-                    files = try await walk(cid: t.cid, depth: depth, label: t.name)
+                    var got = try await walk(cid: t.cid, depth: depth, label: t.name)
+                    let walkedCount = got.count
+                    // 4.472：**Sophia 这三个目录用搜索接口再补一遍。**
+                    //
+                    // 用户报「115 库里关于 Sophia Locke 的片子不止这区看到的这些」：
+                    // 她的三个挂载目录（PART 1+2 / PART 3 / _mylf_pack_4k）是三层结构，
+                    // walk 的目录预算（300 个）× 75 秒截止 + 风控，翻到一半就停了，
+                    // 剩下的片这一轮当没看见 → 专区里只有几十部。
+                    // 115 的搜索接口带 cid 就是「递归列这个目录」，一页 500 条、最多 8 页，
+                    // 几个请求就能把整个目录的片子（连同真实加入时间）一次取完。
+                    if sophiaFolders.contains(t.cid) {
+                        if let more = try? await Cloud115.shared.searchVideos(cid: t.cid), !more.isEmpty {
+                            var have = Set(got.map { $0.0.pickcode })
+                            for f in more where !have.contains(f.pickcode) {
+                                have.insert(f.pickcode)
+                                got.append((withFolder(f, f.folderID), t.name))
+                            }
+                            NVTrace.note("索菲娅目录补全：\(t.name) 逐层 \(walkedCount) + 搜索补进 \(got.count - walkedCount)")
+                        }
+                    }
+                    files = got
                 } catch {
                     // 一个目录列不出来不影响别的目录，接着扫下一个。
                     // 但要记一笔：有目录没列出来这一轮就不能对账，否则会把整格的片误判成「网盘里没了」
@@ -2998,7 +3024,7 @@ final class CloudLibrary {
         if !quick {
             var sophiaHits = 0
             var seenSearch = Set<String>()
-            for k in ["Sophia Locke", "SophiaLocke", "索菲亚", "索菲娅"] {
+            for k in ["Sophia Locke", "SophiaLocke", "Sofia Locke", "SofiaLocke", "索菲亚", "索菲娅", "索菲亞"] {
                 guard sophiaHits < 400 else { break }
                 guard let found = try? await Cloud115.shared.searchFiles(keyword: k, limit: 150) else {
                     continue

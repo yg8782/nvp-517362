@@ -2266,6 +2266,17 @@ struct VideoItem: Identifiable, Hashable {
     ///     uncensored / leak / 无码 / 破解 / 流出 / モザイク）
     ///   · 认得出真无码厂牌（FC2、1pondo、caribbeancom、heyzo、10musume…）→ 同上
     ///   · 其余认得出日本番号的 → 原档，挡掉
+    /// 文件名里明写 `restored`（或 `4k60fps` 那种只修了分辨率没破码的标）的
+    /// —— 这是日本有码原档，只在 LTX 这种「按番号命名、没有破解标也正常」的区里用它挡。
+    ///
+    /// 4.472：LTX 区的片子本来就只写番号（`DLDSS-504`），没有 `-UC` / `prob4` 这些尾巴，
+    /// 所以不能拿 `titleSaysCensoredJp` 去挡（会把整个区清空）。只认明写 `restored` 的。
+    var titleSaysRestoredJp: Bool {
+        if fileName.lowercased().contains("restored") { return true }
+        if title.lowercased().contains("restored") { return true }
+        return false
+    }
+
     var titleSaysCensoredJp: Bool {
         Self.censoredJpLock.lock()
         if let v = Self.censoredJpCache[id] {
@@ -2275,7 +2286,7 @@ struct VideoItem: Identifiable, Hashable {
         Self.censoredJpLock.unlock()
         let hay = fileName.isEmpty ? title : fileName
         var v = Self.isCensoredJpName(hay)
-        if v, hay != title { v = Self.isCensoredJpName(title) }
+        if !v, hay != title { v = Self.isCensoredJpName(title) }
         Self.censoredJpLock.lock()
         if Self.censoredJpCache.count > 40_000 {
             Self.censoredJpCache.removeAll(keepingCapacity: true)
@@ -3187,8 +3198,10 @@ enum VaultCategory: String, CaseIterable, Identifiable {
                 && !item.titleSaysCensoredJp
         case .ltx:
             // 同上：LTX 无码破解区只认扫盘按目录打的 `115·LTX`（名字带 ltx / 有码破解的目录）。
+            // 4.472：这一区按番号命名（`DLDSS-504`），不能用「没破解标就算原档」那条
+            // （会把整区清空）；只挡明写 restored 的。
             return item.tags.contains("115·LTX") && !item.titleSaysWestern
-                && !item.titleSaysCensoredJp
+                && !item.titleSaysRestoredJp
         case .lada4k:
             return item.tags.contains("Lada4K") && !item.titleSaysCensoredJp
         case .ltx4k:
@@ -3232,7 +3245,16 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // LTX&LADA 合集：115 里那个合集文件夹的镜像。
             // 扫网盘时整块目录给了这个标，这里只认它——别的区的片不会混进来。
             // 4.465：合集里那批欧美片也别再串进来（它们有「欧美大厂 / 欧美TVB」那一格）。
-            return item.tags.contains(VideoItem.packTag) && !item.titleSaysWestern
+            guard item.tags.contains(VideoItem.packTag) else { return false }
+            if item.titleSaysWestern { return false }
+            // 4.472：合集里明写 restored 的有码原档别再混进来（这一区很多片名就是番号，
+            // 只认 restored，不按「没破解标」一刀切）。
+            if item.titleSaysRestoredJp { return false }
+            // 既没有日文假名、也认不出番号的一律不要 —— 合集目录里混着广告片 /
+            // 占位片（用户截图：有的卡根本不是日本片而是广告）。真日本片至少有番号或假名。
+            // 中文名的无码片说明也留着（带番号的照收）。
+            if !item.looksJapanese && item.code.isEmpty { return false }
+            return true
         case .eutvb:
             // 欧美TVB = 8 大厂的新片专区，只放 4K。
             //

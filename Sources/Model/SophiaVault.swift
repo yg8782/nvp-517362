@@ -24,10 +24,11 @@ enum SophiaVault {
         // 文件名本身不带她名字，只看片名会把那些漏掉）
         let raw = it.title + " " + it.fileName + " " + it.label + " " + it.tags.joined(separator: " ")
         let low = raw.lowercased()
-        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") { return true }
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚")
+            || low.contains("索菲亞") { return true }
         let n = low.filter { $0.isLetter || $0.isNumber }
-        if n.contains("sophialocke") { return true }
-        return n.contains("sophia") && n.contains("locke")
+        if n.contains("sophialocke") || n.contains("sofialocke") { return true }
+        return (n.contains("sophia") || n.contains("sofia")) && (n.contains("locke") || n.contains("lok"))
     }
 
     /// 片库里这条是不是她的（扫盘时用来定「先探哪几条的真画质」）。
@@ -36,9 +37,28 @@ enum SophiaVault {
     static func nameLooksHer(_ n: CloudLibrary.Node) -> Bool {
         let raw = n.title + " " + n.folder
         let low = raw.lowercased()
-        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚") { return true }
+        if low.contains("索菲亚") || low.contains("索菲娅") || low.contains("苏菲亚")
+            || low.contains("索菲亞") { return true }
         let flat = low.filter { $0.isLetter || $0.isNumber }
-        return flat.contains("sophialocke") || (flat.contains("sophia") && flat.contains("locke"))
+        return flat.contains("sophialocke") || flat.contains("sofialocke")
+            || ((flat.contains("sophia") || flat.contains("sofia")) && flat.contains("locke"))
+    }
+
+    /// 明显不是正片的东西：欢迎页 / 广告 / 预告 / 试看。
+    ///
+    /// 用户截图里这一区第一张卡是 `welcome.home.4k`（5.76 GB，挂在她的目录下面，
+    /// 文件名里没有她，只是被目录标顺进来的）。这种一律不进区。
+    static func looksJunk(_ it: VideoItem) -> Bool {
+        let raw = (it.title + " " + it.fileName).lowercased()
+        for w in ["广告", "宣傳", "宣传", "预告", "預告", "试看", "試看"] where raw.contains(w) {
+            return true
+        }
+        let k = nameKey(it)
+        for w in ["welcomehome", "welcome", "intro", "promo", "advert", "trailer", "preview",
+                  "teaser", "sample", "samples", "placeholder", "readme"] where k == w {
+            return true
+        }
+        return k.hasPrefix("welcomehome") || k.hasPrefix("welcome")
     }
 
     /// 画质档：3 = 4K，2 = 1080P，1 = 没写画质，-1 = 低画质（不要）
@@ -52,7 +72,8 @@ enum SophiaVault {
         let t = (it.title + " " + it.fileName + " " + it.res).lowercased()
         if t.contains("2160") || t.contains("4k") || t.contains("uhd") { return 3 }
         if t.contains("1080") || t.contains("fhd") { return 2 }
-        if t.contains("720") || t.contains("480") || t.contains("360") || t.contains("576") { return -1 }
+        if t.contains("720") { return 1 }
+        if t.contains("480") || t.contains("360") || t.contains("576") { return -1 }
         return 1
     }
 
@@ -124,6 +145,7 @@ enum SophiaVault {
             // 只认 115 里那份：这一格要的是「点开就走 115 直链」，别的源不掺和
             guard it.source == "115", !it.id.isEmpty else { continue }
             guard isSophia(it) else { continue }
+            guard !looksJunk(it) else { continue }
             let rank = qualityRank(it)
             if rank < 0 { continue }                 // 720P 以下：直接丢
             let key = dedupKey(it)

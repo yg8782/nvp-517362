@@ -1373,8 +1373,20 @@ final class AppStore: ObservableObject {
     /// 迁移时用得上同一个口径，不然两边算出来的键对不上、删过的片又冒回来。
     nonisolated static func hideKeys(code rawCode: String, title: String, id: String) -> [String] {
         var keys: [String] = []
-        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if code.count >= 4 { keys.append("c:" + code) }
+        var code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        // 4.472：番号字段是空的（missav 站那批靠标题认）就从片名里抠一个出来。
+        // 不然移除键里只剩 `t:` / `i:`，下一轮 feed 换了 id / 改了标点又冒出来。
+        if code.count < 4 {
+            let fromTitle = JavCode.extract(from: title).uppercased()
+            if fromTitle.count >= 4 { code = fromTitle }
+        }
+        if code.count >= 4 {
+            keys.append("c:" + code)
+            // 4.472：`ROE-0536` / `roe-536` / `ROE 536` 归一成同一个键 ——
+            // 源站同一部片换个写法，移除名单就认不出来了。
+            let norm = JavCode.matchKey(code)
+            if norm != code, norm.count >= 4 { keys.append("c:" + norm) }
+        }
         if id.hasPrefix("xc:") {
             keys.append("h:" + id.dropFirst(3).lowercased())
         }
@@ -2645,7 +2657,35 @@ final class AppStore: ObservableObject {
         }
         stage.final = list.count
         lastListStages = stage
+        // 4.472：这一屏的封面地址已经有了，趁还在算列表这一拍把前几十张先拉起来
+        // （用户：打开专区封面就已经显示好，不用一张张等加载）。
+        prefetchFirstScreenCovers(list)
         return list
+    }
+
+    /// 第一屏封面预取（4.472）。
+    ///
+    /// 以前卡片滑到眼前才开始取图：一屏几十张一起开工，网慢的时候前两秒就是一片灰。
+    /// 现在列表一算完就按同样的顺序把前 36~48 张丢进取图队列（低优先级、有并发闸），
+    /// 等卡片渲染出来时图多半已经在内存里了。只预取第一屏，不拖后面几屏。
+    private var lastPrefetchSig = ""
+    private func prefetchFirstScreenCovers(_ list: [VideoItem]) {
+        guard section == .home, !list.isEmpty else { return }
+        let sig = "\(category.rawValue)|\(list.first?.id ?? "")|\(list.count)"
+        if sig == lastPrefetchSig { return }
+        lastPrefetchSig = sig
+        let n = NVDevice.compact ? 30 : 48
+        var urls: [URL] = []
+        urls.reserveCapacity(n)
+        for it in list.prefix(n) {
+            if let u = coverURL(for: it, thumb: true) { urls.append(u) }
+        }
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for u in urls {
+                _ = await ImageStore.shared.image(url: u, maxPixel: 560, jacketCrop: false)
+            }
+        }
     }
 
     /// 一条搜索词能不能命中这部片。
