@@ -207,8 +207,16 @@ enum ZoneDiag {
         // 40 条就是 1 秒，一口气按住主线程一整秒。改成占用超过 20 毫秒就让，
         // 单次占用从此跟「一条多贵」无关。
         var sliceAt = CFAbsoluteTimeGetCurrent()
-        for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
+        for it in items {
             if scanned >= 600 { break }
+            // 4.466：时间预算要卡在 `inZone` **之前** —— 它的 where 子句跑在循环体外面，
+            // 以前只在循环体里查，一片「不匹配」的条目连着过十几条就没机会让出。
+            if (CFAbsoluteTimeGetCurrent() - sliceAt) * 1000 > 20 {
+                sliceAt = CFAbsoluteTimeGetCurrent()
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            guard it.inZone(category, favorites: favorites, snapshot: snap) else { continue }
             scanned += 1
             if CoverStore.shared.cover(for: it) != nil { cachedCovers.insert(it.id) }
             if !it.looksJapanese, it.code.isEmpty, it.isWesternContent,

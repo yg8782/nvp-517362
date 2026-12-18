@@ -3475,8 +3475,19 @@ final class AppStore: ObservableObject {
         // 数完先写进 cache（后台那份算好会整份覆盖），界面下次取就直接命中。
         let snap = VideoItem.maskSnapshot()
         var n = 0
-        for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
-            n += 1
+        if category.isTagDirect {
+            // 4.466：**标签直判那几格（Jasna / LTX / MissAV / 云端无码…）主线程别逐条现算。**
+            //
+            // 12-19 自检压测：`分类条计数：648ms`（判定因此不通过，阈值 500ms）。
+            // 这条兜底路对每一格都整库走一遍 `inZone`，而 isTagDirect 那几格在表里
+            // 没这一行时会落到 `c.matches` —— 两万四条 × 七八格，就是六百多毫秒
+            // 一整段按在主线程上。它们的正式结果本来就在后台 `fillCatCounts` 里算；
+            // 这里只查位表（表里有这一位就认），没有就等后台那份落地。
+            for it in items where (snap[it.id] ?? 0) & category.bit != 0 { n += 1 }
+        } else {
+            for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
+                n += 1
+            }
         }
         catCountCache[category.rawValue] = n
         if n == 0 { zeroVerified.insert(category.rawValue) }
