@@ -192,32 +192,42 @@ enum ZoneDiag {
         // 封面缓存那张表不是线程安全的（`CoverStore.cover` 会改内部集合），
         // 所以「哪几条本机已经有缓存图」在主线程先问好，后台只读这份名单。
         // 一次问最多 600 条，都是字典查找，几十毫秒；比在后台并发去改那张表安全得多。
-        var cachedCovers = Set<String>()
-        // 片墙上那张官图：欧美区主要靠它。这张表在主线程上（`XxxClub` 是 @MainActor），
-        // 后台那段碰不得 —— 所以跟封面缓存一样，先在这里问好，后台只读名单。
-        var wallCovers = Set<String>()
         let snap = VideoItem.maskSnapshot()
-        var scanned = 0
-        // 4.466：**按时间让，不按条数让。**
+        // 4.467：**「整库过一遍」这件事整段挪到后台。**
         //
-        // 12-19 那份 4.465 报告：`点诊断：2211ms · 其中主线程卡 1029ms`，
-        // 判定那一行因此写着「不通过（≥500ms，这版不能发）」。
-        // 以前是「每 40 条交一次控制权」，可一位条的代价不固定 —— 位表没建全时
-        // 一条 `inZone` 要按规则现算（欧美TVB 还要对官网总账逐场比），
-        // 40 条就是 1 秒，一口气按住主线程一整秒。改成占用超过 20 毫秒就让，
-        // 单次占用从此跟「一条多贵」无关。
-        var sliceAt = CFAbsoluteTimeGetCurrent()
-        for it in items {
-            if scanned >= 600 { break }
-            // 4.466：时间预算要卡在 `inZone` **之前** —— 它的 where 子句跑在循环体外面，
-            // 以前只在循环体里查，一片「不匹配」的条目连着过十几条就没机会让出。
-            if (CFAbsoluteTimeGetCurrent() - sliceAt) * 1000 > 20 {
-                sliceAt = CFAbsoluteTimeGetCurrent()
-                await Task.yield()
-                try? await Task.sleep(nanoseconds: 1_000_000)
+        // 12-19 那份 4.466 报告：`点诊断：12799ms · 其中主线程卡 1032ms`，
+        // 判定那行直接写「不通过（≥500ms，这版不能发）」。
+        //
+        // 4.466 以为 `await Task.yield()` 就是让路 —— 它不是。yield 只是把执行权
+        // 交回 main actor 的执行器，**RunLoop 并没有转一圈**，卡顿探针那个闹钟
+        // 照样不响；而且 `inZone` 里 Melissa / Jessi / Jasna 那几格是
+        // 「整库逐条问片名」，一条几十微秒，两万五千条就是整秒。
+        //
+        // 现在只在这里算「这一区到底命中哪 600 条」——纯查表 / 纯字符串，不碰任何
+        // 主线程状态（后台预热本来就在跑同一套），算完再回主线程问封面缓存。
+        let hits: [VideoItem] = await Task.detached(priority: .userInitiated) {
+            var out: [VideoItem] = []
+            out.reserveCapacity(min(600, items.count))
+            for it in items {
+                if out.count >= 600 { break }
+                if it.inZone(category, favorites: favorites, snapshot: snap) { out.append(it) }
             }
-            guard it.inZone(category, favorites: favorites, snapshot: snap) else { continue }
-            scanned += 1
+            return out
+        }.value
+
+        // 封面那两张表都在主线程上（`CoverStore` / `XxxClub` 是 @MainActor），
+        // 后台碰不得。这里只剩最多 600 条，但 `CoverStore.cover(for:)` 里有一句
+        // 同步的 `attributesOfItem`（按文件时间判老图），一条几十微秒，600 条就是几十上百毫秒；
+        // 再叠上 `it.studio`（厂牌正则），真机上这一圈能到一秒 —— 4.466 的
+        // 「点诊断 1032ms，判定不通过」就是这一圈。现在给死预算：**占满 120ms 就停**，
+        // 报告里写清「采样到第几条」，不装成「全量都核过」。
+        var cachedCovers = Set<String>()
+        var wallCovers = Set<String>()
+        let coverBudget = CFAbsoluteTimeGetCurrent() + 0.12
+        var coverSampled = 0
+        for it in hits {
+            if CFAbsoluteTimeGetCurrent() > coverBudget { break }
+            coverSampled += 1
             if CoverStore.shared.cover(for: it) != nil { cachedCovers.insert(it.id) }
             if !it.looksJapanese, it.code.isEmpty, it.isWesternContent,
                XxxClub.shared.coverIfCached(title: it.title,
@@ -225,12 +235,8 @@ enum ZoneDiag {
                                             date: it.date) != nil {
                 wallCovers.insert(it.id)
             }
-            if (CFAbsoluteTimeGetCurrent() - sliceAt) * 1000 > 20 {
-                sliceAt = CFAbsoluteTimeGetCurrent()
-                await Task.yield()
-                try? await Task.sleep(nanoseconds: 1_000_000)
-            }
         }
+        NVTrace.note("diag-cover · 命中 \(hits.count) 条 · 封面采样 \(coverSampled) 条（预算 120ms）")
         return await Task.detached(priority: .userInitiated) {
             build(category: category, items: items, favorites: favorites, shown: shown,
                   listCount: listCount, removedIDs: removedIDs,

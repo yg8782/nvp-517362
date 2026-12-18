@@ -1392,6 +1392,8 @@ extension NVSelfCheck {
         // 清掉，上一版就是「清掉 → 只等 4 秒重跑 → 没跑完也没存上」，用户下次开机
         // 厂牌缓存没了、25134 条从头算，报告里写着「等预热 80919ms」。
         let stateBackup = VideoItem.snapshotForStress(backup)
+        // 4.467：从现在起解析过的片名都记一笔，收尾只摘这些（真片名一条都不动）
+        WesternScene.beginStress()
         var list: [VideoItem] = []
         list.reserveCapacity(24_000)
         for n in 0..<24_000 {

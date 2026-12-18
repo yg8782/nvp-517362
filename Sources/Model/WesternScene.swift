@@ -119,6 +119,8 @@ enum WesternScene {
         let made = compute(title)
         cacheLock.lock()
         if cache.count < 60_000 { cache[title] = made }
+        // 4.467：压测期间解析过的片名单独记着，收尾只摘这些
+        if stressMode, stressTitles.count < 40_000 { stressTitles.insert(title) }
         cacheLock.unlock()
         return made
     }
@@ -159,11 +161,33 @@ enum WesternScene {
         return out
     }
 
-    /// 压测收尾用：那两万四千条 `stress-*` 的解析结果不能留在缓存里，
+    /// 压测收尾用：那两万四千条合成片名的解析结果不能留在缓存里，
     /// 也不能跟着落盘（下一轮启动读到一堆假片名，真正的片反而要重算）。
+    ///
+    /// 4.467：**只摘压测期间解析过的那几条，不再整表清空。**
+    ///
+    /// 12-19 那份 4.466 报告里，`115 库：去重·解析 684ms` 紧跟在压测收尾之后 ——
+    /// 压测一收尾就把整张表清干净，于是下一个区（115 库，两万二千多条）
+    /// 每条都得重跑一遍日期正则再切词，六百多毫秒整段压在主线程上。
+    /// 真片名的解析结果跟压测一点关系都没有，没有任何理由连它们一起扔。
+    private static var stressMode = false
+    private static var stressTitles: Set<String> = []
+
+    /// 压测开跑：从现在起解析过的片名都记一笔，收尾只摘这些。
+    static func beginStress() {
+        cacheLock.lock()
+        stressMode = true
+        stressTitles.removeAll(keepingCapacity: true)
+        cacheLock.unlock()
+    }
+
     static func clearCache() {
         cacheLock.lock()
-        cache.removeAll(keepingCapacity: true)
+        stressMode = false
+        if !stressTitles.isEmpty {
+            for k in stressTitles { cache.removeValue(forKey: k) }
+            stressTitles.removeAll(keepingCapacity: true)
+        }
         cacheLock.unlock()
     }
 

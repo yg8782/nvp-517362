@@ -262,12 +262,28 @@ final class AppStore: ObservableObject {
     }
 
     /// 片名里抠出来的厂牌 / 日期 / 词表（正则，贵）
+    ///
+    /// 4.467：**再包一层按 id 的缓存。**
+    ///
+    /// 12-19 那份 4.466 报告：`115 库：22218 条 · 去重·解析 684ms`。
+    /// 22 万分之一一算，一条 31 微秒 —— 一次锁 + 一次字符串哈希根本不该这么贵，
+    /// 说明 `WesternScene` 自己那张表在整库规模下一直被挤（它的上限是 6 万条，
+    /// 而「欧美TVB + 中文合集 + 115 库」叠起来正好在这个量级上打转）。
+    /// 这里按 id 记一份，片名没变就直接给，连锁都只碰一次。
+    private var wInfoMemo: [String: (title: String, value: WesternScene.Info)] = [:]
+
     private func westernInfoCached(_ it: VideoItem) -> WesternScene.Info {
         // 4.370/420：这里以前是「按 ItemStamp 记 memo」，而 ItemStamp 里要算 it.studio。
         // studio 的缓存 stamp 带着「官网总账就绪」这一位 —— 总账一就绪，整批 stamp 全变，
         // 一万三千条 Info 就地重算，自检里那句「去重·解析 909ms」就是它。
-        // Info 本身只看片名，直接用 WesternScene 自己的 NSCache 就够，不必再拼一套。
-        WesternScene.info(it.displayTitle)
+        // Info 本身只看片名，所以指纹只认片名。
+        let t = it.displayTitle
+        if let m = wInfoMemo[it.id], m.title == t { return m.value }
+        let v = WesternScene.info(t)
+        // 到顶只停止收新的，**绝不整表清空** —— 清一次就是下一个区全量重算，
+        // 4.467 已经在这上面栽过一次（压测收尾整表清空 → 115 库去重·解析 684ms）。
+        if wInfoMemo.count < 80_000 { wInfoMemo[it.id] = (t, v) }
+        return v
     }
 
     /// 发行日期拍成 yyyymmdd（月份-日期那种还要问 Calendar，贵）
@@ -2312,6 +2328,8 @@ final class AppStore: ObservableObject {
         defer {
             mark("其它")
             lastComputeSegs = segs
+            // 4.467：算完就把名字摘掉，别让「列表·其它」变成常驻背锅位
+            NVStage.leave()
         }
 
         // 本地片单 + MissAV 站内现搜出来的那批。

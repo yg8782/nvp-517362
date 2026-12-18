@@ -2115,13 +2115,55 @@ struct VideoItem: Identifiable, Hashable {
     /// 归一成「小写 + 标点当空格」以后按整词比，连写（`jessirae`）再单独比一次。
     /// 不碰 tags、不碰番号：日本番号片由调用方用 `looksJapanese` 挡住。
     func mentionsActorName(_ name: String) -> Bool {
+        let hay = Self.actorHaystack(self)
+        guard !hay.loose.isEmpty else { return false }
         let want = name.lowercased()
         let wantTight = want.replacingOccurrences(of: " ", with: "")
         if wantTight.isEmpty { return false }
-        for raw in [title, fileName] where !raw.isEmpty {
+        if hay.loose.contains(want) { return true }
+        return hay.tight.contains(wantTight)
+    }
+
+    /// 4.467：**「片名 / 真文件名归一化」是一格缓存，不是每条现造。**
+    ///
+    /// 12-19 那份 4.466 报告里最扎眼的一对数字：
+    ///   `Melissa Stratton：137 条 · 分区筛选 666ms`
+    ///   `Jessi Rae：64 条 · 分区筛选 639ms`
+    /// 结果只有一百来条，却各花了六百多毫秒 —— 因为「演员名那一格」是
+    /// `isTagDirect`，判据要对**整库两万五千条**逐条跑 `mentionsActorName`，
+    /// 而它每次都要 `lowercased()`（整串重分配）、逐字符扫 unicodeScalars、
+    /// 再 `replacingOccurrences` 两趟。一条两万五千条 × 两个区 = 五万次字符串重造。
+    ///
+    /// 片名和真文件名一辈子不会变，归一化结果（带空格版 + 紧凑版）存一次就够：
+    /// 第二次只做两次 `contains`，一次分配都没有。
+    /// 键带片名，改了片名自动失效（不靠 id 猜）。
+    private struct ActorHay {
+        let title: String
+        let file: String
+        let loose: String
+        let tight: String
+    }
+    private static var actorHayCache: [String: ActorHay] = [:]
+    private static let actorHayLock = NSLock()
+
+    /// 小写 + 标点当空格 + 连续空格合一（`Melissa.Stratton` → `melissa stratton`）
+    private static func actorHaystack(_ item: VideoItem) -> (loose: String, tight: String) {
+        let t = item.title, f = item.fileName
+        actorHayLock.lock()
+        if let hit = actorHayCache[item.id], hit.title == t, hit.file == f {
+            actorHayLock.unlock()
+            return (hit.loose, hit.tight)
+        }
+        actorHayLock.unlock()
+
+        var scalars = String.UnicodeScalarView()
+        var lastWasSpace = true
+        for raw in [t, f] where !raw.isEmpty {
             if raw.count > 400 { continue }        // 病态长串不猜
-            var scalars = String.UnicodeScalarView()
-            var lastWasSpace = false
+            if !lastWasSpace {
+                scalars.append(" ")
+                lastWasSpace = true
+            }
             for ch in raw.lowercased().unicodeScalars {
                 if CharacterSet.alphanumerics.contains(ch) {
                     scalars.append(ch)
@@ -2131,20 +2173,50 @@ struct VideoItem: Identifiable, Hashable {
                     lastWasSpace = true
                 }
             }
-            let s = String(scalars)
-            if s.contains(want) { return true }
-            if s.replacingOccurrences(of: " ", with: "").contains(wantTight) { return true }
         }
-        return false
+        let loose = String(scalars).trimmingCharacters(in: .whitespaces)
+        let tight = loose.replacingOccurrences(of: " ", with: "")
+        actorHayLock.lock()
+        if actorHayCache.count < 60_000 {
+            actorHayCache[item.id] = ActorHay(title: t, file: f, loose: loose, tight: tight)
+        }
+        actorHayLock.unlock()
+        return (loose, tight)
     }
 
     /// 不看标签：标签正是出错的那一层。
+    ///
+    /// 4.467：加了缓存。这一段在「Jasna / LTX / MissAV / Melissa / Jessi」五个
+    /// `isTagDirect` 区里是**每条都要问一次**的（`matches` 里
+    /// `if item.tags.contains(...) { return !item.looksJapanese }`），
+    /// 而它每次都要把 `title` 和 `displayTitle` 各扫一遍 unicodeScalars。
+    /// 五格 × 两万五千条 = 十二万次整串扫描，全压在主线程上。
+    /// 判据只跟「片名 / 番号」有关，存一次就不会变。
     var looksJapanese: Bool {
-        for u in title.unicodeScalars where (0x3040...0x30FF).contains(u.value) { return true }
-        for u in displayTitle.unicodeScalars where (0x3040...0x30FF).contains(u.value) { return true }
-        if !code.isEmpty { return true }
-        return false
+        Self.japaneseLock.lock()
+        if let hit = Self.japaneseCache[id], hit.title == title, hit.code == code {
+            Self.japaneseLock.unlock()
+            return hit.value
+        }
+        Self.japaneseLock.unlock()
+
+        var v = false
+        for u in title.unicodeScalars where (0x3040...0x30FF).contains(u.value) { v = true; break }
+        if !v {
+            for u in displayTitle.unicodeScalars where (0x3040...0x30FF).contains(u.value) { v = true; break }
+        }
+        if !v && !code.isEmpty { v = true }
+        Self.japaneseLock.lock()
+        if Self.japaneseCache.count > 60_000 {
+            Self.japaneseCache.removeAll(keepingCapacity: true)
+        }
+        Self.japaneseCache[id] = (title: title, code: code, value: v)
+        Self.japaneseLock.unlock()
+        return v
     }
+
+    private static var japaneseCache: [String: (title: String, code: String, value: Bool)] = [:]
+    private static let japaneseLock = NSLock()
 
     // MARK: - 片种闸（4.465）
 
