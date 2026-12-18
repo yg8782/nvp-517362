@@ -2294,6 +2294,12 @@ final class CloudLibrary {
         // 注意不能用 collected —— 那是「库里已有的 + 新扫到的」，网盘里删了的也还在里面。
         var seenIDs = Set<String>()
         var hadFailure = false
+        // 4.455：**Jasna / LTX 两区做目录对账用**（声明必须在 `scan()` 这一层，
+        // 循环体内和收尾段都要用；放在循环里会出「cannot find in scope」）。
+        // cat（115·Lada / 115·LTX）→ 这一轮真正扫到的目录名（规范化后）
+        var scannedCatNames: [String: Set<String>] = [:]
+        // 该 cat 里有目录「子文件夹没翻完」的，记一笔 —— 这种轮次不能对账
+        var catShort: Set<String> = []
         // 这一轮有没有被「批活闸」中途掐掉：掐掉的那轮不能拿来清老库
         var aborted = false
         // 4.416：这一轮扫盘是「跑到一半被中断」还是「真的扫完了但没认出周更目录」。
@@ -2598,11 +2604,6 @@ final class CloudLibrary {
             // 4.437：这一轮真正扫完的目录名，以及被批活闸跳过的。
             // 扫完一轮后「没扫到的」会落盘成 pending，下一轮从它们接着扫。
             var scannedNames: [String] = []
-            // 4.455：**Jasna / LTX 两区做目录对账用。**
-            // cat（115·Lada / 115·LTX）→ 这一轮真正扫到的目录名（规范化后）
-            var scannedCatNames: [String: Set<String>] = [:]
-            // 该 cat 里有目录「子文件夹没翻完」的，记一笔 —— 这种轮次不能对账
-            var catShort: Set<String> = []
 
             for t in targets {
                 // 4.329/378：批活闸拉下来了（主线程被按住过）就别继续扫了。
