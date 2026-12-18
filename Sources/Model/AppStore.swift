@@ -1694,6 +1694,26 @@ final class AppStore: ObservableObject {
         return comps.url ?? raw
     }
 
+    /// 自家图床上那一份「按番号 / 条目 id 存好的官方封面」。
+    ///
+    /// 只放行三个目录：`/msv/`（missav 那套 800×538 原图）、`/jdb/` `/jdbm/`（javdb 官图）。
+    /// 这三个目录里的文件是按条目自己的记录命名的，取到的就是这一部；
+    /// `/eu/` 那批（片源站转的二手修复图、带 98T / Restored 水印）**不在这里**，
+    /// 4.386 定的「宁缺勿错配」照旧管着它们。
+    ///
+    /// 为什么要这一档：MissAV 那一区 1679 条，镜像是按番号现算的，
+    /// 新片/冷门番号镜像里没有时，上面那条链就没有下文了 —— 卡片一张黑底。
+    /// 而站上这三个目录里图一直都在（实测 `/msv/c/…` `/jdb/c/…` 全 200 image/jpeg），
+    /// 让它接在镜像后面，黑卡当场就有图。
+    private static func ownOfficialSiteCover(_ item: VideoItem, thumb: Bool) -> URL? {
+        let p = item.coverPath
+        guard p.hasPrefix("/msv/") || p.hasPrefix("/jdb/") || p.hasPrefix("/jdbm/") else {
+            return nil
+        }
+        guard let hosted = URL(string: coverHost + p) else { return nil }
+        return withCoverRev(thumb ? thumbed(hosted) : hosted)
+    }
+
     private func computeCoverURL(for item: VideoItem, thumb: Bool = false) -> URL? {
         // 官网那张图先换到咱们自己的镜像站再往下走：
         // 官网 CDN（cdn.vixen.com 那几家）在用户网络里连不上，直连就是整面墙空白。
@@ -1769,6 +1789,19 @@ final class AppStore: ObservableObject {
             // 115 里这部片自己的画面反而永远轮不到 —— 用户问的「为什么走别的网站线路」就是它。
             if !mcode.isEmpty, !CoverMirror.isKnownMiss(mcode),
                let u = CoverMirror.byCodeURLs(mcode).first { return u }
+            // 4.456：镜像里没有这个番号（新片还没搬过去，或者取回来是首页 HTML
+            // 已经被记成 miss）时，**别直接落黑**。
+            //
+            // 用户报「MissAV 无码破解这一区封面不少都是黑的」，根子就在这道闸：
+            // 上面那句 `return nil` 一落，卡片就是一张黑底占位，而这一区的片
+            // 在自家图床上本来就有官方封面（`/msv/` 是 missav 那张 800×538 原图、
+            // `/jdb/` 是 javdb 的官图），一直都是 200 image/jpeg 挂在那儿没人用。
+            //
+            // 它们跟 4.386 要挡的那批「带 98T / MELISSA STRATTON / Restored 水印的
+            // 二手修复图」不是一回事：那批在 `/eu/` 那种路径上，这里只放行
+            // `/msv/` `/jdb/` `/jdbm/` 这三个「按番号/条目 id 存好的官方图」目录，
+            // 认的是条目自己的那一条记录，不会贴错片。
+            if let own = Self.ownOfficialSiteCover(item, thumb: thumb) { return own }
             // 4.403：官方口径管「站上那批片」，不管用户自己 115 里的文件。
             // 网盘条目（fileName 非空）官图、镜像都没有时，允许往下走它自己那几条路：
             // 按 pickcode 对片单 → 按番号借 → 115 文件自己的画面。
