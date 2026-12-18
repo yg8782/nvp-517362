@@ -659,6 +659,24 @@ struct SettingsView: View {
                             }
                             .tint(Theme.gold)
 
+                            Divider().overlay(Theme.cardHi)
+
+                            Toggle(isOn: Binding(
+                                get: { VideoItem.showCensoredJpOriginals },
+                                set: { v in VideoItem.showCensoredJpOriginals = v }
+                            )) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("无码区里也显示「日本有码原档」")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(Theme.text)
+                                    Text("默认关。115 里有些目录（Lada 原档破解、4K 原档合集这类）把有码原档和破解版混在一起；片名后面挂着 4k688.com 的整批也都是有码的——原档片名常常干净得像新片，光看名字认不出来。现在默认按目录出身和水印把它们挡在无码区外。想自己翻一遍看挡了哪些，打开这项就能看见，看完再关掉。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Theme.dim.opacity(0.75))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .tint(Theme.gold)
+
                             Button {
                                 KernelSettings.resetToDefaults()
                                 kernelHW = KernelSettings.hardwareDecoding

@@ -41,6 +41,15 @@ struct VideoItem: Identifiable, Hashable {
     /// 实际文件就是 1080。真高度在这儿，它说了算，谁标什么都不好使。
     var pxH: Int = 0
 
+    /// 这部片在网盘里所在的那个目录（`Lada原档破解`、`有码破解合集`，深扫到子目录时
+    /// 也可能是子目录的名字，比如 `ADN-804`）。空 = 不知道。
+    ///
+    /// 4.473：**判断「这条其实是日本有码原档」只能靠目录出身，靠不了片名。**
+    /// 「Lada 原档破解」那个目录里，`-U` / `_LTX` / `prob4` 是真破解过的，
+    /// 光秃秃一个番号的是原档（马赛克原封不动）；可片名经常被上游洗得干干净净
+    /// （用户这轮的 `ADN-804` 就没有任何标记），光看片名认不出来。
+    var folderPath: String = ""
+
     /// 这部片「加入 115 网盘」的时间（unix 秒，0 = 不知道）。
     /// 4.436：LTXDA 合集这种按目录整块镜像的区，新丢进文件夹的片要排最前面。
     /// 115 的列表接口自带这个时间，扫盘时记在 Node 上，这里带着用来排序。
@@ -77,7 +86,7 @@ struct VideoItem: Identifiable, Hashable {
             "source": source, "label": label, "dur": duration, "page": pageURL,
             "actress": actress, "actressAll": actressAll, "size": sizeBytes,
             "sitecover": siteCover, "series": seriesHint, "vg": vgHint,
-            "h": pxH, "added": addedAt
+            "h": pxH, "added": addedAt, "folder": folderPath
         ]
         return VideoItem(json: json) ?? self
     }
@@ -90,7 +99,7 @@ struct VideoItem: Identifiable, Hashable {
          "source": source, "label": label, "dur": duration, "page": pageURL,
          "actress": actress, "actressAll": actressAll, "size": sizeBytes,
          "sitecover": siteCover, "series": seriesHint, "vg": vgHint,
-         "h": pxH, "added": addedAt]
+         "h": pxH, "added": addedAt, "folder": folderPath]
     }
 
     /// 只有外站页面，只能内嵌播放
@@ -2298,12 +2307,115 @@ struct VideoItem: Identifiable, Hashable {
 
     nonisolated static func isCensoredJpName(_ raw: String) -> Bool {
         guard !raw.isEmpty else { return false }
-        let full = NSRange(location: 0, length: (raw as NSString).length)
-        if let re = jpCrackMarkRx, re.firstMatch(in: raw, options: [], range: full) != nil { return false }
-        if let re = jpUncensoredBrandRx, re.firstMatch(in: raw, options: [], range: full) != nil { return false }
+        if hasJpCrackMark(raw) { return false }
         // 认不出日本番号的一律不当原档 —— 宁可多留，也不能把真无码挡掉
         return !JavCode.extract(from: raw).isEmpty
     }
+
+    /// 名字里有没有「真破解过」的标记：`-U` / `-UC` / `_LTX` / `prob4` / `@BVPP^WM` /
+    /// `iris2` / uncensored / leak / 无码 / 破解 / 流出 / モザイク，或者认得出真无码厂牌
+    /// （FC2、1pondo、caribbeancom、heyzo…）。有 → 这条不是原档。
+    nonisolated static func hasJpCrackMark(_ raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        let full = NSRange(location: 0, length: (raw as NSString).length)
+        if let re = jpCrackMarkRx, re.firstMatch(in: raw, options: [], range: full) != nil { return true }
+        if let re = jpUncensoredBrandRx, re.firstMatch(in: raw, options: [], range: full) != nil { return true }
+        return false
+    }
+
+    /// 「原档 / 原盘 / 只修了分辨率」这一类目录。
+    ///
+    /// 「Lada 原档破解」这种目录是原档和破解成品混放的：`-U`、`_LTX`、`prob4` 是真破解的，
+    /// 光秃秃一个番号的是原档（马赛克原封不动）。`MDON系列 4K原档合集` 这种整块都是原档。
+    /// `有码破解合集` **不算**——那里整块都是破解成品，片名本来就只有番号，
+    /// 拿这条一刀切会把整区清空（4.472 已经踩过一次）。
+    nonisolated static func isCensoredSheetFolder(_ raw: String) -> Bool {
+        let r = raw.lowercased()
+        guard !r.isEmpty else { return false }
+        for w in ["原档", "原盤", "原盘", "restored", "修复", "修復"] where r.contains(w) { return true }
+        return false
+    }
+
+    /// 用户口径（4.473）：片名或文件名里挂着 `4k688.com` 这个水印站的，全是有码原档。
+    ///
+    /// 用户原话：「片子名称后是 4k688.com 的片子全是有码的」。这些片子是从那个站
+    /// 整批搬下来的，马赛克原封不动，片名一般长成 `4K688.com@JUR-798`、
+    /// `www.4k688.com@ADN-804`——番号干净得像新片，光看名字认不出来。
+    /// 带真破解标记的（`-U` / `_LTX` / `prob4` 这类）另说，见 `hasJpCrackMark`。
+    nonisolated static func hasCensoredWatermark(_ raw: String) -> Bool {
+        let r = raw.lowercased()
+        guard !r.isEmpty else { return false }
+        return r.contains("4k688")
+    }
+
+    /// 4.473：这一条是不是「日本有码原档」——躺在无码区里，片子其实没破过码。
+    ///
+    /// 用户这轮的截图是一条 `ADN-804`：片名里干干净净一个番号，没有任何 `restored` 标，
+    /// 光看片名怎么都认不出来；可它在 115 里就躺在「Lada 原档破解」底下，
+    /// 那是个**原档和破解混放**的目录 —— 这一条就是原档。
+    ///
+    /// 所以判据从「看片名」换成「看目录出身 + 看有没有破解标记」：
+    ///   · 片名写着 restored → 原档
+    ///   · 目录名带「原档 / 原盘 / 修复」→ 名字和子目录里都没有破解标记的，是原档
+    ///   · 深扫只记到子目录名（`ADN-804` 这种，父目录丢了）→ 子目录本身就是番号，
+    ///     且这条来自 Lada 那一路 → 同样按原档看
+    var isCensoredJpOriginal: Bool {
+        let key = id + "\u{1}" + folderPath
+        Self.origLock.lock()
+        if let v = Self.origCache[key] {
+            Self.origLock.unlock()
+            return v
+        }
+        Self.origLock.unlock()
+        let v = Self.computeCensoredJpOriginal()
+        Self.origLock.lock()
+        if Self.origCache.count > 40_000 { Self.origCache.removeAll(keepingCapacity: true) }
+        Self.origCache[key] = v
+        Self.origLock.unlock()
+        return v
+    }
+
+    private func computeCensoredJpOriginal() -> Bool {
+        // ⓪ 片名挂着 `4k688.com` 这种水印站的 —— 用户口径：这些全是有码的。
+        //    带真破解标记的除外（那是别人破了再搬上去的）。
+        if (Self.hasCensoredWatermark(fileName) || Self.hasCensoredWatermark(title))
+            && !Self.hasJpCrackMark(fileName + " " + title) {
+            return true
+        }
+        // ① 明写 restored（只修了分辨率，马赛克没动）
+        if titleSaysRestoredJp { return true }
+        let path = folderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return false }
+        let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // ② 目录名写着「原档」：带破解标记的照收，其余都是原档
+        if let root = comps.first, Self.isCensoredSheetFolder(root) {
+            let sub = comps.dropFirst().joined(separator: "/")
+            let hay = fileName + " " + title + " " + sub
+            return !Self.hasJpCrackMark(hay)
+        }
+        // ③ 深扫到「每部片一个文件夹」那一层：folder 只剩 `ADN-804`，父目录没记下来。
+        //    只认 Lada 那一路（别的区的目录名本来就不是番号），别区一点不受影响。
+        if comps.count == 1, tags.contains("115·Lada"), !JavCode.extract(from: path).isEmpty {
+            return !Self.hasJpCrackMark(fileName + " " + title)
+        }
+        return false
+    }
+
+    /// 无码区要不要把这条藏起来（设置里可以打开「有码原档也显示」，排查用）。
+    var hiddenFromUncensoredZones: Bool {
+        !VideoItem.showCensoredJpOriginals && isCensoredJpOriginal
+    }
+
+    /// 4.473：无码区里也显示有码原档（默认关）。
+    private static let showCensoredKey = "nv.showCensoredJpOriginal"
+
+    static var showCensoredJpOriginals: Bool {
+        get { UserDefaults.standard.bool(forKey: showCensoredKey) }
+        set { UserDefaults.standard.set(newValue, forKey: showCensoredKey) }
+    }
+
+    private static var origCache: [String: Bool] = [:]
+    private static let origLock = NSLock()
 
     private static let jpCrackMarkRx: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[^a-z0-9])u(?:c)?(?:$|[^a-z0-9])|ltx|prob\d|bvpp|iris\d|\^wm|(?:^|[^a-z0-9])wm(?:$|[^a-z0-9])|uncensored|leak|decensor|无码|無碼|破解|流出|モザイク"#)
@@ -2894,6 +3006,7 @@ struct VideoItem: Identifiable, Hashable {
         self.seriesHint = (json["series"] as? String) ?? ""
         self.vgHint = (json["vg"] as? String) ?? ""
         self.pxH = VideoItem.parseSize(json["h"])
+        self.folderPath = (json["folder"] as? String) ?? ""
         self.addedAt = VideoItem.parseSize(json["added"])
         self.firstSeen = VideoItem.parseSize(json["seen"])
     }
@@ -3195,21 +3308,28 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // Lada 原档目录里破解过的那批有些也只写番号，一刀切会把整个区清空
             // （模拟器固定样本就是这种名字，自检当场红）。判据里 `isCensoredJpName`
             // 留在自检里，线上筛选只认实打实的 restored 标。
+            // 4.473：**光挡 restored 不够。** 用户这轮的 `ADN-804` 片名干干净净一个番号，
+            // 在 115 里躺在「Lada 原档破解」这个原档/破解混放的目录下 —— 它是有码原档，
+            // 却凭「片名里没有 restored」一路进了这一区。现在按目录出身判（见
+            // `isCensoredJpOriginal`）：目录是原档类、名字和子目录里又没有破解标记的，
+            // 一律不进无码区。设置里可以打开「有码原档也显示」排查用。
             return item.tags.contains("115·Lada") && !item.titleSaysWestern
-                && !item.titleSaysRestoredJp
+                && !item.hiddenFromUncensoredZones
         case .lada:
             return (item.tags.contains("Lada") || item.playPath.contains("/lada"))
-                && !item.titleSaysCensoredJp
+                && !item.titleSaysCensoredJp && !item.hiddenFromUncensoredZones
         case .ltx:
             // 同上：LTX 无码破解区只认扫盘按目录打的 `115·LTX`（名字带 ltx / 有码破解的目录）。
             // 4.472：这一区按番号命名（`DLDSS-504`），不能用「没破解标就算原档」那条
             // （会把整区清空）；只挡明写 restored 的。
             return item.tags.contains("115·LTX") && !item.titleSaysWestern
-                && !item.titleSaysRestoredJp
+                && !item.hiddenFromUncensoredZones
         case .lada4k:
             return item.tags.contains("Lada4K") && !item.titleSaysCensoredJp
+                && !item.hiddenFromUncensoredZones
         case .ltx4k:
             return item.tags.contains("LTX4K") && !item.titleSaysCensoredJp
+                && !item.hiddenFromUncensoredZones
         case .missav:
             // 4.463：**这一格只收日本片。**
             //
@@ -3220,18 +3340,22 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             guard item.source == "missav" || item.tags.contains("MissAV") else { return false }
             // 4.465：判据换成带缓存的那一个（`titleSaysWestern`），
             // 真文件名也一起看 —— 站上 title 是加工过的，判不准的常常是真名露了馅。
-            return !item.titleSaysWestern
+            return !item.titleSaysWestern && !item.hiddenFromUncensoredZones
         case .wumaweb:
             // 全网无码专区：javmix モザイク除去 / javtiful Uncensored 这些公开专区抓来的
-            return item.source == "wumaweb" || item.tags.contains("全网无码")
+            return (item.source == "wumaweb" || item.tags.contains("全网无码"))
+                && !item.hiddenFromUncensoredZones
         case .cloudLada:
             return item.tags.contains("115·Lada") && !item.titleSaysWestern
+                && !item.hiddenFromUncensoredZones
         case .cloudLtx:
             return item.tags.contains("115·LTX") && !item.titleSaysWestern
+                && !item.hiddenFromUncensoredZones
         case .cloud4k:
             return item.tags.contains("115·4K无码") && !item.titleSaysWestern
+                && !item.hiddenFromUncensoredZones
         case .cloudOther:
-            return item.tags.contains("115·无码破解")
+            return item.tags.contains("115·无码破解") && !item.hiddenFromUncensoredZones
         case .domestic:
             return item.tags.contains("国产")
         case .cloud115:
@@ -3253,7 +3377,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             if item.titleSaysWestern { return false }
             // 4.472：合集里明写 restored 的有码原档别再混进来（这一区很多片名就是番号，
             // 只认 restored，不按「没破解标」一刀切）。
-            if item.titleSaysRestoredJp { return false }
+            if item.hiddenFromUncensoredZones { return false }
             // 既没有日文假名、也认不出番号的一律不要 —— 合集目录里混着广告片 /
             // 占位片（用户截图：有的卡根本不是日本片而是广告）。真日本片至少有番号或假名。
             // 中文名的无码片说明也留着（带番号的照收）。

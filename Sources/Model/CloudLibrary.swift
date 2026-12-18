@@ -1522,6 +1522,12 @@ final class CloudLibrary {
         // sample / 预告片段不是完整的片，同画质下永远让位给完整那份
         let sa = WesternScene.isSample(title: a.title), sb = WesternScene.isSample(title: b.title)
         if sa != sb { return sb }
+        // 4.473：同一部片在网盘里存着「有码原档」和「破解版」两条时，破解版优先。
+        // 以前只看画质 —— 4K 原档（马赛克没动）会把 1080 的破解版顶成备选，
+        // 无码区里那条原档一藏，整部片就跟着一起消失了。
+        let oa = CloudLibrary.nodeIsCensoredOriginal(a)
+        let ob = CloudLibrary.nodeIsCensoredOriginal(b)
+        if oa != ob { return ob }
         if preferCN {
             let ca = cnScore(title: a.title, folder: a.folder)
             let cb = cnScore(title: b.title, folder: b.folder)
@@ -1532,6 +1538,29 @@ final class CloudLibrary {
         if ra != rb { return ra > rb }
         if a.size != b.size { return a.size > b.size }
         return a.date > b.date
+    }
+
+    /// 4.473：这个节点其实是「日本有码原档」吗（马赛克从没动过）。
+    ///
+    /// 跟 `VideoItem.isCensoredJpOriginal` 是同一套判据，只是这边对着扫盘节点算
+    /// （去重挑版本那一步在节点层，还没有 VideoItem）。
+    nonisolated static func nodeIsCensoredOriginal(_ n: Node) -> Bool {
+        // 片名挂着 `4k688.com` 水印的，用户口径：全是有码的（带破解标记的除外）
+        if VideoItem.hasCensoredWatermark(n.title) && !VideoItem.hasJpCrackMark(n.title) {
+            return true
+        }
+        if n.title.lowercased().contains("restored") { return true }
+        let path = n.folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return false }
+        let comps = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if let root = comps.first, VideoItem.isCensoredSheetFolder(root) {
+            let sub = comps.dropFirst().joined(separator: "/")
+            return !VideoItem.hasJpCrackMark(n.title + " " + sub)
+        }
+        if comps.count == 1, n.cat == "115·Lada", !JavCode.extract(from: path).isEmpty {
+            return !VideoItem.hasJpCrackMark(n.title)
+        }
+        return false
     }
 
     nonisolated static func alt(of n: Node) -> NodeAlt {
@@ -1605,6 +1634,15 @@ final class CloudLibrary {
                 let ry = (y.h >= 2000 || y.res.uppercased().contains("4K")) ? 3 : qualityRank(y.res)
                 if rx != ry { return rx > ry }
                 return x.size > y.size
+            }
+            // 4.473：备选（详情页「换版本」）里那些有码原档不再摆出来给用户挑。
+            if !VideoItem.showCensoredJpOriginals {
+                var uniqByID: [String: Node] = [:]
+                for n in uniq { uniqByID[n.id] = n }
+                clean = clean.filter { a in
+                    guard let src = uniqByID[a.id] else { return true }
+                    return !CloudLibrary.nodeIsCensoredOriginal(src)
+                }
             }
             winner.alts = clean.isEmpty ? nil : clean
             out.append(winner)
@@ -3730,6 +3768,9 @@ final class CloudLibrary {
                 "code": n.code,
                 "cover": "",
                 "date": n.date,
+                // 4.473：目录出身也带上 —— 「这条其实是日本有码原档吗」只能靠它判，
+                // 片名被上游洗干净以后什么都认不出来（用户这轮的 `ADN-804`）。
+                "folder": n.folder,
                 "tags": tags,
                 "res": n.res,
                 "h": n.h,
@@ -3928,7 +3969,8 @@ final class CloudLibrary {
             // fname 才是网盘里那个文件的真名，比对同一部片就认它（title 是界面看的）
             "id": n.id, "title": n.title, "fname": n.title, "code": n.code, "cover": "",
             "date": n.date, "tags": tags, "res": n.res, "play": "", "page": "",
-            "source": "115", "label": n.cat, "dur": 0
+            "source": "115", "label": n.cat, "dur": 0,
+            "folder": n.folder
         ]
         return VideoItem(json: json)
     }
