@@ -166,6 +166,31 @@ final class CloudLibrary {
     /// 记一笔「刚真扫过网盘」（只扫描结束时调，别的保存不碰它）
     private func markScannedNow() {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: scanStampKey)
+        CloudLibrary.diagLastScanAt = Date().timeIntervalSince1970
+        CloudLibrary.diagLastScanText = CloudLibrary.textOf(lastScanStamp())
+    }
+
+    /// 4.463：给诊断报告用的扫盘状态快照。
+    ///
+    /// 为什么要有这一层：诊断报告的计算跑在 detached 任务里（`ZoneDiag.build` 是 nonisolated），
+    /// 读不到 `CloudLibrary`（@MainActor）上的属性 —— 直接引用就是编译红：
+    /// `main actor-isolated property 'nodes' can not be referenced from a nonisolated context`。
+    /// 所以扫盘每动一下，顺手把几个数写进这几个 nonisolated 静态量，报告那边直接读。
+    nonisolated(unsafe) static var diagLastScanText = "还没扫过"
+    nonisolated(unsafe) static var diagLastScanAt: TimeInterval = 0
+    nonisolated(unsafe) static var diagNodeCount = 0
+    nonisolated(unsafe) static var diagScanning = false
+
+    private static func lastScanStamp() -> TimeInterval {
+        max(UserDefaults.standard.double(forKey: "nv.115.scanAt"),
+            UserDefaults.standard.double(forKey: "nv.115.catalogAt"))
+    }
+
+    private static func textOf(_ t: TimeInterval) -> String {
+        guard t > 0 else { return "还没扫过" }
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: t))
     }
 
     private init() {
@@ -2263,9 +2288,12 @@ final class CloudLibrary {
         // 4.463：这一轮扫盘的总预算。手点同步给足（用户就在等），自动/快扫短。
         // 到点收手，已扫完的目录都已经落盘，剩下的下一轮接着扫。
         scanRoundDeadline = Date().addingTimeInterval(force ? 300 : (quick ? 60 : 150))
+        CloudLibrary.diagScanning = true
         // 4.447：收尾时把「扫盘途中进过目录镜像区、被排队挡下」的补扫立刻执行掉。
         defer {
             scanning = false
+            CloudLibrary.diagScanning = false
+            CloudLibrary.diagNodeCount = nodes.count
             CloudLibrary.flushPendingMirror()
         }
 
