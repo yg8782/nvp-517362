@@ -2247,7 +2247,16 @@ final class AppStore: ObservableObject {
         //
         // 现在空结果留 2 秒：这 2 秒里画面照常滑（返回空数组，几乎零成本），
         // 2 秒后自然重算一次 —— 表补上来的位、刚扫进来的片一样能立刻显出来。
-        if filterDirty, filterCache.isEmpty,
+        // 4.461：**这份空列表只对「算出它的那一组条件」有效。**
+        //
+        // 上面那段 2 秒窗口少了一句：没有核对 `filterCache` 到底是给谁算的。
+        // 切区（category 变了）时签名早就不同了，可这里只看了「脏 + 空 + 还在 2 秒内」，
+        // 就把上一区那份空列表原样交回去 —— 新这一区一条都出不来，2 秒后才自己好。
+        //
+        // 12-18 云端自检就是被这一句坑的：14 个区里 13 个 0 条，
+        // 可同一份报告写着「115·Lada 463 条 / 115·LTX 598 条」——
+        // 判据、片单、标签全对，死在缓存交错了区。
+        if filterDirty, filterCache.isEmpty, filterCacheSig == sig,
            CFAbsoluteTimeGetCurrent() - emptyCacheAt < 2.0 {
             return filterCache
         }
