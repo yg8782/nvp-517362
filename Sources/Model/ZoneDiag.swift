@@ -287,8 +287,7 @@ enum ZoneDiag {
                    + " · 欧美TVB位：\(VideoItem.maskCatalogReady ? "已按总账补齐" : "还没补齐（后台补着，这区先用标签近似）")"
                    + " · 厂牌预热：" + warmText
                    + (stats.studiosNote.isEmpty ? "" : "（\(stats.studiosNote)）"))
-        // 4.463：**扫盘状态（「打开就卡住十分钟」的那条链）。**
-        //
+        // 4.463：**扫盘状态（「打开就卡住十分钟」的那条链）。**        //
         // 一轮扫盘 = 9 个已挂目录 × 每个最多 75 秒，串起来十分钟。它以前挂在
         // 开机 20/25 秒和每次回前台，所以每一版都「打开就卡」。
         // 现在这行直接把「这轮要不要自动扫、为什么」写出来，
@@ -310,6 +309,24 @@ enum ZoneDiag {
                    + " · 回前台 / 开机自动整盘扫：关（4.463 起）"
                    + " · 这一轮：" + autoSkipReason
                    + (CloudLibrary.diagScanning ? " · 此刻正在扫" : ""))
+        // 4.463：**Melissa / Jessi 两格的封面底子。**
+        //
+        // 用户连着几版说这两区「封面不少都是错误或不显示」。这两格装的全是
+        // 「115 里下完的欧美片」，它们自己不带封面字段，图只有两条来路：
+        // 片墙借（coverIfCached）和占位。报告里少了这一行，就分不清是
+        // 「压根没图可借」还是「借到了但没刷过来」—— 只能靠猜。
+        if category == .melissa || category == .jessi || category == .western
+            || category == .eutvb || category == .eu4k {
+            var withCoverField = 0
+            var noCoverField = 0
+            var hasCode = 0
+            for it in items where category.matches(it, favorites: favorites) {
+                if it.coverPath.isEmpty { noCoverField += 1 } else { withCoverField += 1 }
+                if !it.code.isEmpty { hasCode += 1 }
+            }
+            out.append("这一区封面底子：带封面字段 \(withCoverField) 部 · 没有封面字段 "
+                       + "\(noCoverField) 部（没字段的只能去片墙借，借不到就是占位） · 认得出番号 \(hasCode) 部")
+        }
         // 4.454：**卡顿看护（用户报「打开就卡住 / 切区卡 / 手划失灵」）。**
         //
         // 之前几版查卡顿全靠猜：报告里只有功能数字，没有一行说「这一轮主线程被按住过没有」。
