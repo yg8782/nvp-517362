@@ -420,11 +420,11 @@ final class VixenGroupCatalog {
         }
         // 4.470：查询侧也折小写 —— 上面 `series(in:)` / `studioVerdict` 给的是显示名
         // （`Deeper` / `Blacked Raw`），索引键是小写，不折就一条都查不到。
-        let series = foundSeries.lowercased()
+        let series = (foundSeries ?? "").lowercased()
         lock.lock()
         let pool = bySeries[series] ?? []
         let index = bySeriesDate
-        let tokenIndex = bySeriesToken[series] ?? [:]
+        let tokenIndex: [String: [Int]] = bySeriesToken[series] ?? [:] // 显式标注：不标会退化成 [String: Any]
         lock.unlock()
         guard !pool.isEmpty else { return nil }
 
