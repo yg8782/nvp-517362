@@ -436,8 +436,8 @@ enum KernelSettings {
         var detail: String {
             switch self {
             case .small:  return "一排挤得最多，扫片快，但封面小、番号和片名费眼。"
-            case .medium: return "默认。12.9 寸横屏一排 5 张，封面看得清人脸，一屏也不止一两排。"
-            case .large:  return "封面最大，一屏能看到的条数会少一半左右。"
+            case .medium: return "12.9 寸横屏一排 5 张，封面看得清人脸，一屏也不止一两排。"
+            case .large:  return "默认（4.457 起整个客户端统一这一档）。封面最大，一屏能看到的条数会少一半左右。"
             }
         }
     }
@@ -454,6 +454,22 @@ enum KernelSettings {
             return CoverSize(rawValue: d.integer(forKey: coverSizeKey)) ?? .large
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: coverSizeKey) }
+    }
+
+    private static let coverSizeForceKey = "nv.kernel.coverSize.forceLarge.v1"
+
+    /// 4.457 一次性迁移：**整个客户端统一用大封面。**
+    ///
+    /// 用户原话：「客户端所有资源封面都设置成尺寸是大图，这样看着方便，
+    /// 原来封面尺寸是中图，看着累眼睛。」
+    /// 光把默认值改成「大」对他没用 —— 他早先手动选过「中」，那一档存在用户默认里，
+    /// 读的时候存过就用存的（这是对的，不能每次启动都覆盖用户的选择）。
+    /// 所以这里做**一次**迁移：旗子翻过之后不再动，他以后想改回中/小照样能改。
+    static func migrateCoverSizeIfNeeded() {
+        let d = UserDefaults.standard
+        guard !d.bool(forKey: coverSizeForceKey) else { return }
+        d.set(true, forKey: coverSizeForceKey)
+        coverSize = .large
     }
 
     // MARK: - 铺满（裁黑边）

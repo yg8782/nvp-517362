@@ -52,7 +52,12 @@ struct SophiaSpecialView: View {
     private var uhdCount: Int { all.filter { SophiaVault.qualityRank($0) == 3 }.count }
     private var hdCount: Int { all.filter { SophiaVault.qualityRank($0) == 2 }.count }
 
-    private let columns = [GridItem(.adaptive(minimum: 236, maximum: 340), spacing: 14)]
+    // 4.457：跟随「封面大小」那一档（用户要求整个客户端都用大封面）。
+    // 以前这里写死 minimum 236，不管设置里调到哪一档都是中号卡。
+    private var columns: [GridItem] {
+        let w = KernelSettings.coverSize.columnWidth
+        return [GridItem(.adaptive(minimum: w, maximum: w * 1.35), spacing: 14)]
+    }
 
     var body: some View {
         ScrollView {

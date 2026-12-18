@@ -149,10 +149,20 @@ struct MagnetLibraryView: View {
     /// 列数。默认按屏宽给「大封面」：iPad 一律三列，手机上两列。
     /// 以前是五列，一屏全小图，封面根本看不清——这一版按「看得清」优先。
     static func columnCount(_ width: CGFloat, pref: Int = 0) -> Int {
+        // 用户自己拖过列数就听他的
         if pref >= 2 { return pref }
-        if width >= 1200 { return 4 }
-        if width >= 700 { return 3 }
-        return 2
+        // 4.457：跟着「封面大小」那一档走（用户要求整个客户端都用大封面）。
+        // 以前这里是一张死表（宽屏 4 列），跟设置里的封面档完全无关 ——
+        // 他在设置里调到「大」，磁力库照样 4 列小卡，看着还是累眼睛。
+        let base: Int
+        if width >= 1200 { base = 4 }
+        else if width >= 700 { base = 3 }
+        else { base = 2 }
+        switch KernelSettings.coverSize {
+        case .large:  return max(2, base - 1)   // 大档少排一列 = 每张卡更大
+        case .medium: return base
+        case .small:  return base + 1
+        }
     }
 
     static func cardWidth(_ width: CGFloat, cols: Int) -> CGFloat {
