@@ -398,7 +398,10 @@ enum KernelSettings {
             switch self {
             case .small:  return 190
             case .medium: return 232
-            case .large:  return 290
+            // 4.463：290 → 340。用户连着几版说「封面还是中图大小」——
+            // 这一档就是「大」，但 12.9 寸横屏按 290 除下来还是 4 列，他看着跟中档差不多。
+            // 340 之后 12.9 横屏 3 列（1366/340≈4 除到安全边距后是 3 列），卡片实打实大一圈。
+            case .large:  return 340
             }
         }
 
@@ -411,7 +414,7 @@ enum KernelSettings {
             switch self {
             case .small:  return 236
             case .medium: return 300
-            case .large:  return 372
+            case .large:  return 430
             }
         }
 
@@ -429,7 +432,7 @@ enum KernelSettings {
             switch self {
             case .small:  return 13.5
             case .medium: return 15.5
-            case .large:  return 17.5
+            case .large:  return 19
             }
         }
 
@@ -456,9 +459,13 @@ enum KernelSettings {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: coverSizeKey) }
     }
 
-    private static let coverSizeForceKey = "nv.kernel.coverSize.forceLarge.v1"
+    private static let coverSizeForceKey = "nv.kernel.coverSize.forceLarge.v2"
 
-    /// 4.457 一次性迁移：**整个客户端统一用大封面。**
+    /// 4.457 / 4.463 一次性迁移：**整个客户端统一用大封面。**
+    ///
+    /// 4.463 把旗子抬到 v2：v1 那一次之后，用户手动选过的档会一直生效，
+    /// 而他又连着几版说「封面还是中图」。这一版的大档也真放大了（290 → 340），
+    /// 所以再锁一次「大」，确保他装上就是最大那档；之后想改回中/小照样能改。
     ///
     /// 用户原话：「客户端所有资源封面都设置成尺寸是大图，这样看着方便，
     /// 原来封面尺寸是中图，看着累眼睛。」

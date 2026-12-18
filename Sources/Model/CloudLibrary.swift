@@ -3551,9 +3551,17 @@ final class CloudLibrary {
 
     private func buildVideoItems() -> [VideoItem] {
         let hidden = hiddenIDs
+        let gone = goneIDs
         return nodes.compactMap { raw -> VideoItem? in
             // 手动从库里移除的，主屏各大专区都不再出现（网盘里的文件还在）
             if removed.contains(raw.id) { return nil }
+            // 4.463：**115 亲口说「文件不存在」的，不再铺到任何区里。**
+            //
+            // 用户连着几版说「区里还有播不出的片子」：这批条目是播放时踩到 20018
+            // 记下来的（`markGone`），以前只在「115 库」那一页给一个「一键剔掉」的按钮，
+            // 没人会去点 —— 于是它一直躺在 Jasna / LTX / MissAV 里，点开就报错。
+            // 现在直接不显示；文件回来了（换账号 / 重传）`clearGone` 会把它放回来。
+            if gone.contains(raw.id) { return nil }
             // 主条目体检判死（这条播不动）时，退回同片的另一个版本，别让整部片消失
             let n = fallbackNode(raw, hidden: hidden)
 
@@ -3577,6 +3585,23 @@ final class CloudLibrary {
                 else { t += ["Lada", "115·Lada", "Jasna无码破解"] }
                 tags = t
             default:           tags = ["无码破解"]
+            }
+            // 4.463：**日本那三格不许混欧美片。**
+            //
+            // 用户连着几版说「Jasna 区、LTX 区里怎么还有欧美片」。这两区按目录收
+            // （115·Lada / 115·LTX 是扫盘按文件夹打的标），而网盘里那几个文件夹
+            // 本身混着欧美片（`Lada原档破解`、`LTX与LADA无码破解合集` 里都有几部），
+            // 所以按目录收就必然带进来 —— 判据没错，缺的是「这条到底是不是日本片」。
+            //
+            // 这里按片名判（不看标签，标签正是出错的那一层）：
+            // 纯拉丁片名 + 认得出欧美厂牌 / 带 xxx / 带发行日期 → 欧美片，
+            // 把日本区的标全摘掉，改归「欧美 / 115·欧美」。中日文片名一律不动。
+            if n.cat == "115·Lada" || n.cat == "115·LTX" || n.cat == "115·4K无码"
+                || n.cat == CloudLibrary.packCat,
+               WesternScene.isWestern(n.title, folder: n.folder) {
+                tags.removeAll { $0.contains("无码破解") || $0 == "115·Lada" || $0 == "115·LTX"
+                                 || $0 == "115·4K无码" || $0 == "Lada" || $0 == "LTX" || $0 == "4K无码" }
+                tags.append(contentsOf: ["欧美", "115·欧美"])
             }
             // 老库里这一批（扫的时候还没有「卡卡」这一格）：按所在目录名再认一遍，
             // 认得出的补标，不用重新扫一遍网盘就能进那一区

@@ -3029,7 +3029,15 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .ltx4k:
             return item.tags.contains("LTX4K")
         case .missav:
-            return item.source == "missav" || item.tags.contains("MissAV")
+            // 4.463：**这一格只收日本片。**
+            //
+            // 用户连着几版说「missav 区也是老毛病」。数据源头那边偶尔会把欧美片
+            // 也标成 missav（片单里 source / 标签是上游给的，出错就在那一层），
+            // 所以这里按片名再挡一道：纯拉丁片名 + 认得出欧美厂牌 = 欧美片，不进这格。
+            // 日本片这边不受影响 —— 中文译名、日文假名、有番号的都照收。
+            guard item.source == "missav" || item.tags.contains("MissAV") else { return false }
+            if WesternScene.isWestern(item.title, folder: "") { return false }
+            return true
         case .wumaweb:
             // 全网无码专区：javmix モザイク除去 / javtiful Uncensored 这些公开专区抓来的
             return item.source == "wumaweb" || item.tags.contains("全网无码")
