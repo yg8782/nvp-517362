@@ -1676,6 +1676,44 @@ final class CloudLibrary {
         var replacement: [Int: Node] = [:]
 
         for (_, idxs) in groups where idxs.count > 1 {
+            // 🚨 4.479：**桶一大，簇比较就是平方级 —— 这里以前没有上限。**
+            //
+            // AppStore 那边 4.457 就为同一段逻辑加过 `westernClusterCap`（240），
+            // 可 CloudLibrary 这一份（`sortedList` → `reconcile` → `mergeWestern`，
+            // 扫盘 / 进目录镜像区补扫都会走）一直没加：厂牌认不出来、同一天的欧美散片
+            // 全挤进一个桶，几千条时要做几百万次 `WesternScene.same()`（每次还建两个 Set），
+            // 而且这一段是 @MainActor 的 `scanOneFolder` 里同步调用的 ——
+            // 主线程直接卡住一两分钟，手划不动。这就是「改了十几个版本还卡」的真凶之一。
+            //
+            // 超过上限就换 O(n) 便宜分组：厂牌 + 日期 + 实词前 4 个完全一样才算同一部。
+            if idxs.count > 240 {
+                NVStage.enter("115汇总·欧美便宜分组 \(idxs.count) 条")
+                var cheap: [String: [Int]] = [:]
+                cheap.reserveCapacity(idxs.count)
+                for i in idxs {
+                    guard let a = infos[i] else { continue }
+                    cheap[WesternScene.cheapKey(a), default: []].append(i)
+                }
+                for (_, c) in cheap where c.count > 1 {
+                    var keep = c[0]
+                    for i in c.dropFirst() where betterWestern(list[i], list[keep]) { keep = i }
+                    var winner = list[keep]
+                    var alts: [NodeAlt] = winner.alts ?? []
+                    for i in c { alts.append(contentsOf: list[i].alts ?? []) }
+                    for i in c where i != keep {
+                        alts.append(alt(of: list[i]))
+                        drop.insert(i)
+                    }
+                    var seen = Set<String>()
+                    var clean: [NodeAlt] = []
+                    for a in alts where a.id != winner.id && !a.id.isEmpty {
+                        if seen.insert(a.id).inserted { clean.append(a) }
+                    }
+                    winner.alts = clean.isEmpty ? nil : clean
+                    replacement[keep] = winner
+                }
+                continue
+            }
             var clusters: [[Int]] = []
             for i in idxs {
                 guard let a = infos[i] else { continue }
@@ -2213,12 +2251,19 @@ final class CloudLibrary {
         var added = 0
         var touched = 0
         var fileTick = 0
+        // 4.479：`Task.yield()` 不会让 RunLoop 转一圈，主线程还是收不到手势 ——
+        // 这里改成「每跑 6ms 真睡 2ms」，扫几千条时手照样划得动。
+        var lastBreath = CFAbsoluteTimeGetCurrent()
         for (i, pair) in files.enumerated() {
             let file = pair.0
             let subFolder = pair.1
             let parsed = i < rows.count ? rows[i] : CloudLibrary.parseRow(file.name)
             fileTick += 1
-            if fileTick % 120 == 0 { await Task.yield() }
+            if fileTick % 64 == 0,
+               CFAbsoluteTimeGetCurrent() - lastBreath >= 0.006 {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+                lastBreath = CFAbsoluteTimeGetCurrent()
+            }
 
             let folderLabel = (packFolder || kakaFolder || eutvbFolder)
                 ? folderName
@@ -2297,7 +2342,7 @@ final class CloudLibrary {
         }
         CloudLibrary.mirrorSyncFolder["!" + folderName] = incomplete ? "incomplete" : "ok"
         if added > 0 || touched > 0 {
-            nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+            nodes = await CloudLibrary.sortedListOffMain(collected, preferCN: CloudLibrary.preferCN)
             save()
             CloudLibrary.mirrorSyncLog[folderName] =
                 how + " · 新增 \(added) · 纠正 \(touched) · 库里这一目录 \(inLib) 条"
@@ -2825,6 +2870,7 @@ final class CloudLibrary {
                 // 周更目录每 40 条让一次（别的一律 120）：这一格是「闸拉了也要扫完」的那一个，
                 // 让得勤一点，主线程才不会被它自己按住。
                 let yieldEvery = weeklyFolder ? 40 : 120
+                var lastBreath = CFAbsoluteTimeGetCurrent()
                 // 4.437：**三段正则先在后台算好。**
                 // 以前「两万多条 × 清标题 / 认番号 / 判画质」全在主线程逐条跑；
                 // 主线程一被按住 2 秒，看门狗就拉闸，排在后面的目录整轮被跳过 ——
@@ -2841,7 +2887,11 @@ final class CloudLibrary {
                         ? parsedRows[fileIndex]
                         : CloudLibrary.parseRow(file.name)
                     fileTick += 1
-                    if fileTick % yieldEvery == 0 { await Task.yield() }
+                    if fileTick % yieldEvery == 0,
+                       CFAbsoluteTimeGetCurrent() - lastBreath >= 0.006 {
+                        try? await Task.sleep(nanoseconds: 2_000_000)
+                        lastBreath = CFAbsoluteTimeGetCurrent()
+                    }
                     // 兜底扫的落地目录（云下载 / 最近接收…）：整盘东西太杂，
                     // 只收认得出 8 大厂牌、或者认得出是她本人的片，
                     // 其余的连 seenIDs 都不记，别让它们干扰对账。
@@ -3027,7 +3077,7 @@ final class CloudLibrary {
                 }
                 if freshHere > 0 || touched > 0 {
                     // 扫完一个目录就落盘 + 让界面能立刻看到，不等后面探分辨率
-                    nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+                    nodes = await CloudLibrary.sortedListOffMain(collected, preferCN: CloudLibrary.preferCN)
                     save()
                     progressText = "「\(t.name)」新增 \(freshHere) 部 · 本轮共新增 \(added) 部"
                 }
@@ -3050,7 +3100,7 @@ final class CloudLibrary {
             }
         } catch {
             progressText = "扫描中断：\(error.localizedDescription)"
-            nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+            nodes = await CloudLibrary.sortedListOffMain(collected, preferCN: CloudLibrary.preferCN)
             save()
             return added
         }
@@ -3092,7 +3142,7 @@ final class CloudLibrary {
         }
 
         // 先把新片铺上去：这一步做完，专区里就能看到、能点开播了
-        nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+        nodes = await CloudLibrary.sortedListOffMain(collected, preferCN: CloudLibrary.preferCN)
         save()
 
         // 第二步：补真实分辨率。只问那些还没探过的（h == 0），一次最多 80 部
@@ -3152,7 +3202,7 @@ final class CloudLibrary {
                     }
                     try? await Task.sleep(nanoseconds: 150_000_000)
                 }
-                nodes = CloudLibrary.sortedList(collected, preferCN: CloudLibrary.preferCN)
+                nodes = await CloudLibrary.sortedListOffMain(collected, preferCN: CloudLibrary.preferCN)
                 save()
             }
         }
@@ -3358,6 +3408,24 @@ final class CloudLibrary {
             + (cn > 0 ? " · 国产 \(cn)" : "")
             + (sub > 0 ? " · 中字 \(sub)" : "")
         return added
+    }
+
+    /// 4.479：汇总 + 去重 + 排序挪到后台线程。
+    ///
+    /// `sortedList` → `reconcile` → `mergeWestern` 要过整库两万多条（分组、词表比对、排序），
+    /// 在 `@MainActor` 的 `scanOneFolder` / `scan` 里同步调就是「切区 / 回前台卡两分钟」。
+    /// 现在整段 `Task.detached` 算完再回主线程赋值。
+    nonisolated static func sortedListOffMain(_ map: [String: Node],
+                                              preferCN: Bool) async -> [Node] {
+        await Task.detached(priority: .userInitiated) {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            NVStage.background("115汇总·去重排序 \(map.count) 条")
+            let out = sortedList(map, preferCN: preferCN)
+            NVStage.background("-")
+            let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+            if ms > 400 { NVTrace.note("cloud-sort-slow \(ms)ms · \(map.count) 条") }
+            return out
+        }.value
     }
 
     /// 收集到的节点按「中字优先」定主条目并排好序

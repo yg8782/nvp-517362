@@ -1005,12 +1005,31 @@ final class AppStore: ObservableObject {
             NVTrace.step("")
             return
         }
-        let borrowSnap = merged.filter { $0.tags.contains("欧美") }
-            .map { (title: $0.title, studio: $0.studio, date: $0.date) }
-        lastBorrowSnap = borrowSnap
-        XxxClub.shared.warmBorrow(borrowSnap)
-        // 4.465：欧美那几格的封面改走「严格借」，这条预热只算「厂牌 + 日期 + 片名全对上」的
-        XxxClub.shared.warmBorrowStrict(borrowSnap)
+        // 🚨 4.479：**这张借封面快照挪到后台去算 —— 以前它整段压在主线程上。**
+        //
+        // `$0.studio` 冷缓存时不是查表：要认厂牌、分词、再拿片名去官网总账里逐场比，
+        // 一条二三十毫秒。`filter { 欧美 }` 之后几千条全走一遍 = 几十秒到两分钟，
+        // 而这里正是 `applyMerged`（主线程）—— 打开 App 那一刻主线程就被按住，
+        // 手划不动，等它算完才能动。这跟「改了十几个版本还在卡」的形状完全一致：
+        // 每次启动 / 每次片单重建都要重来一遍（厂牌缓存没接回来之前尤其狠）。
+        //
+        // 现在：后台算快照，算完回主线程交给借封面预热（那里本来就有 16 秒静默期 + 切片）。
+        let borrowSource = merged
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snap = borrowSource.filter { $0.tags.contains("欧美") }
+                .map { (title: $0.title, studio: $0.studio, date: $0.date) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // 片单已经换过一轮了就别拿旧快照去预热
+                guard self.items.count == borrowSource.count,
+                      self.items.first?.id == borrowSource.first?.id,
+                      self.items.last?.id == borrowSource.last?.id else { return }
+                self.lastBorrowSnap = snap
+                XxxClub.shared.warmBorrow(snap)
+                // 4.465：欧美那几格的封面改走「严格借」，这条预热只算「厂牌 + 日期 + 片名全对上」的
+                XxxClub.shared.warmBorrowStrict(snap)
+            }
+        }
 
         if Self.inLaunchQuiet {
             queueHeavyAfterLaunch(merged, sameContent: sameContent)
@@ -1939,7 +1958,7 @@ final class AppStore: ObservableObject {
         // 用户截图里 EBOD-285 卡上印着「MELISSA STRATTON / 98T / Restored」，
         // 就是被这几条借来的。所以这一刀必须切在最前面：
         // 官图在本机就直接给，没有就交给占位卡，后面那些路一条都不许走。
-        if CoverStore.prefersVendorPoster(item) {
+        if CoverStore.prefersVendorPosterCached(item) {
             if let v = CoverStore.shared.officialCover(for: item) { return v }
             // 4.477：**镜像那张 800×538 官图排到包内小图前面**。
             //
@@ -2078,7 +2097,7 @@ final class AppStore: ObservableObject {
         // 日本带番号的那批：官方大图到手就用本机这张（600×900、没水印），
         // 站上那份 360×540 的缩略图 / 二手站拼图只在还没补到的时候顶一下。
         // 补到以后不用重装、不用手动刷新，CoverStore 一发变更这里就换过来。
-        if CoverStore.prefersVendorPoster(item),
+        if CoverStore.prefersVendorPosterCached(item),
            let vendor = CoverStore.shared.officialCover(for: item) {
             return vendor
         }
@@ -2104,7 +2123,7 @@ final class AppStore: ObservableObject {
         // 现在只给**认不出番号**的条目用：有番号的日本片，宁可显示整齐的占位卡，
         // 也不把一张带压制组水印的画面当封面（那种图还带着 "489155"、"St698bs Com@..." 这类字）。
         if item.coverPath.isEmpty,
-           (!CoverStore.prefersVendorPoster(item) || !item.fileName.isEmpty),
+           (!CoverStore.prefersVendorPosterCached(item) || !item.fileName.isEmpty),
            let f = CloudFrameCover.existing(item.id) {
             return f
         }
@@ -2743,9 +2762,14 @@ final class AppStore: ObservableObject {
         }
         stage.final = list.count
         lastListStages = stage
-        // 4.472：这一屏的封面地址已经有了，趁还在算列表这一拍把前几十张先拉起来
-        // （用户：打开专区封面就已经显示好，不用一张张等加载）。
-        prefetchFirstScreenCovers(list)
+        // 4.479：列表自己刚数完这一区，把顶栏那一格的数字就地对上（不整库重数）。
+        if section == .home { catCountCache[category.rawValue] = list.count }
+        // 4.472：这一屏的封面地址已经有了，前几十张先拉起来。
+        // 4.479：**挪到列表算完之后下一拍再干** —— 这段要在主线程上算 48~64 个封面地址，
+        // 堵在 `computeFiltered` 里就是「切区那一下多卡半秒」。画面先出来，封面名单随后补。
+        DispatchQueue.main.async { [weak self] in
+            self?.prefetchFirstScreenCovers(list)
+        }
         return list
     }
 
@@ -3668,35 +3692,17 @@ final class AppStore: ObservableObject {
         // 现场核过的「确实是 0」记一笔：不然一屏 25 个专区、每格都来重数一遍整库，
         // 25 × 两万四就是白烧掉几十毫秒。位表换版本时这张名单跟着清空。
         if zeroVerified.contains(category.rawValue) { return 0 }
-        // 一次遍历把所有专区都数出来，但**在后台数**。
+        // 一次遍历把所有专区都数出来，但**只在后台数**。
         fillCatCounts()
-        // 4.432：**等不到就先自己数一遍，别返回 0。**
+        // 🚨 4.479：**主线程不再整库数一遍。**
         //
-        // 后台那份是「整库 × 26 个区」一起数的，开机片单还在分批合并、位表还在变时
-        // 它会被反复作废重来，落地得晚。以前这里 `?? 0` 就把 0 交给界面：
-        // 用户看到标题上写着 0 部（LTXDA 合集那份报告就是），而位表里其实有 519 条。
-        // 现在 cache 没有就**当场按位表把这一区数一遍**：两万四千次字典查找 + 位与，
-        // 实测几毫秒，而且只读快照、不碰任何锁 —— 换掉一个显眼的错数字，值。
-        // 数完先写进 cache（后台那份算好会整份覆盖），界面下次取就直接命中。
-        let snap = VideoItem.maskSnapshot()
-        var n = 0
-        if category.isTagDirect {
-            // 4.466：**标签直判那几格（Jasna / LTX / MissAV / 云端无码…）主线程别逐条现算。**
-            //
-            // 12-19 自检压测：`分类条计数：648ms`（判定因此不通过，阈值 500ms）。
-            // 这条兜底路对每一格都整库走一遍 `inZone`，而 isTagDirect 那几格在表里
-            // 没这一行时会落到 `c.matches` —— 两万四条 × 七八格，就是六百多毫秒
-            // 一整段按在主线程上。它们的正式结果本来就在后台 `fillCatCounts` 里算；
-            // 这里只查位表（表里有这一位就认），没有就等后台那份落地。
-            for it in items where (snap[it.id] ?? 0) & category.bit != 0 { n += 1 }
-        } else {
-            for it in items where it.inZone(category, favorites: favorites, snapshot: snap) {
-                n += 1
-            }
-        }
-        catCountCache[category.rawValue] = n
-        if n == 0 { zeroVerified.insert(category.rawValue) }
-        return n
+        // 4.466 把 isTagDirect 这条路改成主线程整库扫位表 —— 可它每次 `maskGen` 一变
+        // 就整份清缓存（`syncMaskGeneration`），位表建完 / 补丁跑完 / 读盘回来都会变；
+        // 而 4.477 又把「当前分区条数」放进顶栏那一格里，**每次 body 重算都会问一次**。
+        // 两万五千条 × 每次重绘，在位表补位的窗口里就足以让主线程一直喘不上气。
+        // 现在只读缓存：没有就先显示 0，后台那份算完会自己刷新界面（fillCatCounts 收尾发通知）。
+        // 数字晚半秒出来可以接受，手划不动不行。
+        return catCountCache[category.rawValue] ?? 0
     }
 
     /// 后台统计每个专区有多少部。

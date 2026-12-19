@@ -2292,7 +2292,7 @@ struct VideoCard: View {
                 let hasOwn = CloudFrameCover.existing(item.id) != nil
                 let hasReal = hasOwn || CoverStore.shared.hasRealCover(item)
                 let ownLocal = (coverURL?.isFileURL ?? true)
-                if item.source == "115", !CoverStore.prefersVendorPoster(item),
+                if item.source == "115", !CoverStore.prefersVendorPosterCached(item),
                    !hasReal, ownLocal {
                     CloudFrameQueue.shared.request(item.id)
                 }
@@ -2357,7 +2357,7 @@ struct CardCover: View {
         // 日系带番号那批**不这么干** —— 站上那张是二手修复图（带 98T / Melissa 水印），
         // 宁可留占位卡，也不拿它把官网原图顶掉。这才是「官网原图」该有的样子。
         let sc = item.siteCover
-        if !CoverStore.prefersVendorPoster(item),
+        if !CoverStore.prefersVendorPosterCached(item),
            sc.lowercased().hasPrefix("http"), let u = URL(string: sc), !out.contains(u) { out.append(u) }
         return out
     }
@@ -2392,7 +2392,7 @@ struct CardCover: View {
                            if step < chain.count - 1 { step += 1; return }
                            // 全试完还没图：115 里那批直接拿这条视频自己的画面补一帧
                            // （后台截、存本地，之后断网也有图）
-                           if item.source == "115", !CoverStore.prefersVendorPoster(item) { CloudFrameQueue.shared.request(item.id) }
+                           if item.source == "115", !CoverStore.prefersVendorPosterCached(item) { CloudFrameQueue.shared.request(item.id) }
                            CoverStore.shared.claim(item)
                        },
                        maxPixel: maxPixel,
@@ -2415,13 +2415,13 @@ struct CardCover: View {
     private func pickVendor() {
         // 先查字典（便宜），有了才做番号判断；一千多张卡一起收信号时别每条都跑正则
         guard let u = CoverStore.shared.officialCover(for: item),
-              CoverStore.prefersVendorPoster(item) else { return }
+              CoverStore.prefersVendorPosterCached(item) else { return }
         if u != vendor { vendor = u }
     }
 
     /// 手上没有官图时，直接把官网那几条原址摆进取图链。
     private func seedVendor() {
-        guard CoverStore.prefersVendorPoster(item), primary == nil else { return }
+        guard CoverStore.prefersVendorPosterCached(item), primary == nil else { return }
         if vendorFallbacks.isEmpty {
             let v = CoverStore.shared.vendorOriginals(for: item)
             if !v.isEmpty { vendorFallbacks = v }
@@ -2441,7 +2441,7 @@ private struct WaitingCover: View {
         CoverImage(url: local, corner: 12, fallback: item.displayTitle,
                    vignette: false,
                    onPrimaryFail: {
-                       if item.source == "115", !CoverStore.prefersVendorPoster(item) { CloudFrameQueue.shared.request(item.id) }
+                       if item.source == "115", !CoverStore.prefersVendorPosterCached(item) { CloudFrameQueue.shared.request(item.id) }
                        CoverStore.shared.claim(item)
                    },
                    maxPixel: maxPixel,
@@ -2453,7 +2453,7 @@ private struct WaitingCover: View {
                 local = CoverStore.shared.cover(for: item)
                 // 这一格连"占位卡"都还没有（地址 nil）：115 的条目直接排一次自己的画面，
                 // 别等公开站那一圈问完才轮到它。
-                if item.source == "115", !CoverStore.prefersVendorPoster(item),
+                if item.source == "115", !CoverStore.prefersVendorPosterCached(item),
                    CloudFrameCover.existing(item.id) == nil,
                    !CoverStore.shared.hasRealCover(item) {
                     CloudFrameQueue.shared.request(item.id)

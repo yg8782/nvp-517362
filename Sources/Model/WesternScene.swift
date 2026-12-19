@@ -269,6 +269,12 @@ enum WesternScene {
         return "T|" + (info.tokens.prefix(2).joined(separator: " "))
     }
 
+    /// 便宜分组钥匙（O(n) 兜底用）：厂牌 + 发行日期 + 实词排序后前 4 个。
+    static func cheapKey(_ a: Info) -> String {
+        let words = a.words.sorted().prefix(4).joined(separator: "+")
+        return (a.date ?? "-") + "|" + a.brand + "|" + words
+    }
+
     /// 两条是不是同一部片的不同版本。
     /// - Parameters:
     ///   - a/b: 已经解析好的词表

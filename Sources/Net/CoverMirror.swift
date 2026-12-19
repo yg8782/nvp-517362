@@ -130,17 +130,70 @@ enum CoverMirror {
     /// 记的是「这一版镜像没有」，镜像补图后抬 `mirrorRev` 就整批作废重来。
     private static let missKey = "nv.cover.miss.dmm"
 
+    // 🚨 4.479：**内存里只留一份，别再每次现读 UserDefaults。**
+    //
+    // 以前 `missCodes` 是个计算属性：每问一次 `isKnownMiss`，都要
+    // `UserDefaults.stringArray` 把几千条字符串读出来、再 `Set(...)` 重新建一遍。
+    // 这个函数在**每张卡的封面地址**上被问两三次（`coverURL` → `computeCoverURLRaw`），
+    // 一屏 150 张卡就是几百次；卡片每次重绘 / 每次补图信号又重来一轮。
+    // 用户那台机器攒满 4000 条 miss 之后，光这一项就能把主线程按住一两分钟 ——
+    // 「打开卡、切区卡、手划不动」里有一大块是它。
+    // `markMiss` 也一样：每失败一张就把 4000 条重新编码写一次 UserDefaults。
+    //
+    // 现在：读一次进内存 Set，之后 O(1) 查表；写盘攒 2 秒一次、后台合并写。
+    private static let missLock = NSLock()
+    private static var missCache: Set<String>?
+    private static var missSaveAt: CFAbsoluteTime = 0
+    private static var _missRev = 0
+
+    private static func missSnapshot() -> Set<String> {
+        missLock.lock(); defer { missLock.unlock() }
+        if let c = missCache { return c }
+        let loaded = Set((UserDefaults.standard.stringArray(forKey: missKey) ?? [])
+            .map { $0.uppercased() })
+        missCache = loaded
+        return loaded
+    }
+
     static var missCodes: Set<String> {
-        get { Set(UserDefaults.standard.stringArray(forKey: missKey) ?? []) }
-        set { UserDefaults.standard.set(Array(newValue), forKey: missKey) }
+        get { missSnapshot() }
+        set {
+            missLock.lock()
+            missCache = newValue
+            missLock.unlock()
+            persistMissThrottled()
+        }
     }
 
     /// 名单变过就换一个号，让上层把「已算好的封面地址」重算一遍。
-    private(set) static var missRev = 0
+    static var missRev: Int {
+        missLock.lock(); defer { missLock.unlock() }
+        return _missRev
+    }
 
     static func isKnownMiss(_ code: String) -> Bool {
         guard !code.isEmpty else { return false }
-        return missCodes.contains(code.uppercased())
+        let up = code.uppercased()
+        missLock.lock()
+        if missCache == nil {
+            missCache = Set((UserDefaults.standard.stringArray(forKey: missKey) ?? [])
+                .map { $0.uppercased() })
+        }
+        let hit = missCache?.contains(up) ?? false
+        missLock.unlock()
+        return hit
+    }
+
+    private static func persistMissThrottled() {
+        let now = CFAbsoluteTimeGetCurrent()
+        missLock.lock()
+        if now - missSaveAt < 2.0 { missLock.unlock(); return }
+        missSaveAt = now
+        let snap = missCache ?? []
+        missLock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            UserDefaults.standard.set(Array(snap), forKey: missKey)
+        }
     }
 
     /// 一张镜像图取回来是空的 / 不是图 —— 记下来，别再拿它当封面。
@@ -148,13 +201,28 @@ enum CoverMirror {
         guard url.absoluteString.hasPrefix(dmmBase) else { return }
         let name = url.lastPathComponent.replacingOccurrences(of: ".jpg", with: "").uppercased()
         guard name.count >= 4 else { return }
-        var s = missCodes
-        guard !s.contains(name) else { return }
-        s.insert(name)
+        let now = CFAbsoluteTimeGetCurrent()
+        var saveSnap: Set<String>?
+        missLock.lock()
+        if missCache == nil {
+            missCache = Set((UserDefaults.standard.stringArray(forKey: missKey) ?? [])
+                .map { $0.uppercased() })
+        }
+        if missCache!.contains(name) { missLock.unlock(); return }
+        missCache!.insert(name)
         // 名单只留最近一批，别无限长
-        if s.count > 4000 { s = Set(Array(s.suffix(3000))) }
-        missCodes = s
-        missRev &+= 1
+        if missCache!.count > 4000 { missCache = Set(Array(missCache!).suffix(3000)) }
+        _missRev &+= 1
+        if now - missSaveAt >= 2.0 {
+            missSaveAt = now
+            saveSnap = missCache
+        }
+        missLock.unlock()
+        if let snap = saveSnap {
+            DispatchQueue.global(qos: .utility).async {
+                UserDefaults.standard.set(Array(snap), forKey: missKey)
+            }
+        }
     }
 
     /// 「官方包装图」那一批自己的缓存版本（跟上面分开，各换各的）。

@@ -192,6 +192,21 @@ final class CoverStore: ObservableObject {
     private var shapeCache: [String: CGFloat] = [:]
     /// 已经因为「比例不对」重抓过一遍的，别反复删
     private var reshapeDone: Set<String> = []
+    /// 4.479：每个封面文件的修改时间。
+    ///
+    /// `cover(for:)` 每次都会对目标竖框的图做一次 `attributesOfItem` 判老图；
+    /// 而每补好一张图 `$rev` 就涨一次，一屏 150 张卡各收一次信号、各跑一遍 ——
+    /// 就是几百次同步磁盘 stat。文件本身不会在进程里改，记一次就够。
+    private var mtimeCache: [String: Date] = [:]
+
+    private func mtime(of name: String) -> Date {
+        if let hit = mtimeCache[name] { return hit }
+        let u = dir.appendingPathComponent(name)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: u.path)
+        let d = (attrs?[.modificationDate] as? Date) ?? .distantPast
+        mtimeCache[name] = d
+        return d
+    }
 
     private func shapeRatio(of name: String) -> CGFloat? {
         if let r = shapeCache[name] { return r }
@@ -207,6 +222,7 @@ final class CoverStore: ObservableObject {
         try? FileManager.default.removeItem(at: u)
         ready.remove(name)
         shapeCache.removeValue(forKey: name)
+        mtimeCache.removeValue(forKey: name)
         hits.removeValue(forKey: key)
         soft.removeValue(forKey: key)
         ImageStore.shared.forget(u)
@@ -233,7 +249,7 @@ final class CoverStore: ObservableObject {
         // 日系带番号这批：手上这张不是官网原图就**不算封面**。
         // 老版本在这条路上存过一批站上的二手修复图（98T / Melissa 那种），
         // 不在这里拦住的话，界面照样会把它们摆出来 —— 光拦截取图没用。
-        if CoverStore.prefersVendorPoster(item), CoverStore.officialOnly,
+        if CoverStore.prefersVendorPosterCached(item), CoverStore.officialOnly,
            !vendorOfficial.contains(key) {
             // 这里只拒绝，不排队：这个方法在卡片渲染路径上被高频调用，
             // 在这儿 claim 等于每帧往队列里插一次。排队交给卡片的 onAppear。
@@ -263,10 +279,7 @@ final class CoverStore: ObservableObject {
             // 只动竖框区（日本那几格）；欧美区一直是 2:3 贴合的，不用重刷。
             // 判据用文件修改时间，所以只会重刷一遍，不会来回折腾。
             if target < 1 {
-                let u = dir.appendingPathComponent(name)
-                let attrs = try? FileManager.default.attributesOfItem(atPath: u.path)
-                let mtime = attrs?[.modificationDate] as? Date ?? .distantPast
-                if mtime < CoverStore.posterCutoff {
+                if mtime(of: name) < CoverStore.posterCutoff {
                     forget(name, key: key)
                     claim(item, force: true)
                     return nil
@@ -332,7 +345,7 @@ final class CoverStore: ObservableObject {
                             code: item.code.trimmingCharacters(in: .whitespacesAndNewlines),
                             title: item.displayTitle),
                         pickcode: pc,
-                        vendorFirst: CoverStore.prefersVendorPoster(item),
+                        vendorFirst: CoverStore.prefersVendorPosterCached(item),
                         aspect: CoverStore.targetAspect(for: item)), at: 0)
         pump()
     }
@@ -519,7 +532,7 @@ final class CoverStore: ObservableObject {
     /// 直接跳过不读盘），一天一次。
     private func purgeWhitePosters(_ list: [VideoItem]) {
         var n = 0
-        for it in list where CoverStore.prefersVendorPoster(it) {
+        for it in list where CoverStore.prefersVendorPosterCached(it) {
             let k = CoverStore.key(code: it.code, title: it.displayTitle)
             guard !k.isEmpty, let name = hits[k] else { continue }
             let u = dir.appendingPathComponent(name)
@@ -641,7 +654,7 @@ final class CoverStore: ObservableObject {
         let readySnap = ready
         let doneSnap = repairDone
         let queuedSnap = Set(repairQueue)
-        let scanned = list.filter { CoverStore.prefersVendorPoster($0) }
+        let scanned = list.filter { CoverStore.prefersVendorPosterCached($0) }
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             var need: [String] = []
@@ -1056,7 +1069,7 @@ final class CoverStore: ObservableObject {
     /// 镜像里万一没这张（新片还没搬过去），第一步挂了要能接着往下走，
     /// 不然就停在空白那张上了 —— 用户看到的就是「新片没封面」。
     func vendorOriginals(for item: VideoItem) -> [URL] {
-        guard CoverStore.prefersVendorPoster(item) else { return [] }
+        guard CoverStore.prefersVendorPosterCached(item) else { return [] }
         let raw = item.code.isEmpty ? (CoverNet.strictCode(item.displayTitle) ?? "") : item.code
         let code = CoverNet.normalizeCode(raw)
         guard !code.isEmpty else { return [] }
@@ -1199,7 +1212,7 @@ final class CoverStore: ObservableObject {
         //
         // 换法：不删旧图（删了就是满屏空白），而是把这一批的 key 记进一个**可续跑的队列**，
         // 一张张重取、同名覆盖。中途退出/被杀，下次启动接着换，不会停在半路。
-        let targets = list.filter { CoverStore.prefersVendorPoster($0) }
+        let targets = list.filter { CoverStore.prefersVendorPosterCached($0) }
         guard !targets.isEmpty else { return }
         UserDefaults.standard.set(CoverStore.vendorGen, forKey: vendorGenKey)
 

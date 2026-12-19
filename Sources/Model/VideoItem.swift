@@ -1618,10 +1618,17 @@ struct VideoItem: Identifiable, Hashable {
     ///
     /// 代价是首次建表慢几秒；换来的是「滑的时候不顿」。
     private static func warmGap() -> TimeInterval {
-        if HeavyGuard.aborted { return 0.2 }
-        var gap: TimeInterval = 0.045
-        if CoverDemandGate.shared.bursting { gap = 0.12 }
-        if NVStallWatcher.shared.recentStall(within: 4) { gap = max(gap, 0.15) }
+        if HeavyGuard.aborted { return 0.05 }
+        // 4.479：**45ms 的让路改成 3ms。**
+        //
+        // 4.477 把分块改成「按时间」之后，一块只跑 24ms、后面接 45ms 睡眠；
+        // 而冷缓存下一条 cheapMask 就可能吃掉二三十毫秒 —— 等于**一条一睡 45ms**。
+        // 模拟器 1432 条建一次表要 123 秒（4.478 自检报告），真机两万多条就是几十分钟的
+        // 满负荷 + 主线程被饿死。这里改成：让路只给 3~10ms（滚动 / 卡顿时再加），
+        // 分块预算 10ms —— 后台 CPU 占比不变，但整轮时间缩回几秒到十几秒。
+        var gap: TimeInterval = 0.003
+        if CoverDemandGate.shared.bursting { gap = 0.012 }
+        if NVStallWatcher.shared.recentStall(within: 4) { gap = max(gap, 0.02) }
         return gap
     }
 
@@ -1837,9 +1844,16 @@ struct VideoItem: Identifiable, Hashable {
             // 便宜的条目一块能过几十条，贵的条目一块就一条，
             // 不管哪一段踩到慢的，最多 24ms 就让一次路。
             let chunkCap = 160
-            let chunkBudget: Double = 0.024
+            let chunkBudget: Double = 0.010
+            // 4.479：**只遍历「缺口」那批，已经有的不再一条条陪着走一遍。**
+            //
+            // 4.477 的循环仍然扫整个 list：即使 `already` 里已经有了（盘上那份全覆盖时
+            // 几乎全是），每块也照样 `_ = it.facts` + 睡一觉 —— 两万多条空转几分钟。
+            // 现在把缺口单独列出来，缺口是 0 的话上面小缺口通道已经直接收尾了。
+            let todo = already.isEmpty ? list : list.filter { !already.contains($0.id) }
             var i = 0
             var lastSaveAt = CFAbsoluteTimeGetCurrent()
+            var lastBlockLogAt = CFAbsoluteTimeGetCurrent()
             // 4.418：这一轮有没有被「新的片单重建」顶掉。
             //
             // 顶掉这件事本身没错，错的是**顶掉的时机**：自检和真机上都出现过
@@ -1850,7 +1864,7 @@ struct VideoItem: Identifiable, Hashable {
             //   · 阶段二（厂牌）在 return 之后根本没被调用 → 「阶段一结束后没人接着跑」
             // 现在把「跑完全部条目」和「这一轮还算不算数」分开：跑完了就照常收尾。
             var superseded = false
-            while i < list.count {
+            while i < todo.count {
                 // 4.372/422：这一段**不再看 HeavyGuard.aborted**。
                 //
                 // 以前闸一拉就直接 return，等于「系统觉得你卡，就把正在解卡的那件事停掉」：
@@ -1863,16 +1877,13 @@ struct VideoItem: Identifiable, Hashable {
                 var part: [String: UInt64] = [:]
                 part.reserveCapacity(chunkCap)
                 var doneInBlock = 0
-                while i < list.count, doneInBlock < chunkCap {
-                    let it = list[i]
+                while i < todo.count, doneInBlock < chunkCap {
+                    let it = todo[i]
                     // facts 还是要备（去重、封面、筛选用得到，而且它比「十四个区判定」便宜得多）
                     _ = it.facts
-                    // 上一轮（或者刚才那一轮被顶掉之前）已经把位图算过的，不必再算一遍。
-                    if already.isEmpty || !already.contains(it.id) {
-                        // 4.452：判定抽成 `cheapMask` —— 跟上面那条「小缺口快通道」用同一套，
-                        // 免得以后改单边（4.427 漏改过一次，整库建表永远跑不完）。
-                        part[it.id] = Self.cheapMask(it)
-                    }
+                    // 4.452：判定抽成 `cheapMask` —— 跟上面那条「小缺口快通道」用同一套，
+                    // 免得以后改单边（4.427 漏改过一次，整库建表永远跑不完）。
+                    part[it.id] = Self.cheapMask(it)
                     i += 1
                     doneInBlock += 1
                     // 这一块已经烧过预算就收手，让主线程先过去。
@@ -1895,7 +1906,7 @@ struct VideoItem: Identifiable, Hashable {
                 // 的第 4 倍，报告里就成了「中途存 0 次」；存不下来，下一次开机必然从零重来。
                 // 4.477：块的长短不再按条数算，存盘改成**按时间**（满 1.5 秒存一次），
                 // 否则一趟要写几十次盘，I/O 又把主线程拽住。
-                if CFAbsoluteTimeGetCurrent() - lastSaveAt >= 1.5 {
+                if CFAbsoluteTimeGetCurrent() - lastSaveAt >= 4.0 {
                     lastSaveAt = CFAbsoluteTimeGetCurrent()
                     // 4.416：这一轮没算「欧美TVB」那一位，落盘时一律记成「总账没就绪」，
                     // 否则下次开机读回来会被当成齐的，那一区永远空着。
@@ -1903,11 +1914,18 @@ struct VideoItem: Identifiable, Hashable {
                 }
                 // 后台跑到哪了：卡顿探针醒来时报告里能写出「此时后台：预热·位图表 12000/24745」
                 NVStage.background("预热·位图表 \(i)/\(list.count)")
-                // 4.429：每块记一行 —— 「一块多久 × 几块 = 第一次开机要等多久」，
-                // 这个账以后在报告里直接能算，不用再猜是哪一段慢。
-                NVTrace.mark("warm-block", "\(i)/\(list.count) · 本块 \(Int(((CFAbsoluteTimeGetCurrent() - blockAt) * 1000).rounded()))ms"
-                             + " · 内存里已 \(Self.maskSnapshot().count) 行")
-                if i < list.count {
+                // 4.479：**每块不再写一行落盘日志。**
+                //
+                // 拉闸之后一块只有 10ms 左右，而 `NVTrace.mark` 是带 fsync 的写盘：
+                // 每块写一次 = 一秒一百次 fsync，存储和主线程的日志读写一起堵死。
+                // 而且这里还每块 `maskSnapshot()` 拷一遍两万五千行的字典来数行数。
+                // 现在一秒记一行，行数直接用 i。
+                if CFAbsoluteTimeGetCurrent() - lastBlockLogAt >= 1.0 {
+                    lastBlockLogAt = CFAbsoluteTimeGetCurrent()
+                    NVTrace.mark("warm-block", "\(i)/\(todo.count) · 本块 \(Int(((CFAbsoluteTimeGetCurrent() - blockAt) * 1000).rounded()))ms"
+                                 + " · 已建 \(Self.maskGeneration) 版")
+                }
+                if i < todo.count {
                     let gap = Self.warmGap()
                     Thread.sleep(forTimeInterval: gap)
                     if gap > 0.045 {
@@ -1918,7 +1936,7 @@ struct VideoItem: Identifiable, Hashable {
                 }
             }
             // 4.418：全部条目都算过了，就按「表是全的」收尾 —— 见循环上方 `superseded` 那段。
-            let finishedAll = i >= list.count
+            let finishedAll = i >= todo.count
             if superseded, !finishedAll {
                 // 4.419：这一轮被新片单顶掉、表还没建全，该由新的那一轮接手。
                 // 但片单连着重建几轮时（扫盘分几次并进来），每一轮都被下一轮顶掉，
@@ -2287,6 +2305,27 @@ struct VideoItem: Identifiable, Hashable {
     /// 没有番号、没有假名、也没有片名。
     /// 只认营销词里最硬的那几个（不会出现在正经片名 / 译名里的），避免误伤。
     var looksLikeAd: Bool {
+        Self.adLock.lock()
+        if let hit = Self.adCache[id] {
+            Self.adLock.unlock()
+            return hit
+        }
+        Self.adLock.unlock()
+        let v = computeLooksLikeAd()
+        Self.adLock.lock()
+        if Self.adCache.count > 80_000 { Self.adCache.removeAll(keepingCapacity: true) }
+        Self.adCache[id] = v
+        Self.adLock.unlock()
+        return v
+    }
+
+    private static var adCache: [String: Bool] = [:]
+    private static let adLock = NSLock()
+
+    /// 4.479：广告闸以前每条每区现算（`title + fileName` 拼一遍、40 个关键词逐条 contains、
+    /// 8 个域名逐条扫），而建位图表 / 切区时一条要问七八次 —— 两万五千条就是十几万次。
+    /// 结果只跟片名、文件名有关，记住就行。
+    private func computeLooksLikeAd() -> Bool {
         let hay = (title + " " + fileName).lowercased()
         guard !hay.isEmpty else { return false }
         let keys = ["免费观看", "免费看片", "在线看片", "看片神器", "下载app", "app下载",
