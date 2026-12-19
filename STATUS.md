@@ -1,3 +1,48 @@
+## 4.479.0 / 545（2026-12-19）— 打开 / 切区卡两分钟、手划不动：把主线程上的几处「整库现算」和平方级去重端掉
+
+**用户口径**：新版打开就卡住 2 分钟，切换分区也卡 2 分钟，手划不动，2 分钟后才能划动；改了十几个版本一直有。
+
+**查到的真因（四处，全在主线程 / 阻塞路径上）**
+1. `AppStore.applyMerged`（主线程）里 `merged.filter { 欧美 }.map { $0.studio }`：
+   `studio` 冷缓存下要拿片名去官网总账（3926 场）里逐场比，一条二三十毫秒；几千条压在主线程
+   = 几十秒到两分钟。**每次片单重建都会走一遍** —— 打开 App、切目录镜像区补扫完 `reload()`。
+2. `CloudLibrary.mergeWestern`（`sortedList → reconcile`，扫盘 / 进区补扫时在 `@MainActor` 上同步跑）：
+   同 AppStore 4.457 修过的那个平方级簇比较，但**这份一直没加 `westernClusterCap`**，
+   一个桶几千条 → 几百万次 `WesternScene.same()`（每次建两个 Set），主线程直接卡住 1~2 分钟。
+3. `CoverMirror.missCodes` 每次 `isKnownMiss` 都从 `UserDefaults` 读 4000 条字符串重建 `Set`，
+   每张卡的封面地址要问 2~3 次；`markMiss` 每失败一张又把 4000 条整份写回 UserDefaults。
+   卡片每收一次补图信号就重来一轮 —— 一屏 150 张卡反复几百次。
+4. `VideoItem` 预热按时间分块（4.477）一块 24ms 后睡 45ms，而冷缓存下一条 `cheapMask` 就可能
+   二三十毫秒 → 等于「一条一睡 45ms」，1432 条模拟器建表 123 秒、两万多条几十分钟满负荷；
+   且循环每块 `NVTrace.mark`（fsync）一次 + `maskSnapshot()` 拷 25k 字典一次。
+5. 附带：`AppStore.count(for:)` 在 4.466 改成主线程整库扫位表，4.477 又把「当前分区条数」放进
+   顶栏那一格 → 每次 body 重算都扫两万五千条；`CoverStore.cover(for:)` 每次 rev 信号对每张卡
+   做一次 `attributesOfItem`；`prefersVendorPoster` 在渲染路径上无缓存重算；
+   `applyMerged` 里 `applyMerged` 之外还有 `Task.yield()` 当让路（不让 RunLoop 转）。
+
+**改的**
+- `AppStore.applyMerged`：借封面快照（含 `.studio`）整段挪后台，算完回主线程交给预热。
+- `CloudLibrary.mergeWestern`：桶 > 240 条改 O(n) 便宜分组（`WesternScene.cheapKey`）；
+  `sortedList` 包 `sortedListOffMain`（`Task.detached`）+ `cloud-sort-slow` 留痕。
+- `CloudLibrary` 扫盘两处主线程循环：`Task.yield()` → 每 6ms 真睡 2ms。
+- `CoverMirror`：miss 名单内存 Set + O(1) 查；落盘 2 秒节流、后台写；`missRev` 加锁。
+- `VideoItem` 预热：让路 45ms → 3ms（滚动/卡顿最多 12~20ms）、块预算 10ms、只遍历缺口、
+  `warm-block` 日志一秒一行、存盘 4 秒一次；`looksLikeAd` 加缓存。
+- `AppStore.count(for:)` 只读缓存（后台 `fillCatCounts` 补），`computeFiltered` 把本区条数就地写回；
+  首屏封面预取挪到列表算完的下一拍。
+- `CoverStore`：封面文件 mtime 缓存；渲染路径统一用 `prefersVendorPosterCached`。
+
+**验证（4.479.0 / 545）**
+- 静态检查：133 文件 · 0 问题
+- 云端 nvp-517362：Build 50458910166 **success** · Sim Check 50458910184 **success**
+- 模拟器自检：判定「通过（主线程最长一次卡顿 0ms < 500ms）」；位图表 1432/1432
+- 包内核对：4.479.0 / 545 · minOS 16.0 · 二进制含 `cloud-sort-slow`
+- 产物：`output/NightVault_4.479.0_545.ipa`（492,023,207 B）
+
+**没验的 / 待真机**
+- 真机打开 / 切区的实际手感（模拟器样本 1432 条、7GB；真机 25k 条、3GB）。
+- 下一份真机自检报告看「等预热」「主线程卡顿」与 `cloud-sort-slow` 是否出现。
+
 ## 4.478.0 / 544（2026-12-19）— MissAV 无码破解区整片黑卡：把一直没被走到的「条目自带官方原图」接上
 
 **用户口径**：MissAV 无码破解区封面还是全黑（截图 v4.476.0 · 542）。
