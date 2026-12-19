@@ -1865,7 +1865,28 @@ final class AppStore: ObservableObject {
     /// 让它接在镜像后面，黑卡当场就有图。
     private static func ownOfficialSiteCover(_ item: VideoItem, thumb: Bool) -> URL? {
         let p = item.coverPath
-        guard p.hasPrefix("/msv/") || p.hasPrefix("/jdb/") || p.hasPrefix("/jdbm/") else {
+        // 🚨 4.478：`/msv/` 这条目录在图床上**已经不在了**。
+        //
+        // 4.477 那版直接拼 `coverHost + /msv/c/<番号>.jpg`，以为「实测 200 image/jpeg」。
+        // 4.478 实测（两台图床都试了）：`/msv/c/DLDSS-584.jpg` 回的是
+        // **200 text/html、750 字节的一段首页**，不是图 —— 那台是单页站，
+        // 找不到的路径一律回首页，`curl -w %{http_code}` 看着是 200，其实一张灰都没有。
+        // 卡片拿到这条地址就是一次必然失败，然后落黑底占位。
+        //
+        // 现在 `/msv/` 不再拼图床，改成「从文件名里把番号抠出来，走按番号那套镜像」
+        // （`/dmm/<番号>.jpg` 实测 200 image/jpeg，同一张 800×538 原图）；
+        // 镜像也没有这个番号就退回 fourhoi 那张同规格的官方原图。
+        if p.hasPrefix("/msv/") {
+            let file = (p as NSString).lastPathComponent
+            let code = file.replacingOccurrences(of: ".jpg", with: "")
+            guard code.count >= 4 else { return nil }
+            if !CoverMirror.isKnownMiss(code), let u = CoverMirror.byCodeURLs(code).first {
+                return u
+            }
+            let slug = code.lowercased()
+            return URL(string: "https://fourhoi.com/\(slug)/cover-n.jpg")
+        }
+        guard p.hasPrefix("/jdb/") || p.hasPrefix("/jdbm/") else {
             return nil
         }
         guard let hosted = URL(string: coverHost + p) else { return nil }
@@ -1976,20 +1997,27 @@ final class AppStore: ObservableObject {
             // 现在两条兜底都补上：先按番号去自家图床的 `/msv/c/<番号>.jpg` 取一张，
             // 没有再拿条目自带的那张 fourhoi 原图（两张都是这套 800×538 官方规格）。
             if item.source == "missav" || item.tags.contains("MissAV") {
-                let mcode = CoverStore.mirrorCode(for: item)
-                // 4.477：**连字符不能丢**。图床上那批是按 `DLDSS-584.jpg` 这种写法存的
-                // （实测 /msv/c/DLDSS-584.jpg 200 image/jpeg），以前这里把连字符滤掉、
-                // 拼成 `DLDSS584.jpg`，取回来全是首页 HTML —— 于是「MissAV 那一区封面
-                // 不少还是黑的」。现在按原写法先试，再退一步试连写的那种。
-                let keepHyphen = mcode.uppercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
-                let plain = keepHyphen.replacingOccurrences(of: "-", with: "")
-                for name in [keepHyphen, plain] where !name.isEmpty {
-                    if let u = URL(string: Self.coverHost + "/msv/c/" + name + ".jpg") {
-                        return Self.withCoverRev(thumb ? Self.thumbed(u) : u)
-                    }
-                }
+                // 🚨 4.478：**别再拼 `/msv/c/<番号>.jpg` 了 —— 那条路是死的。**
+                //
+                // 4.476/4.477 两版都把它排在最前面：镜像里没这个番号时先拼一张
+                // 自家图床的 `/msv/c/…`，可那台图床的 `/msv` 目录早就没了，
+                // 任何路径都回 200 的一段首页 HTML（750 字节）—— 于是这一区
+                // 「封面地址算得出来、图永远出不来」，卡片整片黑底，正是用户截图里那个。
+                // 更坏的是它一 return，下面那张**条目自带的真图**就再也走不到了。
+                //
+                // 现在顺序反过来：镜像按番号命中（上面那句 byCodeURLs）就用镜像；
+                // 没命中就直接交条目自己记的 fourhoi `cover-n.jpg`（同一套 800×538
+                // 官方原图，实测 fns-050 / dldss-584 都是 200 image/jpeg），
+                // 一个死地址都不拼。
                 let cp = item.coverPath.trimmingCharacters(in: .whitespacesAndNewlines)
                 if cp.lowercased().hasPrefix("http"), let u = URL(string: cp) { return u }
+                // 老条目 coverPath 还是站上那套 `/msv/…`，没有外链可交：
+                // 按番号反拼 fourhoi 的地址（slug 就是番号小写）再试一把。
+                let mcode = CoverStore.mirrorCode(for: item)
+                let slug = mcode.lowercased()
+                if slug.count >= 4, let u = URL(string: "https://fourhoi.com/\(slug)/cover-n.jpg") {
+                    return u
+                }
             }
             // 4.403：官方口径管「站上那批片」，不管用户自己 115 里的文件。
             // 网盘条目（fileName 非空）官图、镜像都没有时，允许往下走它自己那几条路：
