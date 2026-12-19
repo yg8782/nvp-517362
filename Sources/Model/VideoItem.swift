@@ -2259,6 +2259,33 @@ struct VideoItem: Identifiable, Hashable {
     private static var westernTitleCache: [String: Bool] = [:]
     private static let westernTitleLock = NSLock()
 
+    // MARK: - 广告 / 占位片闸（4.476）
+
+    /// 片名一看就是推广/广告（不是片子）的条目。
+    ///
+    /// 用户截图：MissAV 区里混着几张卡「封面与片子并非日本片而是广告」。
+    /// 那批不是站上的片，是源站列表里夹的推广帖 / 下载器广告：标题就是一句营销话，
+    /// 没有番号、没有假名、也没有片名。
+    /// 只认营销词里最硬的那几个（不会出现在正经片名 / 译名里的），避免误伤。
+    var looksLikeAd: Bool {
+        let hay = (title + " " + fileName).lowercased()
+        guard !hay.isEmpty else { return false }
+        let keys = ["免费观看", "免费看片", "在线看片", "看片神器", "下载app", "app下载",
+                    "客户端下载", "注册送", "注册即送", "首充", "充值送", "客服qq",
+                    "加微信", "加qq", "官方群", "qq群", "电报群", "永久地址", "最新地址",
+                    "永久域名", "发布页", "防走失", "请牢记", "请收藏本站", "广告位",
+                    "博彩", "娱乐城", "真人荷官", "棋牌", "彩票", "投注平台",
+                    "成人导航", "色情导航", "美女直播", "直播app", "偷拍自拍",
+                    "国产自拍", "下载地址", "点击下载", "立即下载", "注册即看"]
+        for k in keys where hay.contains(k) { return true }
+        // 标题本身就是一个网址 / 域名（推广帖最常见的样子）
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if t.hasPrefix("http://") || t.hasPrefix("https://") || t.hasPrefix("www.") { return true }
+        for dom in [".com", ".net", ".cc", ".xyz", ".top", ".vip", ".club", ".la"]
+        where t.count <= 42 && t.contains(dom) && !t.contains(" ") { return true }
+        return false
+    }
+
     // MARK: - 日本有码原档闸（4.468）
 
     /// 这一条是不是「日本有码原档」——躺在无码目录里、片子其实没破码的那种。
@@ -3335,7 +3362,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // `isCensoredJpOriginal`）：目录是原档类、名字和子目录里又没有破解标记的，
             // 一律不进无码区。设置里可以打开「有码原档也显示」排查用。
             return item.tags.contains("115·Lada") && !item.titleSaysWestern
-                && !item.hiddenFromUncensoredZones
+                && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .lada:
             return (item.tags.contains("Lada") || item.playPath.contains("/lada"))
                 && !item.titleSaysCensoredJp && !item.hiddenFromUncensoredZones
@@ -3344,7 +3371,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 4.472：这一区按番号命名（`DLDSS-504`），不能用「没破解标就算原档」那条
             // （会把整区清空）；只挡明写 restored 的。
             return item.tags.contains("115·LTX") && !item.titleSaysWestern
-                && !item.hiddenFromUncensoredZones
+                && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .lada4k:
             return item.tags.contains("Lada4K") && !item.titleSaysCensoredJp
                 && !item.hiddenFromUncensoredZones
@@ -3361,22 +3388,23 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             guard item.source == "missav" || item.tags.contains("MissAV") else { return false }
             // 4.465：判据换成带缓存的那一个（`titleSaysWestern`），
             // 真文件名也一起看 —— 站上 title 是加工过的，判不准的常常是真名露了馅。
-            return !item.titleSaysWestern && !item.hiddenFromUncensoredZones
+            return !item.titleSaysWestern && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .wumaweb:
             // 全网无码专区：javmix モザイク除去 / javtiful Uncensored 这些公开专区抓来的
             return (item.source == "wumaweb" || item.tags.contains("全网无码"))
-                && !item.hiddenFromUncensoredZones
+                && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .cloudLada:
             return item.tags.contains("115·Lada") && !item.titleSaysWestern
-                && !item.hiddenFromUncensoredZones
+                && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .cloudLtx:
             return item.tags.contains("115·LTX") && !item.titleSaysWestern
-                && !item.hiddenFromUncensoredZones
+                && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .cloud4k:
             return item.tags.contains("115·4K无码") && !item.titleSaysWestern
-                && !item.hiddenFromUncensoredZones
+                && !item.hiddenFromUncensoredZones && !item.looksLikeAd
         case .cloudOther:
             return item.tags.contains("115·无码破解") && !item.hiddenFromUncensoredZones
+                && !item.looksLikeAd
         case .domestic:
             return item.tags.contains("国产")
         case .cloud115:
@@ -3396,6 +3424,7 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             // 4.465：合集里那批欧美片也别再串进来（它们有「欧美大厂 / 欧美TVB」那一格）。
             guard item.tags.contains(VideoItem.packTag) else { return false }
             if item.titleSaysWestern { return false }
+            if item.looksLikeAd { return false }
             // 4.472：合集里明写 restored 的有码原档别再混进来（这一区很多片名就是番号，
             // 只认 restored，不按「没破解标」一刀切）。
             if item.hiddenFromUncensoredZones { return false }

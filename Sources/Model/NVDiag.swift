@@ -189,7 +189,8 @@ enum NVLayoutProbe {
         case .jasna, .ltx, .ltxLadaPack, .missav,
              .cloudLada, .cloudLtx, .cloud4k, .cloudOther:
             return CoverStore.officialWideAspect            // 800×538（4.388 起不裁右半）
-        case .eutvb, .eutvbPack, .western, .eu4k, .kakaSub:
+        case .eutvb, .eutvbPack, .western, .eu4k, .kakaSub,
+             .melissa, .jessi:
             return VGScene.portraitAspect                   // 640×724
         case .cloud115:
             // 4.372/422：115 库原来落进 default 的 2:3。实测这一格缓存里的图

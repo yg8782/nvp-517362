@@ -57,13 +57,21 @@ final class BootGate {
     /// 现在只要上一轮没正常收尾（崩溃 / 被看门狗收掉 / 被杀都算），
     /// 这一轮直接安全模式：先保证 App 进得来，能进设置导日志。
     private let cleanKey = "nv.boot.cleaned.v1"
+    /// 4.476：本轮界面起来之后活了多久（每 5 秒记一次）——判「是不是启动路上崩的」
+    private var aliveTimer: Timer?
+    private var aliveAt: Date?
     /// 4.339/389：上一次「强制安全首屏」是哪个构建号
     private let forcedKey = "nv.boot.forcedBuild.v1"
 
     private init() {
         let d = UserDefaults.standard
         let attempts = d.integer(forKey: attemptKey)
-        let cleaned = d.bool(forKey: cleanKey)
+        // 4.476：上一轮界面起来之后活了 15 秒以上，也算「好好跑过」——
+        // 只在启动路上崩才算启动事故；跑起来之后被系统收掉 / 用户上划关掉，
+        // 下一步不该一进来就撞「安全启动」那堵墙（用户 4.467 那版就撞过一次）。
+        let lived = d.integer(forKey: "nv.boot.aliveSec.v1")
+        d.set(0, forKey: "nv.boot.aliveSec.v1")
+        let cleaned = d.bool(forKey: cleanKey) || lived >= 15
         var sm = (attempts >= 1 && !cleaned)
 
         // 4.369/419：**新构建号第一次打开，不再强制停在安全首屏。**
@@ -152,6 +160,18 @@ final class BootGate {
         let gap = releasedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
         lock.unlock()
         NVTrace.mark("boot-ui-up", "真界面挂上 · 起来 \(spent)ms · 首帧后 \(gap)ms")
+        // 4.476：开始记「这轮活了多久」，下一次启动用得上（见 init 里的 15 秒判据）
+        aliveAt = Date()
+        if aliveTimer == nil {
+            DispatchQueue.main.async { [weak self] in
+                guard self?.aliveTimer == nil else { return }
+                self?.aliveTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                    guard let self, let at = self.aliveAt else { return }
+                    UserDefaults.standard.set(Int(Date().timeIntervalSince(at)),
+                                              forKey: "nv.boot.aliveSec.v1")
+                }
+            }
+        }
         // 4.376/426：首帧到真界面这段空窗超过 2 秒就得点名。
         // 425 是 13450ms 全落在这段里 —— 主屏那棵树上几个单例（片墙 / 磁力库）
         // 在属性初始化里就建，全在主线程；总秒数看不出是谁，这里把「当时在上一步」写下来。

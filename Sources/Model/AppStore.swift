@@ -1960,6 +1960,22 @@ final class AppStore: ObservableObject {
             // `/msv/` `/jdb/` `/jdbm/` 这三个「按番号/条目 id 存好的官方图」目录，
             // 认的是条目自己的那一条记录，不会贴错片。
             if let own = Self.ownOfficialSiteCover(item, thumb: thumb) { return own }
+            // 4.476：MissAV 这一区还有一批条目（MissAV 站上现抓进片单的）封面写的是
+            // fourhoi 的 `cover-n.jpg`（同一套 800×538 官网原图），可这条路走的是
+            // `ownOfficialSiteCover`，它只认以 `/msv/` 开头的 coverPath ——
+            // 外链那批直接落到下面的官方口径 return nil，卡片全黑/占位。
+            // 现在两条兜底都补上：先按番号去自家图床的 `/msv/c/<番号>.jpg` 取一张，
+            // 没有再拿条目自带的那张 fourhoi 原图（两张都是这套 800×538 官方规格）。
+            if item.source == "missav" || item.tags.contains("MissAV") {
+                let mcode = CoverStore.mirrorCode(for: item)
+                let safe = mcode.uppercased().filter { $0.isLetter || $0.isNumber }
+                if !safe.isEmpty,
+                   let u = URL(string: Self.coverHost + "/msv/c/" + safe + ".jpg") {
+                    return Self.withCoverRev(thumb ? Self.thumbed(u) : u)
+                }
+                let cp = item.coverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cp.lowercased().hasPrefix("http"), let u = URL(string: cp) { return u }
+            }
             // 4.403：官方口径管「站上那批片」，不管用户自己 115 里的文件。
             // 网盘条目（fileName 非空）官图、镜像都没有时，允许往下走它自己那几条路：
             // 按 pickcode 对片单 → 按番号借 → 115 文件自己的画面。
@@ -2683,7 +2699,9 @@ final class AppStore: ObservableObject {
         let sig = "\(category.rawValue)|\(list.first?.id ?? "")|\(list.count)"
         if sig == lastPrefetchSig { return }
         lastPrefetchSig = sig
-        let n = NVDevice.compact ? 30 : 48
+        // 4.476：预取量抬到一屏满量（自检/几何采样也是看前 60 张）。
+        // 以前 30 张，滑下去第二排还是灰的 —— 用户要的是「打开专区封面就已经显示好」。
+        let n = NVDevice.compact ? 48 : 64
         var urls: [URL] = []
         urls.reserveCapacity(n)
         for it in list.prefix(n) {

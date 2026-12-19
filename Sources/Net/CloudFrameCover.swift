@@ -207,9 +207,21 @@ enum CloudFrameCover {
         if streamed {
             // 清单里每个分片多长都写着，先算总时长，省一次网络解析
             dur = await playlistDuration(url) ?? 0
-            session = await HLSFrameSession.open(url: url, budget: 12)
+            let opened = await HLSFrameSession.openDetailed(url: url, budget: 12)
+            session = opened.session
             if session == nil {
-                loadNote = "播放器起不来（这条流 AVPlayer 没就绪）"
+                // 4.476：本机中转那条 AVPlayer 起不来（4.466 真机报告里那一批），
+                // 直接拿 115 上游清单地址 + 身份头（Cookie / UA / Referer）再试一次。
+                var why = opened.why
+                if let raw = await Cloud115.shared.rawStreamWithHeaders(pickcode: pickcode) {
+                    let second = await HLSFrameSession.openDetailed(url: raw.url, budget: 12,
+                                                                    headers: raw.headers)
+                    session = second.session
+                    if session == nil { why += " → 直连也起不来：\(second.why)" }
+                }
+                if session == nil {
+                    loadNote = "播放器起不来（\(why)）"
+                }
             }
         } else {
             let asset = AVURLAsset(url: url)
@@ -438,14 +450,22 @@ enum CloudFrameCover {
         guard (try? body.write(to: tmp, options: .atomic)) != nil else { return (nil, "临时文件写不进") }
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        guard let s = await HLSFrameSession.open(url: tmp, budget: 8) else {
-            return (nil, "本地片段播放器起不来（\(body.count) 字节）")
-        }
-        defer { s.close() }
-
         let segStart = list.segments[idx].start
         let segDur = max(list.segments[idx].duration, 1)
         let local = min(max(target - segStart, 0.3), segDur * 0.8)
+        // 4.476：本地文件先走系统抽帧接口 —— 不依赖播放器起播，少一层出错。
+        for off in [local, segDur * 0.5, 0.3] {
+            if let cg = await localImageGen(url: tmp, at: off),
+               frameScore(cg) >= minScore {
+                return (cg, "")
+            }
+        }
+        let opened = await HLSFrameSession.openDetailed(url: tmp, budget: 8)
+        guard let s = opened.session else {
+            return (nil, "本地片段播放器起不来（\(body.count) 字节 · \(opened.why)）")
+        }
+        defer { s.close() }
+
         for off in [local, segDur * 0.5, 0.3] {
             if let cg = await s.frame(at: off, tolerance: 1.5, budget: 6),
                frameScore(cg) >= minScore {
@@ -453,6 +473,19 @@ enum CloudFrameCover {
             }
         }
         return (nil, "本地片段 \(Int(segDur)) 秒，里面没截到合格画面")
+    }
+
+    /// 本地文件的系统抽帧（不经过 AVPlayer 起播）。
+    private static func localImageGen(url: URL, at seconds: Double) async -> CGImage? {
+        await Task.detached(priority: .utility) { () -> CGImage? in
+            let asset = AVURLAsset(url: url)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
+            let t = CMTime(seconds: max(0.1, seconds), preferredTimescale: 600)
+            return try? gen.copyCGImage(at: t, actualTime: nil)
+        }.value
     }
 
     /// 一条清单拆开以后的样子。

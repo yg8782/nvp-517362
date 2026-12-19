@@ -2447,6 +2447,24 @@ final class Cloud115: @unchecked Sendable {
         return (raw, notes.joined(separator: " · "))
     }
 
+    /// 4.476：截帧兜底用 —— 上游清单地址（不走本机中转）+ 要带上的身份头。
+    /// 本机中转那条 AVPlayer 起不来时，直接拿它再试一次。
+    func rawStreamWithHeaders(pickcode: String) async -> (url: URL, headers: [String: String])? {
+        var up: URL? = nil
+        cacheLock.lock()
+        if let hit = speechURLCache[pickcode], Date().timeIntervalSince(hit.at) < 1800 { up = hit.u }
+        cacheLock.unlock()
+        if up == nil { up = await speechRawStreamURL(pickcode: pickcode, trace: nil) }
+        if up == nil { up = Cloud115.hlsURL(pickcode: pickcode) }
+        guard let u = up else { return nil }
+        var h: [String: String] = [
+            "User-Agent": ua,
+            "Referer": "https://115.com/"
+        ]
+        if let c = savedCookie, !c.isEmpty { h["Cookie"] = c }
+        return (u, h)
+    }
+
     private func speechRawStreamURL(pickcode: String,
                                     trace: ((String) -> Void)? = nil) async -> URL? {
         guard !pickcode.isEmpty else { return nil }

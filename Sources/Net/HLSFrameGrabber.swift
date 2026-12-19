@@ -47,8 +47,16 @@ final class HLSFrameSession {
 
     private static let ciContext = CIContext(options: [.cacheIntermediates: false])
 
-    private init(url: URL) {
-        let asset = AVURLAsset(url: url)
+    private init(url: URL, headers: [String: String]? = nil) {
+        // 4.476：可以把 HTTP 头带进去 —— 本机中转那条 AVPlayer 起不来时，
+        // 拿 115 上游地址直连再试一次，身份头（Cookie / UA / Referer）得原样带上。
+        let asset: AVURLAsset
+        if let headers, !headers.isEmpty {
+            asset = AVURLAsset(url: url,
+                               options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            asset = AVURLAsset(url: url)
+        }
         item = AVPlayerItem(asset: asset)
         // 只要一帧，别为了后面三分钟提前缓冲：老机型上这条直接决定内存峰值
         item.preferredForwardBufferDuration = 1.5
@@ -64,15 +72,27 @@ final class HLSFrameSession {
     }
 
     /// 开一个会话（拿不到门就等）。返回 nil = 这条流连播放器都起不来。
-    static func open(url: URL, budget: TimeInterval = 10) async -> HLSFrameSession? {
+    static func open(url: URL, budget: TimeInterval = 10,
+                     headers: [String: String]? = nil) async -> HLSFrameSession? {
+        await openDetailed(url: url, budget: budget, headers: headers).session
+    }
+
+    /// 4.476：跟上面一样，但把「起不来的原因」一起带回去。
+    ///
+    /// 4.466 的真机报告写「播放器起不来（AVPlayer 没就绪）」—— 只有这么一句，
+    /// 到底是 ATS 拦了、清单 404、还是解码器被别的播放器占着，光看这句话分不出来。
+    /// 现在把 AVPlayerItem 的报错原文带进诊断，下一份报告一眼就能定位。
+    static func openDetailed(url: URL, budget: TimeInterval = 10,
+                             headers: [String: String]? = nil)
+        async -> (session: HLSFrameSession?, why: String) {
         await HLSFrameGate.shared.acquire()
-        let s = HLSFrameSession(url: url)
-        let ok = await s.waitReady(budget: budget)
-        if !ok {
+        let s = HLSFrameSession(url: url, headers: headers)
+        let r = await s.waitReady(budget: budget)
+        if !r.ok {
             s.close()
-            return nil
+            return (nil, r.why)
         }
-        return s
+        return (s, "")
     }
 
     /// 单次取帧（自己开会话、自己收）。
@@ -85,20 +105,29 @@ final class HLSFrameSession {
         return await s.frame(at: seconds, tolerance: tolerance, budget: budget)
     }
 
-    private func waitReady(budget: TimeInterval) async -> Bool {
+    private func waitReady(budget: TimeInterval) async -> (ok: Bool, why: String) {
         let start = Date()
         while item.status != .readyToPlay {
-            if item.status == .failed { return false }
+            if item.status == .failed {
+                return (false, Self.errLine(item.error))
+            }
             if Date().timeIntervalSince(start) > budget { break }
             try? await Task.sleep(nanoseconds: 60_000_000)
         }
-        guard item.status != .failed else { return false }
+        if item.status == .failed { return (false, Self.errLine(item.error)) }
         // 播放器不真的往前走一下，视频输出不会解出第一帧。
         // 只放 120 毫秒：够它把第一个分片解出来，又不至于把位置推走。
         player.play()
         try? await Task.sleep(nanoseconds: 120_000_000)
         player.pause()
-        return true
+        return (true, "")
+    }
+
+    private static func errLine(_ error: Error?) -> String {
+        guard let e = error as NSError? else { return "AVPlayerItem 失败（没给原因）" }
+        let msg = e.localizedDescription
+        if e.code != 0 { return "\(msg)（\(e.domain) \(e.code)）" }
+        return msg
     }
 
     /// 定位到某一秒取一帧。

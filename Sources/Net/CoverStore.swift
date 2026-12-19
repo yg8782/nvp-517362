@@ -995,9 +995,30 @@ final class CoverStore: ObservableObject {
         if item.mentionsActorName("Melissa Stratton") || item.mentionsActorName("Jessi Rae") {
             return VGScene.portraitAspect
         }
+        // 4.476：115 库里那批**无码破解合集**（标签 115·Lada / 115·LTX / 115·4K无码 /
+        // 115·无码破解）的框是官网 800×538 横图（1.487）；其余 115 条目（「115 库」这一格）
+        // 的框是官网竖版主图 0.884。以前 `source == "115"` 一刀切全给 1.487 —
+        // 115 库里那批竖图被按横图裁，卡片左右各切掉一截。
+        let jpUncensoredTag = item.tags.contains {
+            $0.hasPrefix("115·") && !$0.contains("欧美")
+        }
+        // 日本番号片（哪怕被错标成「欧美大厂」）先归日本横图 —— 4.388 那条不能破。
+        let rawCode = item.code.isEmpty
+            ? (CoverNet.strictCode(item.displayTitle) ?? "")
+            : item.code
+        let looksJp = !rawCode.isEmpty && CoverStore.looksJapaneseCode(rawCode) && item.studio.isEmpty
+        if jpUncensoredTag || looksJp { return officialWideAspect }
+        // 欧美片（含 8 大厂 / 演员区 / 115 扫进来的欧美）统一按官网竖版 640×724（0.884）。
+        // 界面那几格的框就是 0.884（`VGScene.portraitAspect`），入库比例必须跟它一致。
+        if item.isWesternContent || item.vixenScene != nil
+            || item.tags.contains(where: { $0.contains("欧美") }) {
+            return VGScene.portraitAspect
+        }
         // 4.388：日本区按官网那张 800×538 原样摆框（不裁右半了，见 RootView 的 zoneAspect）。
         // 入库这一层跟着走同一个比例，卡片那头才是 1:1 贴合。
+        if jpUncensoredTag { return officialWideAspect }
         if isJapanPoster(item) { return officialWideAspect }
+        if item.source == "115" { return VGScene.portraitAspect }
         // 欧美和其它区一样走 2:3：实测站上欧美封面 100% 是 2:3 竖版海报，
         // 按官网横图 1.78 摆框只有 14% 的条目填得满，其余一屏里一张满一张缩。
         // 官网那张横图仍原样存着，详情页照看。
@@ -1667,6 +1688,9 @@ final class CoverStore: ObservableObject {
     /// 片单里 code 字段空着的（115 库扫出来的那批），从标题里认一次 ——
     /// 认番号那套正则写在 `CoverNet` 里（文件私有），所以入口开在这里。
     static func mirrorCode(for item: VideoItem) -> String {
+        // 4.476：片名里写着数字前缀（259LUXU-1216 / 300MIUM-1368）的优先用完整写法，
+        // 镜像和站上都是按完整番号落盘的。
+        if let pre = CoverNet.prefixedCodeVariants(item.displayTitle).first { return pre }
         let raw = item.code.isEmpty
             ? (CoverNet.strictCode(item.displayTitle) ?? "")
             : item.code
@@ -2229,11 +2253,41 @@ private enum CoverNet {
     /// 光按「字母 + 数字」去切会把水印切成错番号），所以标题里认出来的排前面
     static func codeCandidates(code: String, title: String) -> [String] {
         var out: [String] = []
-        if let s = strictCode(title), !s.isEmpty { out.append(s) }
+        // 4.476：**带数字前缀的番号**（`259LUXU-1216` / `300MIUM-1368` / `200GANA-…`）。
+        //
+        // 老规则把前缀数字一律当落盘序号切掉：`300MIUM-1368` → `MIUM-1368`，
+        // 可站上、镜像、公开站存的都是带前缀的完整写法。于是这几部片的封面地址
+        // 一个都算不出来（4.466 报告里「拿不到封面地址」那几条全是这一类）。
+        // 前缀猜法放在最前面：猜不中后面照旧按老路走，不影响别的番号。
+        for v in prefixedCodeVariants(title) where !out.contains(v) { out.append(v) }
+        if let s = strictCode(title), !s.isEmpty, !out.contains(s) { out.append(s) }
         let n = normalizeCode(code)
         if !n.isEmpty, !isJunkCode(n), !out.contains(n) { out.append(n) }
         return out
     }
+
+    /// 从片名里挑「数字前缀 + 字母头 + 数字」的完整番号写法。
+    /// 例：`1259LUXU-1216.` → `259LUXU-1216`；`4k688.com@300MIUM-1368` → `300MIUM-1368`。
+    /// 前缀只认 3 位数（或 4 位且首位是 1 的落盘序号，切掉第一位得 3 位）。
+    static func prefixedCodeVariants(_ title: String) -> [String] {
+        guard let re = rePrefixedCode else { return [] }
+        let ns = title as NSString
+        var out: [String] = []
+        for m in re.matches(in: title, range: NSRange(location: 0, length: ns.length)) {
+            guard m.numberOfRanges >= 4 else { continue }
+            var pre = ns.substring(with: m.range(at: 1))
+            let head = ns.substring(with: m.range(at: 2)).uppercased()
+            let num = ns.substring(with: m.range(at: 3))
+            if pre.count == 4, pre.hasPrefix("1") { pre = String(pre.dropFirst()) }
+            guard pre.count == 3, !head.isEmpty, !num.isEmpty else { continue }
+            let code = pre + head + "-" + num
+            if !out.contains(code) { out.append(code) }
+        }
+        return out
+    }
+
+    static let rePrefixedCode: NSRegularExpression? =
+        try? NSRegularExpression(pattern: "(?<![0-9A-Za-z])(\\d{3,4})([A-Za-z]{2,6})[-_ ]?(\\d{2,5})")
 
     /// 这两条正则以前是每次调用现编一次（try? NSRegularExpression(pattern:)），
     /// 卡片一多等于每帧编几十次，编译本身比匹配还贵。编译一次反复用。
@@ -2579,6 +2633,18 @@ private enum CoverNet {
         for junk in ["-UNCENSORED", "-LEAK", "-UC", "-4K", "-1080P", "-C"] {
             if s.hasSuffix(junk) { s = String(s.dropLast(junk.count)) }
         }
+        // 4.476：带数字前缀的番号（300MIUM-1368 / 259LUXU-1216）原样保留前缀，
+        // 不能把前面的 300 拼进数字里（拼进去就超 6 位、直接判成空）。
+        if let m = Self.rePrefixedFull?.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) {
+            let ns = s as NSString
+            let pre = ns.substring(with: m.range(at: 1))
+            let head = ns.substring(with: m.range(at: 2))
+            let num = ns.substring(with: m.range(at: 3))
+            if pre.count == 3 || (pre.count == 4 && pre.hasPrefix("1")) {
+                let p = pre.count == 4 ? String(pre.dropFirst()) : pre
+                return p + head + "-" + num
+            }
+        }
         var letters = ""
         var digits = ""
         var seenDigit = false
@@ -2593,6 +2659,9 @@ private enum CoverNet {
         guard !letters.isEmpty, !digits.isEmpty, letters.count <= 8, digits.count <= 6 else { return "" }
         return letters + "-" + digits
     }
+
+    static let rePrefixedFull: NSRegularExpression? =
+        try? NSRegularExpression(pattern: "^(\\d{3,4})([A-Z]{2,6})[-_]?(\\d{2,5})$")
 
     static func fourhoiURLs(_ code: String) -> [URL] {
         let dash = code.lowercased()                  // ssis-001
