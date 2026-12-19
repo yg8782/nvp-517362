@@ -1,3 +1,52 @@
+## 4.476.0 / 542（2026-12-19）— 未解决项收尾（115 截帧 / 封面地址 / 广告片 / 首屏封面 / 采样框 / 安全启动）
+
+**用户口径**：把未解决的都解决了再出包。
+
+**改的**
+1. **115 截帧「播放器起不来（AVPlayer 没就绪）」**（4.466 真机报告里那 14 条失败）
+   - `Resources/Info.plist`：补 `NSAllowsArbitraryLoadsForMedia = true`（AVPlayer 走本机中转 http 媒体流）。
+   - `HLSFrameGrabber`：`openDetailed(url:budget:headers:)` —— 支持把 HTTP 头塞进 AVURLAsset；
+     失败时把 `AVPlayerItem.error` 原文（domain/code/描述）带进诊断，不再只有一句「没就绪」。
+   - `CloudFrameCover.grabReport`：本机中转那条起不来 → 拿 115 上游清单地址 + 身份头
+     （`Cloud115.rawStreamWithHeaders`：Cookie / UA / Referer）直连再试一次。
+   - `localSegmentFrame`：本地分片先用系统 `AVAssetImageGenerator` 抽帧（不依赖播放器起播），
+     再退回 AVPlayer；失败原因写明。
+2. **拿不到封面地址（4.466 报告里 LUXU-1216 / MIUM-1368 / HODV-22102 那批）**
+   - 数字前缀番号：`259LUXU-1216` / `300MIUM-1368` / `200GANA-…` —— `CoverNet.prefixedCodeVariants`
+     从片名还原完整写法（4 位前缀首位是 1 的按落盘序号切掉），`codeCandidates` 排最前试；
+     `normalizeCode` 保留 3 位数字前缀；`mirrorCode(for:)` 优先用完整写法。
+3. **MissAV 封面兜底**
+   - `computeCoverURLRaw` 的官图口径里，对 `source == missav` 再补两条：
+     自家图床 `/msv/c/<番号>.jpg`，再没有就用条目自带的 fourhoi `cover-n.jpg`。
+4. **广告 / 推广片过滤**（用户截图：区里混着不是日本片的广告）
+   - `VideoItem.looksLikeAd`：营销词表（免费观看 / 看片神器 / 永久地址 / 博彩 / 客服QQ…）
+     + 标题本身是网址/域名；无码区（Jasna / LTX / MissAV / 全网无码 / 115 无码区 / LTXDA 合集）全过一道。
+5. **进区封面就显示好**
+   - 首屏预取 30/48 → 48/64 张（对齐自检/几何采样的前 60 张）。
+6. **框比例统一**
+   - `NVLayoutProbe.boxAspect` 补 Melissa / Jessi → 0.884；
+   - `CoverStore.targetAspect`：日本破解合集标签（115·Lada / 115·LTX / 115·4K无码 / 115·无码破解）
+     与日本番号片 → 1.487；欧美片（含 115 扫进来的欧美）→ 0.884；其余 115 条目 → 0.884。
+7. **安全启动误触发**
+   - `BootGate`：上一轮界面起来之后活了 ≥15 秒（每 5 秒记 `nv.boot.aliveSec.v1`）
+     视同「好好跑过」，下次不再进安全启动；只有启动路上就崩的才算事故。
+
+**验证（4.476.0 / 542）**
+- 静态检查 133 文件 · 0 问题
+- 云端 nvp-517362：Build 50419823111 **success** · Sim Check 50419823113 **success**
+  - 判定：通过（主线程最长一次卡顿 313ms < 500ms）
+  - 自检各区：Jasna 462 · LTX 561 · LTXDA 合集 40 · 115 库 1384
+  - 115 库 封面地址 60/60（有图 56）· 欧美TVB 中文合集 30/30（有图 27）
+- 包内核对：4.476.0 / 542 · minOS 16.0 · NSAllowsArbitraryLoadsForMedia = true ·
+  二进制核到「直连也起不来」「永久地址」「免费观看」「播放器起不来」「AVAssetImageGenerator」「rawStreamWithHeaders」
+- 产物：`output/NightVault_4.476.0_542.ipa`
+  （492,090,281 B · md5 e144f83f172d681f9dc9030e3b983110）
+
+**没验的 / 待真机**
+- 115 截帧 AVPlayer 这次能不能真解出画面（真机装上看「115 截帧」那行的失败数/最近一次失败原因）。
+- 数字前缀番号的封面地址是否真能取到（真机 Jasna 区看 LUXU-1216 / 300MIUM-1368 有没有图）。
+- 欧美九格去重与 720P 过滤（4.475 带上，仍未真机验证）。
+
 ## 4.475.0 / 541（2026-12-19）— 欧美片所有分区统一去重（同一部片取最高画质）+ 最低画质 720P
 
 **用户口径**：客户端欧美片所有分区都设置排重，同一部片子取最高画质，最低画质 720P。
