@@ -420,25 +420,6 @@ enum NVTrace {
         return d.appendingPathComponent("夜匣-崩溃栈.txt")
     }
 
-    /// 裸 POSIX 追加写：不碰锁、不碰 Foundation，信号处理里也能用。
-    private static func appendLine(_ text: String, to url: URL, limit: Int = 2_000_000) {
-        let path = url.path
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        if let size = attrs?[.size] as? Int, size > limit {
-            try? FileManager.default.removeItem(at: url)
-        }
-        var fd: Int32 = -1
-        path.withCString { p in
-            fd = Darwin.open(p, O_WRONLY | O_APPEND | O_CREAT, 0o644)
-        }
-        guard fd >= 0 else { return }
-        let s = text + "\n"
-        s.withCString { p in
-            _ = Darwin.write(fd, p, Darwin.strlen(p))
-        }
-        Darwin.close(fd)
-    }
-
     private static func appendBootTrace(_ text: String) {
         guard let url = bootTraceURL else { return }
         appendText(text, to: url)
