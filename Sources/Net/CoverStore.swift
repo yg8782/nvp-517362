@@ -1060,8 +1060,29 @@ final class CoverStore: ObservableObject {
         let raw = item.code.isEmpty ? (CoverNet.strictCode(item.displayTitle) ?? "") : item.code
         let code = CoverNet.normalizeCode(raw)
         guard !code.isEmpty else { return [] }
-        return (CoverNet.dmmURLs(code) + CoverNet.officialPackageURLs(code))
-            .filter { !CoverMirror.isMirrored($0) }
+        var out: [URL] = []
+        // 4.477：MissAV 这一区先退**自家图床**那两条 —— 按番号存好的 800×538 官方拼图
+        // （`/msv/c/DLDSS-584.jpg`，连字符按原写法）和按番号镜像那张。
+        //
+        // 以前这里一上来就退 `pics.dmm.co.jp` 那几条原址，国内连不上；
+        // 而卡片第一张填的是按番号猜出来的地址，猜错就整张黑掉，
+        // 用户看到的「这一区封面不少是黑的」有一半是这条链断在这儿。
+        // 这两条都是自家域名、都在国内能通，先让它们接上。
+        if item.source == "missav" || item.tags.contains("MissAV") {
+            let host = SiteConfig.base("cover.hosts")
+            let keepHyphen = code.uppercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
+            let plain = keepHyphen.replacingOccurrences(of: "-", with: "")
+            for n in [keepHyphen, plain] where !n.isEmpty {
+                if let u = URL(string: host + "/msv/c/" + n + ".jpg"), !out.contains(u) { out.append(u) }
+            }
+            let cp = item.coverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cp.lowercased().hasPrefix("http"), let u = URL(string: cp), !out.contains(u) { out.append(u) }
+        }
+        for u in (CoverNet.dmmURLs(code) + CoverNet.officialPackageURLs(code))
+        where !CoverMirror.isMirrored(u) && !out.contains(u) {
+            out.append(u)
+        }
+        return out
     }
 
     /// 卡片每帧要问两次「这条是不是官网横图」（框比例 + 要不要裁正面），

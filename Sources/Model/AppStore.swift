@@ -1920,15 +1920,24 @@ final class AppStore: ObservableObject {
         // 官图在本机就直接给，没有就交给占位卡，后面那些路一条都不许走。
         if CoverStore.prefersVendorPoster(item) {
             if let v = CoverStore.shared.officialCover(for: item) { return v }
+            // 4.477：**镜像那张 800×538 官图排到包内小图前面**。
+            //
+            // 4.398 当初把包内封面放在镜像之前，是为了「断网也有图」。可包里那批
+            // 只有 480×323 / 147×200 两档小图（`CoverBundle` 自己写着「只有小图的那批」），
+            // 铺到 iPad 横屏一张卡上就是被放大两三倍的糊图 —— 用户 4.477 发来的截图：
+            // 「这个区有的封面尺寸怎么这样」，同一屏里一半是 800 宽的原图、
+            // 一半是 480 宽放大出来的，一眼就看出两张不一样大不一样清。
+            // 现在能联网就先拿镜像那张 800×538（实测 2237/2282 个番号都有），
+            // 镜像确实没有这个番号（取回来是首页 HTML、已经记进 miss）才落包里那张。
+            let mcodeEarly = CoverStore.mirrorCode(for: item)
+            if !mcodeEarly.isEmpty, !CoverMirror.isKnownMiss(mcodeEarly),
+               let u = CoverMirror.byCodeURLs(mcodeEarly).first { return u }
             // 4.398：**包内离线封面**。装上去就有图，断网、新机、那几个站全连不上的
             // 时候也照样有 —— 用户的原话是「封面能不能下载到本地写进客户端」。
-            // 放在「已经取到的官图」之后、「镜像地址」之前：能联网时用更清晰的那张，
-            // 联网取不到就落到包里这张，卡片永远不会是灰的。
             if let b = CoverBundle.url(for: item) {
                 // 包里只有小图的那 40 张（147×200 那种），照样让后台继续去问高清，
                 // 换到了下次进列表就是新图。
-                let c = CoverStore.mirrorCode(for: item)
-                if CoverBundle.isLow(c) { CoverStore.shared.claim(item) }
+                if CoverBundle.isLow(mcodeEarly) { CoverStore.shared.claim(item) }
                 return b
             }
             // 4.395：本机还没有官图时，**先按番号取镜像那张**再决定要不要放弃。
@@ -1968,10 +1977,16 @@ final class AppStore: ObservableObject {
             // 没有再拿条目自带的那张 fourhoi 原图（两张都是这套 800×538 官方规格）。
             if item.source == "missav" || item.tags.contains("MissAV") {
                 let mcode = CoverStore.mirrorCode(for: item)
-                let safe = mcode.uppercased().filter { $0.isLetter || $0.isNumber }
-                if !safe.isEmpty,
-                   let u = URL(string: Self.coverHost + "/msv/c/" + safe + ".jpg") {
-                    return Self.withCoverRev(thumb ? Self.thumbed(u) : u)
+                // 4.477：**连字符不能丢**。图床上那批是按 `DLDSS-584.jpg` 这种写法存的
+                // （实测 /msv/c/DLDSS-584.jpg 200 image/jpeg），以前这里把连字符滤掉、
+                // 拼成 `DLDSS584.jpg`，取回来全是首页 HTML —— 于是「MissAV 那一区封面
+                // 不少还是黑的」。现在按原写法先试，再退一步试连写的那种。
+                let keepHyphen = mcode.uppercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
+                let plain = keepHyphen.replacingOccurrences(of: "-", with: "")
+                for name in [keepHyphen, plain] where !name.isEmpty {
+                    if let u = URL(string: Self.coverHost + "/msv/c/" + name + ".jpg") {
+                        return Self.withCoverRev(thumb ? Self.thumbed(u) : u)
+                    }
                 }
                 let cp = item.coverPath.trimmingCharacters(in: .whitespacesAndNewlines)
                 if cp.lowercased().hasPrefix("http"), let u = URL(string: cp) { return u }
