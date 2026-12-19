@@ -2533,6 +2533,14 @@ final class AppStore: ObservableObject {
         stage.qualityRaw = quality.rawValue
         stage.afterQuality = list.count
 
+        // 4.475（用户口径）：欧美片所有分区，**最低画质 720P** ——
+        // 明确标着 480P / 360P / 576P / 540P / 240P / 标清，或者 115 报回来的真实高度
+        // 不足 700px 的，直接不进列表。没写画质、也量不到真高度的照旧留着
+        // （宁可留着，不能凭猜把片删掉）。搜索 / 收藏 / 历史不走这一步。
+        if section == .home, Self.isWesternZone(category) {
+            list = list.filter { !Self.looksBelow720($0) }
+        }
+
         // 卡卡欧美中文字幕：按发行/上架日期 新 → 旧，最新的顶在最左边
         if section == .home && category == .kakaSub {
             list = sortedNewerFirst(list)
@@ -2605,29 +2613,30 @@ final class AppStore: ObservableObject {
         // 所有专区统一去重：同一部片从站上、115 库、javdb、missav 各进来一份，
         // 在同一个专区里只留一条，别一样的东西铺两遍
         //
-        // 「卡卡欧美中文字幕」例外：这一格就是 115 里那个文件夹的镜像，
-        // 网盘里有几条就铺几张卡。以前这里照样按「厂牌 + 日期 + 词表」合并，
-        // 44 条进来只剩 41 条 —— 扫盘、入库都对，卡在最后这一步。
+        // 4.475（用户口径）：**欧美片所有分区**（欧美大厂 / 欧美 4K / 卡卡欧美中文字幕 /
+        // 欧美TVB / 欧美TVB 中文合集 / Melissa / Jessi / Sophia / MILFY）一套规则：
+        //   · 同一部片只留一张卡，**取画质最高的那一份**（4K > 1080P > 720P）；
+        //   · 明显低于 720P 的（480P / 360P / 标清、或 115 报回来的真高度 < 700）直接不要。
+        // 以前「卡卡欧美中文字幕」是整块目录镜像、跳过去重（44 条进来只铺 41 张，用户报过）；
+        // 其他几格也只有 TVB 两格做过「同场景 / 同片」那一层，Melissa / Jessi / 欧美大厂
+        // 只走了通用那一套 —— 同一部片的 4K 和 1080P 常常还是两张卡。现在全部走同一套。
         mark("排序")
-        if section == .home && category == .kakaSub {
+        let westZone = section == .home && Self.isWesternZone(category)
+        if westZone {
+            list = dedupe(list, westernPick: true)
+            list = dedupeSameScene(list, westernPick: true)
+            list = dedupeZoneFilms(list, westernPick: true)
+            if category == .kakaSub {
+                UserDefaults.standard.set(list.count, forKey: CloudLibrary.kakaShownKey)
+            }
+        } else if section == .home && category == .kakaSub {
             UserDefaults.standard.set(list.count, forKey: CloudLibrary.kakaShownKey)
         } else {
             list = dedupe(list)
             // 欧美TVB / 欧美TVB 中文合集：再按「官网同一场」合并一次。
-            // 同一部片存了 4K / 1080 / 中字几份时，以前会铺成几张卡，
-            // 而官图只让其中一张用（`packCoverBlocked`），其余几张永远是空的 ——
-            // 用户看到的「这个区好多封面不显示」，有一半就是这么来的。
-            // 现在同一场只留一张卡（画质高的那份），其余文件还在 115 里，只是不再重复占位。
             if section == .home && (category == .eutvb || category == .eutvbPack) {
                 list = dedupeSameScene(list)
             }
-            // 欧美TVB 再来一道「同一部片只留一张卡」。
-            //
-            // 这一格按 115 目录收片：周更落地目录（2026欧美TVB4K合集）里落下来的那份，
-            // 和区里原有的同一部片常常是两套文件名（一个带厂牌日期、一个只有人名），
-            // 上面两套去重都认不出来，于是并排铺两张卡。
-            // 用户的口径是「只进这一区里没有的片子」——同一部片已经有卡了，
-            // 新下来的那份就只是多一个版本，不该再多一张卡。
             if section == .home && category == .eutvb {
                 list = dedupeZoneFilms(list)
             }
@@ -2734,7 +2743,7 @@ final class AppStore: ObservableObject {
     /// 而官图只让其中一张用（`packCoverBlocked`），其余几张永远是空的。
     /// 这里能对上官网场景的按场景 id 归并；对不上的退回「厂牌 + 日期 + 清洗后的词表」，
     /// 仍然认不准的一律不并 —— 宁可多一张，也不把两部不同的片合成一部。
-    private func dedupeSameScene(_ list: [VideoItem]) -> [VideoItem] {
+    private func dedupeSameScene(_ list: [VideoItem], westernPick: Bool = false) -> [VideoItem] {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·去重·同场景")
         var pos: [String: Int] = [:]
@@ -2766,7 +2775,7 @@ final class AppStore: ObservableObject {
                 let newestSeen = max(out[at].firstSeen, it.firstSeen)
                 if keepOld && !keepNew {
                     out[at] = it
-                } else if keepOld == keepNew, Self.keepBetter(it, than: out[at]) {
+                } else if keepOld == keepNew, Self.keepBetter(it, than: out[at], westernPick: westernPick) {
                     out[at] = it
                 }
                 if out[at].addedAt < newestAdded { out[at].addedAt = newestAdded }
@@ -2794,16 +2803,16 @@ final class AppStore: ObservableObject {
 
     /// 同一部片留一张卡：画质高的、中字的、体积大的那份优先；
     /// 两样一样好时留**本来就在区里**的那张（周更目录下来的只是补缺）。
-    private func keepZoneBetter(_ a: VideoItem, than b: VideoItem) -> Bool {
-        if Self.keepBetter(a, than: b) { return true }
-        if Self.keepBetter(b, than: a) { return false }
+    private func keepZoneBetter(_ a: VideoItem, than b: VideoItem, westernPick: Bool = false) -> Bool {
+        if Self.keepBetter(a, than: b, westernPick: westernPick) { return true }
+        if Self.keepBetter(b, than: a, westernPick: westernPick) { return false }
         let wa = a.tags.contains(VideoItem.weeklyTag)
         let wb = b.tags.contains(VideoItem.weeklyTag)
         if wa != wb { return !wa }
         return a.id < b.id
     }
 
-    private func dedupeZoneFilms(_ list: [VideoItem]) -> [VideoItem] {
+    private func dedupeZoneFilms(_ list: [VideoItem], westernPick: Bool = false) -> [VideoItem] {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·去重·专区同片")
         var pos: [String: Int] = [:]
@@ -2817,7 +2826,7 @@ final class AppStore: ObservableObject {
                 // 同 `dedupeByIdentity`：时间并到留下的那张卡上，别让新片的加入时间丢掉
                 let newestAdded = max(out[at].addedAt, it.addedAt)
                 let newestSeen = max(out[at].firstSeen, it.firstSeen)
-                if keepZoneBetter(it, than: out[at]) { out[at] = it }
+                if keepZoneBetter(it, than: out[at], westernPick: westernPick) { out[at] = it }
                 if out[at].addedAt < newestAdded { out[at].addedAt = newestAdded }
                 if out[at].firstSeen < newestSeen { out[at].firstSeen = newestSeen }
             } else {
@@ -2828,21 +2837,21 @@ final class AppStore: ObservableObject {
         return out
     }
 
-    private func dedupe(_ list: [VideoItem]) -> [VideoItem] {
+    private func dedupe(_ list: [VideoItem], westernPick: Bool = false) -> [VideoItem] {
         // 分段计时留在这儿：去重是整个切区里最贵的一步，但它里外两套规则
         // （按番号认同一部 / 欧美片按片名认同一部），慢的时候得知道是哪一套。
         NVTrace.step("列表·去重·身份")
         let t0 = CFAbsoluteTimeGetCurrent()
-        let byIdentity = dedupeByIdentity(list)
+        let byIdentity = dedupeByIdentity(list, westernPick: westernPick)
         NVPerf.add("去重·身份", (CFAbsoluteTimeGetCurrent() - t0) * 1000)
         NVTrace.step("列表·去重·欧美")
         let t1 = CFAbsoluteTimeGetCurrent()
-        let out = dedupeWestern(byIdentity)
+        let out = dedupeWestern(byIdentity, westernPick: westernPick)
         NVPerf.add("去重·欧美", (CFAbsoluteTimeGetCurrent() - t1) * 1000)
         return out
     }
 
-    private func dedupeByIdentity(_ list: [VideoItem]) -> [VideoItem] {
+    private func dedupeByIdentity(_ list: [VideoItem], westernPick: Bool = false) -> [VideoItem] {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·去重·身份")
         // 4.328/377：冷启动降级。
@@ -2882,7 +2891,7 @@ final class AppStore: ObservableObject {
                 // 用户看到的就是「新加入的片子压根没进来」。时间取两者最新，卡还是那一张。
                 let newestAdded = max(out[at].addedAt, it.addedAt)
                 let newestSeen = max(out[at].firstSeen, it.firstSeen)
-                if Self.keepBetter(it, than: out[at]) { out[at] = it }
+                if Self.keepBetter(it, than: out[at], westernPick: westernPick) { out[at] = it }
                 if out[at].addedAt < newestAdded { out[at].addedAt = newestAdded }
                 if out[at].firstSeen < newestSeen { out[at].firstSeen = newestSeen }
             } else {
@@ -2914,7 +2923,7 @@ final class AppStore: ObservableObject {
     /// 「blacked 26 10 05 …」和「Blacked · 2026.10.05 · …」认不出来）。
     /// 这里按「厂牌 + 片名里的发行日期 + 词表」再认一遍，同一部片只留画质最高的那条。
     /// 只在欧美片之间做：日本片有番号，走上面那条路就够了。
-    private func dedupeWestern(_ list: [VideoItem]) -> [VideoItem] {
+    private func dedupeWestern(_ list: [VideoItem], westernPick: Bool = false) -> [VideoItem] {
         guard list.count > 1 else { return list }
         NVStage.enter("列表·去重·欧美")
         let tSetup = CFAbsoluteTimeGetCurrent()
@@ -2972,7 +2981,7 @@ final class AppStore: ObservableObject {
                 }
                 for (_, c) in cheap where c.count > 1 {
                     var keep = c[0]
-                    for i in c.dropFirst() where Self.keepBetter(list[i], than: list[keep]) { keep = i }
+                    for i in c.dropFirst() where Self.keepBetter(list[i], than: list[keep], westernPick: westernPick) { keep = i }
                     for i in c where i != keep {
                         drop.insert(i)
                         if list[keep].coverPath.isEmpty, !list[i].coverPath.isEmpty {
@@ -3001,7 +3010,7 @@ final class AppStore: ObservableObject {
 
             for c in clusters where c.count > 1 {
                 var keep = c[0]
-                for i in c.dropFirst() where Self.keepBetter(list[i], than: list[keep]) {
+                for i in c.dropFirst() where Self.keepBetter(list[i], than: list[keep], westernPick: westernPick) {
                     keep = i
                 }
                 for i in c where i != keep {
@@ -3258,7 +3267,66 @@ final class AppStore: ObservableObject {
 
     /// 冲突时谁留下：画质最高 > 体积最大（同画质里码率高） > 有封面 > 能直接播。
     /// 欧美区那些 4K / 1080P 成对的重复卡，就是靠这条只留 4K 那份。
-    private static func keepBetter(_ a: VideoItem, than b: VideoItem) -> Bool {
+    /// 4.475（用户口径）：**欧美片的所有分区** —— 同一部片取最高画质、最低 720P 这一套
+    /// 只在这几格里生效：欧美大厂 / 欧美 4K / 卡卡欧美中文字幕 / 欧美TVB / 欧美TVB 中文合集 /
+    /// Melissa Stratton / Jessi Rae / Sophia Locke / MILFY。
+    /// 日本分区（Jasna / LTX / MissAV / 115 库…）不受影响。
+    static func isWesternZone(_ c: VaultCategory) -> Bool {
+        switch c {
+        case .western, .eu4k, .kakaSub, .eutvb, .eutvbPack, .melissa, .jessi, .sophia, .milfy:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 低于 720P 的明确证据：115 报回来的真实高度不足 700px，
+    /// 或者片名 / 文件名 / 画质字段里写着 480P / 360P / 576P / 540P / 240P / 标清。
+    /// **没有证据的一律不算低画质**（pxH = 0 且没写画质 → 留着）。
+    nonisolated static func looksBelow720(_ it: VideoItem) -> Bool {
+        if it.pxH > 0 && it.pxH < 700 { return true }
+        let hay = (it.title + " " + it.fileName + " " + it.res).lowercased()
+        if hay.contains("标清") || hay.contains("標清") || hay.contains("低画质")
+            || hay.contains("低畫質") { return true }
+        for w in ["480p", "540p", "576p", "360p", "240p"] where hay.contains(w) { return true }
+        return false
+    }
+
+    /// 欧美片的画质档：3 = 4K，2 = 1080P，1 = 720P，0 = 没写画质 / 量不到。
+    /// 跟 `SophiaVault.qualityRank` 同一把尺：115 报回来的真实高度（pxH）最硬，
+    /// 没真高度才看片名里的字样。
+    nonisolated static func westernQualityRank(_ it: VideoItem) -> Int {
+        if it.pxH >= 2000 { return 3 }
+        if it.pxH >= 1000 { return 2 }
+        if it.pxH > 0 && it.pxH < 700 { return -1 }
+        let t = (it.title + " " + it.fileName + " " + it.res).uppercased()
+        if t.contains("2160") || t.contains("4K") || t.contains("UHD") { return 3 }
+        if t.contains("1080") || t.contains("FHD") { return 2 }
+        if t.contains("720") { return 1 }
+        return 0
+    }
+
+    /// 4.475：欧美片去重时「谁留下」——**画质高的那份说了算**。
+    /// 以前的 `keepBetter` 让「中字」能顶掉一档画质（1080P 中字 > 4K 原版）；
+    /// 用户这轮把口径说死成「同一部片取最高画质」，所以中字只在**画质相同**时加分，
+    /// 不再越档顶掉 4K。同画质再比中字 → 体积 → 封面 → 能直接播。
+    private static func keepBestWestern(_ a: VideoItem, than b: VideoItem) -> Bool {
+        // 预告 / 样片不是正片，永远让位给完整那份
+        let sa = WesternScene.isSample(title: a.displayTitle)
+        let sb = WesternScene.isSample(title: b.displayTitle)
+        if sa != sb { return sb }
+        let qa = westernQualityRank(a), qb = westernQualityRank(b)
+        if qa != qb { return qa > qb }
+        if a.hasBuiltInCNSub != b.hasBuiltInCNSub { return a.hasBuiltInCNSub }
+        if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+        if a.coverPath.isEmpty != b.coverPath.isEmpty { return !a.coverPath.isEmpty }
+        if a.playPath.isEmpty != b.playPath.isEmpty { return !a.playPath.isEmpty }
+        return false
+    }
+
+    private static func keepBetter(_ a: VideoItem, than b: VideoItem, westernPick: Bool = false) -> Bool {
+        // 4.475：欧美片所有分区，「同一部片取最高画质」先说死（中字只作同画质时的加分项）
+        if westernPick { return keepBestWestern(a, than: b) }
         // sample / 预告片段不是完整的片，永远让位给完整那份
         let sa = WesternScene.isSample(title: a.displayTitle)
         let sb = WesternScene.isSample(title: b.displayTitle)

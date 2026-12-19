@@ -738,7 +738,7 @@ struct RootView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(Theme.gold)
-            Text("已更新到 \(AppBuildStamp.short) —— ① 无码区（Jasna / LTX / 4K无码 / MissAV）现在逐条按片名判：片名里没有真破解标记（-U、_LTX、prob4、^WM 这类）、又能认出日本番号的，一律当有码原档挡在外面，不再靠目录名猜 —— 你截图那批 JUR-356 / JUR-618 / JUR-748 / ADN-804 就是这一刀 ② 挡下的片没删，去「115 库」或搜索里还能找到；想排查可以在设置里打开「有码原档也显示」 ③ 欧美片和 FC2 / 1pondo / heyzo 这些真无码厂牌不受影响，照旧显示")
+            Text("已更新到 \(AppBuildStamp.short) —— ① 无码区（Jasna / LTX / 4K无码 / MissAV）逐条按片名判有码原档：没有真破解标记（-U、_LTX、prob4、^WM 这类）、又认得出日本番号的挡在外面（JUR-356 / JUR-618 / JUR-748 / ADN-804 这批）② 欧美片所有分区（欧美大厂 / 欧美 4K / 卡卡欧美中文字幕 / 欧美TVB / 欧美TVB 中文合集 / Melissa / Jessi / Sophia / MILFY）统一去重：同一部片只留一张卡、取画质最高的那份；低于 720P 的（480P / 360P / 标清）直接不要 ③ 挡下的片没删，去「115 库」或搜索里还能找到；排查可在设置里打开「有码原档也显示」")
                 .font(.system(size: 11.5))
                 .foregroundColor(Theme.text.opacity(0.9))
                 .lineLimit(3)
