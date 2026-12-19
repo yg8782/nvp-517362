@@ -1715,7 +1715,17 @@ final class CoverStore: ObservableObject {
         let raw = item.code.isEmpty
             ? (CoverNet.strictCode(item.displayTitle) ?? "")
             : item.code
-        return CoverNet.normalizeCode(raw)
+        let code = CoverNet.normalizeCode(raw)
+        if !code.isEmpty { return code }
+        // 4.477：片名认不出番号的那几条，退一步从**封面地址**里抠。
+        //
+        // MissAV 这一区的条目自带的是 `https://fourhoi.com/mngs-087/cover-n.jpg`
+        // 这种地址，路径第一段就是番号本身。以前只看 code / 标题，
+        // 标题是中文、code 又空的那几条就整条链断在最前面 —— 卡片一直黑着。
+        let cp = item.coverPath
+        guard let r = cp.range(of: #"/([a-z]{2,6}-?\d{2,5})/"#,
+                              options: [.regularExpression, .caseInsensitive]) else { return "" }
+        return CoverNet.normalizeCode(String(cp[r]).replacingOccurrences(of: "/", with: ""))
     }
 }
 
