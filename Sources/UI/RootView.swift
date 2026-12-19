@@ -1013,22 +1013,51 @@ struct RootView: View {
         .background(Color.white.opacity(0.03))
     }
 
-    /// 主页横向分类条：一格一个专区，横着滑。留在顶栏下面，别动它。
+    /// 分区条（4.477）：一整排小方块撤掉，收成**一格按钮**。
+    ///
+    /// 用户原话：「把客户端各个分区做成隐藏式的按钮，想看哪个区就点哪个区。」
+    /// 以前那排「全部女优 / 4K / 无码 / MissAV …」十几个方块一直横在顶栏下面，
+    /// 既占地方又容易划到别处；现在默认只露当前这一格（名字 + 条数），
+    /// 点一下弹出全部专区，选中就收回去 —— 想换区两步，平时不碍事。
     private var categoryBar: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(homeCategories) { cat in
-                        CategoryChip(title: cat.title,
-                                     selected: store.category == cat,
-                                     badge: cat == .missav ? store.missavNewIDs.count : 0) {
-                            store.category = cat
-                            store.studio = ""
-                        }
+            Button {
+                showCats = true
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "square.grid.2x2.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Theme.gold.opacity(0.9))
+                    Text(store.category.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                    let n = store.count(for: store.category)
+                    if n > 0 {
+                        Text("\(n)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Theme.dim.opacity(0.8))
                     }
+                    if store.category == .missav, !store.missavNewIDs.isEmpty {
+                        Text("\(store.missavNewIDs.count) 新")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(Theme.gold)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Theme.gold.opacity(0.16)))
+                    }
+                    Spacer(minLength: 6)
+                    Text("切换分区")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(Theme.dim.opacity(0.85))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Theme.dim.opacity(0.8))
                 }
                 .padding(.horizontal, 26)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             Rectangle()
                 .fill(Color.white.opacity(0.07))
                 .frame(height: 1)

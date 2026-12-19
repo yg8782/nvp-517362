@@ -2080,6 +2080,24 @@ final class AppStore: ObservableObject {
            let f = CloudFrameCover.existing(item.id) {
             return f
         }
+        // 4.477：**欧美那几格不再走「免账号兜底」的模糊搜图**。
+        //
+        // 用户这轮报的是「欧美区封面不显示和错」两件事。错的那半来自这一条：
+        // `cover(for:)` 是拿片名去公开站**模糊搜**一张回来，欧美片名是一长串
+        // 「厂牌 · 日期 · 标题」，撞上两三个词就算命中 —— 借回来的是别片的图。
+        // 4.386 对日本片已经把这条切掉了（那儿认番号，能卡死），欧美片没番号，
+        // 一直漏着。宁可少一张、不贴错一张：官图 / 片墙硬口径 / 115 自己的画面
+        // 三条都没有时，就直接摆占位卡（卡上印厂牌），不再去别处捡图。
+        //
+        // 「不显示」的那半不是这里能补的：那些片 115 里真有画面，
+        // 交给后台按文件抽一帧（CloudFrameQueue），抽到了 CoverStore 一发变更自己就换过来，
+        // 不用重装、不用手刷。
+        if item.isWesternContent || item.titleSaysWestern {
+            if item.source == "115" {
+                CloudFrameQueue.shared.request(item.id)
+            }
+            return nil
+        }
         // 生来没图的（115 库整批、本地没抽到帧）：走免账号兜底
         if let fallback = CoverStore.shared.cover(for: item) {
             return fallback

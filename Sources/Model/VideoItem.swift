@@ -1827,8 +1827,19 @@ struct VideoItem: Identifiable, Hashable {
             // 4.415：整库重算这档子事，最怕的就是把两个核吃满、主线程饿死。
             // 块从 240 降到 160、每块后的让路从 20ms 提到 35ms，
             // 并且「主线程已经卡过一次」时再多让 200ms —— 慢一点没关系，别让人觉得卡死。
-            let chunk = 160
+            // 4.477：**按时间分块**，不再按条数。
+            //
+            // 4.415 定的是「一块 160 条 · 每块歇 35ms」，那本账的前提是每条都一样便宜。
+            // 真机留痕（warm-block）打的是另一回事：有的块一块就要 5.6 秒
+            // （160 条 × 35ms，冷缓存下 `cheapMask` 里那几条片名/番号判定最贵），
+            // 一整块不许让路，主线程就在那儿饿着 —— 用户说的「进去卡一分钟」正是它。
+            // 现在一块最多烧 24ms（不够 24ms 也至少算一条），条数只作上限：
+            // 便宜的条目一块能过几十条，贵的条目一块就一条，
+            // 不管哪一段踩到慢的，最多 24ms 就让一次路。
+            let chunkCap = 160
+            let chunkBudget: Double = 0.024
             var i = 0
+            var lastSaveAt = CFAbsoluteTimeGetCurrent()
             // 4.418：这一轮有没有被「新的片单重建」顶掉。
             //
             // 顶掉这件事本身没错，错的是**顶掉的时机**：自检和真机上都出现过
@@ -1849,17 +1860,23 @@ struct VideoItem: Identifiable, Hashable {
                 // 一口气来控制，不再整段自杀。
                 if !Self.warmIsCurrent(token) { superseded = true; break }
                 let blockAt = CFAbsoluteTimeGetCurrent()
-                let end = min(i + chunk, list.count)
                 var part: [String: UInt64] = [:]
-                part.reserveCapacity(end - i)
-                for it in list[i..<end] {
+                part.reserveCapacity(chunkCap)
+                var doneInBlock = 0
+                while i < list.count, doneInBlock < chunkCap {
+                    let it = list[i]
                     // facts 还是要备（去重、封面、筛选用得到，而且它比「十四个区判定」便宜得多）
                     _ = it.facts
                     // 上一轮（或者刚才那一轮被顶掉之前）已经把位图算过的，不必再算一遍。
-                    if !already.isEmpty, already.contains(it.id) { continue }
-                    // 4.452：判定抽成 `cheapMask` —— 跟上面那条「小缺口快通道」用同一套，
-                    // 免得以后改单边（4.427 漏改过一次，整库建表永远跑不完）。
-                    part[it.id] = Self.cheapMask(it)
+                    if already.isEmpty || !already.contains(it.id) {
+                        // 4.452：判定抽成 `cheapMask` —— 跟上面那条「小缺口快通道」用同一套，
+                        // 免得以后改单边（4.427 漏改过一次，整库建表永远跑不完）。
+                        part[it.id] = Self.cheapMask(it)
+                    }
+                    i += 1
+                    doneInBlock += 1
+                    // 这一块已经烧过预算就收手，让主线程先过去。
+                    if CFAbsoluteTimeGetCurrent() - blockAt >= chunkBudget { break }
                 }
                 let stillCurrent: Bool = {
                     Self.maskLock.lock(); defer { Self.maskLock.unlock() }
@@ -1873,11 +1890,13 @@ struct VideoItem: Identifiable, Hashable {
                     return true
                 }()
                 if !stillCurrent { return }
-                i = end
                 // 4.415：定期落一份，别等整库跑完 —— 中途被收掉也能续。
                 // 4.429：**每块都存**（原来攒到 640 条一次）。1432 条的库一辈子到不了 640
                 // 的第 4 倍，报告里就成了「中途存 0 次」；存不下来，下一次开机必然从零重来。
-                if i % chunk == 0 {
+                // 4.477：块的长短不再按条数算，存盘改成**按时间**（满 1.5 秒存一次），
+                // 否则一趟要写几十次盘，I/O 又把主线程拽住。
+                if CFAbsoluteTimeGetCurrent() - lastSaveAt >= 1.5 {
+                    lastSaveAt = CFAbsoluteTimeGetCurrent()
                     // 4.416：这一轮没算「欧美TVB」那一位，落盘时一律记成「总账没就绪」，
                     // 否则下次开机读回来会被当成齐的，那一区永远空着。
                     Self.savePartial(list, catalogReady: false)
