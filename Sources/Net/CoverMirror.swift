@@ -184,6 +184,22 @@ enum CoverMirror {
         return hit
     }
 
+    /// 4.480：**这个地址是不是已经确认废掉的那一张。**
+    ///
+    /// 卡片取图失败会重试三次（0 / 2 / 5 秒）。镜像站缺图时回的是首页 HTML，
+    /// 属于**永久失败** —— 再等 2 秒、5 秒各拉一次纯属白等，一屏几十张失败的卡
+    /// 就是几十个任务各占 7 秒，主屏一直转圈、用户看着就是「封面不显示」。
+    /// 现在第一次失败就会被记进名单（`markMiss`），后面那两次直接跳过，
+    /// 立刻退到下一档（官网原址 / 115 截帧 / 占位卡）。
+    static func isKnownMiss(url: URL) -> Bool {
+        guard url.absoluteString.hasPrefix(dmmBase) else { return false }
+        let name = url.lastPathComponent
+            .replacingOccurrences(of: ".jpg", with: "")
+            .uppercased()
+        guard name.count >= 4 else { return false }
+        return isKnownMiss(name)
+    }
+
     private static func persistMissThrottled() {
         let now = CFAbsoluteTimeGetCurrent()
         missLock.lock()

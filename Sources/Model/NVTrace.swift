@@ -439,44 +439,113 @@ enum NVTrace {
         Darwin.close(fd)
     }
 
-    private static func appendBootTrace(_ line: String) {
+    private static func appendBootTrace(_ text: String) {
         guard let url = bootTraceURL else { return }
-        appendLine(line, to: url)
+        appendText(text, to: url)
     }
 
+    /// 4.480：**落盘改成「攒一批写一次」，主线程不再碰磁盘。**
+    ///
+    /// 以前每记一笔就是：两次 `open/write/close`（Documents 那份 + Caches 那份）
+    /// + 一次 `fsync` + 一次 `UserDefaults.set`（写一份 plist）+ 一次 `task_info`，
+    /// 而且整段还串在 `fileQ.sync` 上。启动和切区那几秒里有几十上百笔留痕
+    /// （`warm-block` / `list-stage` / `scan-one` …），主线程跟着一等就是好几秒，
+    /// 表现就是用户说的「打开卡住、手划不动、切区也卡」。
+    ///
+    /// 现在：主线程只往内存数组里追加一行（微秒级），后台 0.2 秒攒一批，
+    /// 一次 open/write/close 全写完，一批只 `fsync` 一次。
+    /// 看门狗读的本来就是内存里那个 `lastStepName`，卡死时照样能报「卡在哪一步」；
+    /// 崩溃那一路走的是独立的 `nvCrashWrite`（自己开 fd），不受这里影响。
+    private static let pendingLock = NSLock()
+    nonisolated(unsafe) private static var pendingLines: [String] = []
+    nonisolated(unsafe) private static var flushArmed = false
+    private static let flushQ = DispatchQueue(label: "nv.trace.flush", qos: .utility)
+    private static let lastLineLock = NSLock()
+    nonisolated(unsafe) private static var lastLineAt: CFAbsoluteTime = 0
+
     private static func write(_ line: String) {
-        // 4.339/389：先落一份到用户拿得到的地方（见 bootTraceURL 的注释），
-        // 再走内部日志。两份都失败，至少还有 Caches 那份。
-        appendBootTrace(line)
-        fileQ.sync {
-            guard let url = fileURL else { return }
-            if handle == nil {
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                }
-                // 4.329/378：老版本崩溃循环把这份日志写到过 **161MB**。
-                // 这种文件绝不能整份读进来数行数（读 161MB 本身就能把启动按住几秒、
-                // 顺带吃掉一百多兆内存）—— 超过 1.5MB 直接清掉重开。
-                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                let size = (attrs?[.size] as? Int) ?? 0
-                if size > 1_500_000 {
-                    try? FileManager.default.removeItem(at: url)
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                    lineCount = 0
-                } else {
-                    lineCount = (try? String(contentsOf: url, encoding: .utf8))?
-                        .split(separator: "\n", omittingEmptySubsequences: true).count ?? 0
-                }
-                handle = try? FileHandle(forWritingTo: url)
-                handle?.seekToEndOfFile()
-            }
-            guard let h = handle, let data = (line + "\n").data(using: .utf8) else { return }
-            h.write(data)
-            // 关键：不 fsync 的话，这一行还在内核缓冲区里，进程被收掉就没了
-            fsync(h.fileDescriptor)
-            lineCount += 1
-            if lineCount > maxLines { compact(url) }
+        pendingLock.lock()
+        pendingLines.append(line)
+        // 病态情况下（后台线程疯狂刷）别把内存吃光：只留最后一批
+        if pendingLines.count > 4000 { pendingLines.removeFirst(pendingLines.count - 4000) }
+        let needArm = !flushArmed
+        flushArmed = true
+        pendingLock.unlock()
+
+        // 「上次停在哪一步」要跨进程活着（`launchCheck` 读它），但一秒写一次就够 ——
+        // 以前每一笔都写一遍 UserDefaults，等于每一笔都在主线程上落一次盘。
+        let now = CFAbsoluteTimeGetCurrent()
+        lastLineLock.lock()
+        let due = now - lastLineAt >= 1.0
+        if due { lastLineAt = now }
+        lastLineLock.unlock()
+        if due { UserDefaults.standard.set(line, forKey: K.last) }
+
+        guard needArm else { return }
+        flushQ.asyncAfter(deadline: .now() + 0.2) { flushPending() }
+    }
+
+    /// 把攒着的那批一次写下去（后台队列上跑；App 退到后台时也主动叫一次）。
+    static func flushPending() {
+        pendingLock.lock()
+        let lines = pendingLines
+        pendingLines.removeAll(keepingCapacity: true)
+        flushArmed = false
+        pendingLock.unlock()
+        guard !lines.isEmpty else { return }
+        let text = lines.joined(separator: "\n") + "\n"
+        appendBootTrace(text)
+        fileQ.sync { appendInternal(text) }
+    }
+
+    /// 多行文本一次写进「文件」App 里那份（一次 open/write/close）。
+    private static func appendText(_ text: String, to url: URL, limit: Int = 2_000_000) {
+        let path = url.path
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        if let size = attrs?[.size] as? Int, size > limit {
+            try? FileManager.default.removeItem(at: url)
         }
+        var fd: Int32 = -1
+        path.withCString { p in
+            fd = Darwin.open(p, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        }
+        guard fd >= 0 else { return }
+        text.withCString { p in
+            _ = Darwin.write(fd, p, Darwin.strlen(p))
+        }
+        Darwin.close(fd)
+    }
+
+    /// 内部那份日志（Caches）：带行数上限，超过就压一次。
+    private static func appendInternal(_ text: String) {
+        guard let url = fileURL else { return }
+        if handle == nil {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            // 4.329/378：老版本崩溃循环把这份日志写到过 **161MB**。
+            // 这种文件绝不能整份读进来数行数（读 161MB 本身就能把启动按住几秒、
+            // 顺带吃掉一百多兆内存）—— 超过 1.5MB 直接清掉重开。
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? Int) ?? 0
+            if size > 1_500_000 {
+                try? FileManager.default.removeItem(at: url)
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+                lineCount = 0
+            } else {
+                lineCount = (try? String(contentsOf: url, encoding: .utf8))?
+                    .split(separator: "\n", omittingEmptySubsequences: true).count ?? 0
+            }
+            handle = try? FileHandle(forWritingTo: url)
+            handle?.seekToEndOfFile()
+        }
+        guard let h = handle, let data = text.data(using: .utf8) else { return }
+        h.write(data)
+        // 关键：不 fsync 的话，这一批还在内核缓冲区里，进程被收掉就没了。
+        // 一批一次就够（以前是一行一次）。
+        fsync(h.fileDescriptor)
+        lineCount += text.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+        if lineCount > maxLines { compact(url) }
     }
 
     /// 只留最后 160 行：排障用，不能越积越大拖慢启动

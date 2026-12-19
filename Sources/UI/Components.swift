@@ -220,6 +220,10 @@ struct CoverImage: View {
             // 重试窗口别拖太散：以前 0 / 3 / 9 秒，一张失败图要占着一个任务 12 秒，
             // 一屏 120 张全失败时就是几百个任务在后台排队 —— 老机器越滑越堵。
             for (i, wait) in [0.0, 2.0, 5.0].enumerated() {
+                // 4.480：这张地址已经确认是废的（镜像上没这部片，回的是首页 HTML），
+                // 后面那两次重试纯属白等 —— 直接退到下一档，别让一屏失败的卡
+                // 各占 7 秒。上层 `onPrimaryFail` 会接着往后挪一格。
+                if i > 0, CoverMirror.isKnownMiss(url: url) { break }
                 if wait > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                     if Task.isCancelled { return }

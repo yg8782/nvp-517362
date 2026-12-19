@@ -312,6 +312,9 @@ struct NightVaultApp: App {
                     // 磁力库每天自动更新：App 挂在后台好几天再打开，这一下就把片单换到当天
                     Task { await MagnetLibrary.shared.dailyRefreshIfNeeded() }
                 case .background:
+                    // 4.480：留痕现在是攒批写的（主线程不再 fsync），切走之前把攒着的那批
+                    // 一次性落盘 —— 否则进程被系统收掉时，最后几百毫秒的痕迹会丢。
+                    NVTrace.flushPending()
                     // 这一笔落下去，下次启动就不会把「正常切后台」误报成闪退
                     NVTrace.cleanExit()
                     // 4.336/386：这一轮算「活下来了」。启动熔断只看这一笔 ——

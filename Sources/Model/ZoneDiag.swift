@@ -358,6 +358,42 @@ enum ZoneDiag {
             out.append("这一区封面底子：带封面字段 \(withCoverField) 部 · 没有封面字段 "
                        + "\(noCoverField) 部（没字段的只能去片墙借，借不到就是占位） · 认得出番号 \(hasCode) 部")
         }
+        // 4.480：**这一区里被判进来的可疑条目，连番号 + 片名一起列出来。**
+        //
+        // 用户连着十几版都在说「区里混着欧美片 / 有码原档 / 广告片」，可报告里只有条数，
+        // 一张具体的卡都没有 —— 我这边只能对着截图猜，用户那边只能再截一次图。
+        // 现在直接把「谁进来了、凭什么进来的」写出来（每类最多 6 条）：
+        // 下一份报告一贴，该改哪几条一目了然，不用再来一轮。
+        let jpZones: Set<VaultCategory> = [.jasna, .ltx, .missav, .wumaweb,
+                                           .cloudLada, .cloudLtx, .cloudOther, .ltxLadaPack]
+        if jpZones.contains(category) {
+            var ad: [VideoItem] = []
+            var censored: [VideoItem] = []
+            var western: [VideoItem] = []
+            var noCode: [VideoItem] = []
+            for it in items where category.matches(it, favorites: favorites) {
+                if it.looksLikeAd { ad.append(it); continue }
+                if it.isCensoredJpOriginal { censored.append(it); continue }
+                if it.titleSaysWestern { western.append(it); continue }
+                if it.code.isEmpty && !it.looksJapanese { noCode.append(it) }
+            }
+            func brief(_ list: [VideoItem]) -> String {
+                list.prefix(6).map { it in
+                    let c = it.code.isEmpty ? "（无番号）" : it.code
+                    return "\(c) | \(it.title.prefix(34))"
+                }.joined(separator: " ／ ")
+            }
+            if ad.isEmpty && censored.isEmpty && western.isEmpty && noCode.isEmpty {
+                out.append("本区可疑条目：没有（广告 / 有码原档 / 欧美片 / 认不出番号，都是 0 条）")
+            } else {
+                out.append("本区可疑条目：广告 \(ad.count) · 有码原档 \(censored.count)"
+                           + " · 片名欧美 \(western.count) · 认不出番号 \(noCode.count)")
+                if !western.isEmpty { out.append("  · 片名像欧美片：" + brief(western)) }
+                if !censored.isEmpty { out.append("  · 有码原档：" + brief(censored)) }
+                if !ad.isEmpty { out.append("  · 广告 / 推广：" + brief(ad)) }
+                if !noCode.isEmpty { out.append("  · 认不出番号：" + brief(noCode)) }
+            }
+        }
         // 4.454：**卡顿看护（用户报「打开就卡住 / 切区卡 / 手划失灵」）。**
         //
         // 之前几版查卡顿全靠猜：报告里只有功能数字，没有一行说「这一轮主线程被按住过没有」。
