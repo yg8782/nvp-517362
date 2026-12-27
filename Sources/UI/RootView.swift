@@ -107,6 +107,7 @@ struct RootView: View {
                         categoryBar
                     }
                     filterBar
+                    orderBar
                     // MissAV 区按番号搜索时，站上还在现搜：给一行实话，
                     // 免得用户以为「就这几条，搜不到」。
                     if store.section == .home, store.category == .missav, store.missavSearching {
@@ -1126,6 +1127,32 @@ struct RootView: View {
             return store.category == .local
         }
         return true
+    }
+
+    /// **分区排序条（4.481 · 照 ZakaTV 成人A片区的做法搬过来）**
+    ///
+    /// 用户口径：「两个排序，最近更新与发行日期，需要切换时用手点就能切换」。
+    /// 纯本地重排：点下去立刻换序，不重新联网、不重新取片单。
+    /// 两颗都不亮 = 这一区还是它原本的默认顺序（MissAV 发行日、LTXDA 加入时间…）。
+    private var orderBar: some View {
+        Group {
+            if store.section == .home && store.category != .local {
+                HStack(spacing: 7) {
+                    ForEach([ZoneOrder.recent, ZoneOrder.release]) { m in
+                        FilterChip(title: m.title, selected: store.order == m) {
+                            store.order = (store.order == m) ? .auto : m
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Text("\(visibleItems.count) 部")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.dim.opacity(0.8))
+                        .fixedSize()
+                }
+                .padding(.horizontal, 26)
+                .padding(.bottom, 10)
+            }
+        }
     }
 
     private var filterBar: some View {

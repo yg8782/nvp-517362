@@ -144,6 +144,13 @@ final class AppStore: ObservableObject {
     /// 女优筛选（日本区三个专区的自动识别结果）
     @Published var actress: String = "" { didSet { invalidateFilter() } }
 
+    /// **分区排序（照 ZakaTV 成人A片区的做法搬过来）**
+    ///
+    /// 用户口径：「两个排序，最近更新与发行日期，需要切换时用手点就能切换」。
+    /// auto = 不动这个区原来的默认顺序（MissAV 按发行日、LTXDA 合集按加入时间…），
+    /// 这样老用户看到的还是他习惯的那一版，点了才变。
+    @Published var order: ZoneOrder = .auto { didSet { invalidateFilter() } }
+
     @Published var favorites: Set<String> = [] { didSet { invalidateFilter() } }
     @Published var history: [String: WatchRecord] = [:] { didSet { invalidateFilter() } }
 
@@ -2759,6 +2766,17 @@ final class AppStore: ObservableObject {
         // 不管从哪个入口进都该按加入时间新 → 旧。
         if category == .ltxLadaPack {
             list = Self.sortedByAdded(list)
+        }
+
+        // **用户手点的排序（4.481）**：顶上两个键点了就按那个重排，纯本地、不重新联网。
+        // auto 时保持上面各区的老规矩（MissAV 发行日 / LTXDA 加入时间 / 其余原顺序）。
+        switch order {
+        case .auto:
+            break
+        case .recent:
+            list = Self.sortedByAdded(list)
+        case .release:
+            list = sortedNewerFirst(list)
         }
         stage.final = list.count
         lastListStages = stage

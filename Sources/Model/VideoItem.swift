@@ -3605,6 +3605,30 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     }
 }
 
+/// 分区顶上那两个排序键（照 ZakaTV 成人A片区的做法搬过来）
+///
+/// 以前每个区排什么序是写死的：MissAV 按发行日期、LTXDA 合集按加入时间、
+/// 其余按片库原顺序。用户想换一种看就得等改版。现在顶栏摆两个键，手指点一下就换，
+/// 纯本地重排，不重新联网。
+enum ZoneOrder: String, CaseIterable, Identifiable {
+    /// 没点过 —— 沿用这个区原本的默认顺序（各区的老规矩不变）
+    case auto
+    /// 最近更新：按「本机第一次扫到它 / 加入网盘」的时间，新 → 旧
+    case recent
+    /// 发行日期：按片子本身的发售日，新 → 旧
+    case release
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "默认"
+        case .recent: return "最近更新"
+        case .release: return "发行日期"
+        }
+    }
+}
+
 /// 主屏筛选条里的画质
 enum QualityFilter: String, CaseIterable, Identifiable {
     case all
