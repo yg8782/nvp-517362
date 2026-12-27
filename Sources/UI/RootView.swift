@@ -597,10 +597,15 @@ struct RootView: View {
         // 2026-11-28：按用户要求拿掉「XXXClub 在线」这一格（tab 消失，不再进片墙页）。
         // 注意只删界面入口：片墙那份数据还在后台跑（`XxxClub.shared` 的封面预热），
         // 欧美区和片墙借封面的那几条路照旧能用。
+        // 4.481：照 ZakaTV 成人A片区那批女优区，把另外五位也补进分区列表
+        // （Angel Youngs / Lexi Luna / Savvy Suxx / Amber Moore / Penny Barber）。
+        // 判据跟 Melissa / Jessi 一样：目录标签优先，标签没打上按片名认人。
         let list: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
                                      .kakaSub, .eutvb, .eutvbPack,
-                                     .melissa, .jessi, .sophia, .ltxLadaPack, .local,
-                                     .cloud115]
+                                     .melissa, .jessi, .sophia,
+                                     .angelYoungs, .lexiLuna, .savvySuxx,
+                                     .amberMoore, .pennyBarber,
+                                     .ltxLadaPack, .local, .cloud115]
         return list
     }
 

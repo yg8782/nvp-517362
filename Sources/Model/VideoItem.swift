@@ -2856,7 +2856,9 @@ struct VideoItem: Identifiable, Hashable {
     ///   · 里面有 FC2
     /// 认不出来的照旧空着，宁可空着也不乱认。
     /// 那几个「按 115 目录名打上去」的欧美演员名。目录归错了就会串到日本番号片上。
-    static let crossActorLabels: Set<String> = ["Melissa Stratton", "Jessi Rae", "Sophia Locke"]
+    static let crossActorLabels: Set<String> = ["Melissa Stratton", "Jessi Rae", "Sophia Locke",
+                                                  "Angel Youngs", "Lexi Luna", "Savvy Suxx",
+                                                  "Amber Moore", "Penny Barber"]
 
     /// 日本番号片的错标自愈（见 init 里的调用）。
     ///
@@ -3248,6 +3250,15 @@ enum VaultCategory: String, CaseIterable, Identifiable {
     /// 条目不在片单里，在 `SophiaSpecial` 那份内置表里，走独立页面渲染。
     case sophia
     case milfy
+    /// **4.481：照 ZakaTV 成人A片区那批女优区补进来的五个。**
+    ///
+    /// 判据跟 Melissa / Jessi 一模一样：115 扫盘按目录名打的标签优先，
+    /// 标签没打上就按片名/真文件名认人（`mentionsActorName`），日本番号片照旧挡住。
+    case angelYoungs
+    case lexiLuna
+    case savvySuxx
+    case amberMoore
+    case pennyBarber
     case local
     case favorite
 
@@ -3297,6 +3308,8 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         // （Jasna 区第一张卡就是 `sweetsinner.26.02.03.melissa.stratton.stepmother.seductions`），
         // 只是扫盘那一轮没把「Melissa Stratton」这个目录标打上，位表那一行就永远是 0。
         case .jasna, .ltx, .missav, .melissa, .jessi: return true
+        // 4.481：新补的五位女优区也走「标签 + 片名认人」，不走位表
+        case .angelYoungs, .lexiLuna, .savvySuxx, .amberMoore, .pennyBarber: return true
         default: return false
         }
     }
@@ -3340,6 +3353,11 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .jessi:       return "Jessi Rae"
         case .sophia:      return "Sophia Locke"
         case .milfy:       return "MILFY"
+        case .angelYoungs: return "Angel Youngs"
+        case .lexiLuna:    return "Lexi Luna"
+        case .savvySuxx:   return "Savvy Suxx"
+        case .amberMoore:  return "Amber Moore"
+        case .pennyBarber: return "Penny Barber"
         case .local:       return "本地视频"
         case .favorite:    return "我的收藏"
         }
@@ -3374,6 +3392,11 @@ enum VaultCategory: String, CaseIterable, Identifiable {
         case .jessi:       return "flame.fill"
         case .sophia:      return "heart.circle.fill"
         case .milfy:       return "crown.fill"
+        case .angelYoungs: return "sparkles.rectangle.stack"
+        case .lexiLuna:    return "sparkles"
+        case .savvySuxx:   return "star.circle"
+        case .amberMoore:  return "sparkle"
+        case .pennyBarber: return "heart.fill"
         case .local:       return "folder.badge.plus"
         case .favorite:    return "heart.fill"
         }
@@ -3597,6 +3620,31 @@ enum VaultCategory: String, CaseIterable, Identifiable {
             return false
         case .milfy:
             return item.tags.contains("MILFY") || item.label.uppercased() == "MILFY"
+        case .angelYoungs:
+            // 照 Melissa / Jessi 那套：目录标签优先，标签没打上就按片名认人，
+            // 日本番号片一律挡住（目录归错时不会把日片串进来）。
+            if item.tags.contains("Angel Youngs") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Angel Youngs")
+        case .lexiLuna:
+            // 照 Melissa / Jessi 那套：目录标签优先，标签没打上就按片名认人，
+            // 日本番号片一律挡住（目录归错时不会把日片串进来）。
+            if item.tags.contains("Lexi Luna") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Lexi Luna")
+        case .savvySuxx:
+            // 照 Melissa / Jessi 那套：目录标签优先，标签没打上就按片名认人，
+            // 日本番号片一律挡住（目录归错时不会把日片串进来）。
+            if item.tags.contains("Savvy Suxx") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Savvy Suxx")
+        case .amberMoore:
+            // 照 Melissa / Jessi 那套：目录标签优先，标签没打上就按片名认人，
+            // 日本番号片一律挡住（目录归错时不会把日片串进来）。
+            if item.tags.contains("Amber Moore") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Amber Moore")
+        case .pennyBarber:
+            // 照 Melissa / Jessi 那套：目录标签优先，标签没打上就按片名认人，
+            // 日本番号片一律挡住（目录归错时不会把日片串进来）。
+            if item.tags.contains("Penny Barber") { return !item.looksJapanese }
+            return !item.looksJapanese && item.mentionsActorName("Penny Barber")
         case .local:
             return item.source == "local"
         case .favorite:
