@@ -168,6 +168,9 @@ targets:
       # 换到了下次进列表就是新图 —— 不列的话永远停在包里这张。
       - path: Resources/covers_low.json
       - path: Resources/vixen-group.json
+      # 4.482：欧美片（8 大系列 / 女优区）没有番号，按片名词表查包内封面。
+      # 键是「片名切词后排序拼接」，算法在 CoverBundle.westernKey，跟打包脚本一致。
+      - path: Resources/covers_western.json
       - path: Resources/fonts
         type: folder
     preBuildScripts:
@@ -201,8 +204,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.481.0"
-        CURRENT_PROJECT_VERSION: "549"
+        MARKETING_VERSION: "4.483.0"
+        CURRENT_PROJECT_VERSION: "551"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

@@ -205,7 +205,7 @@ enum ZoneDiag {
         //
         // 现在只在这里算「这一区到底命中哪 600 条」——纯查表 / 纯字符串，不碰任何
         // 主线程状态（后台预热本来就在跑同一套），算完再回主线程问封面缓存。
-        let hits: [VideoItem] = await Task.detached(priority: .userInitiated) {
+        let hits: [VideoItem] = await Task.detached(priority: .utility) {
             var out: [VideoItem] = []
             out.reserveCapacity(min(600, items.count))
             for it in items {
@@ -237,7 +237,7 @@ enum ZoneDiag {
             }
         }
         NVTrace.note("diag-cover · 命中 \(hits.count) 条 · 封面采样 \(coverSampled) 条（预算 120ms）")
-        return await Task.detached(priority: .userInitiated) {
+        return await Task.detached(priority: .utility) {
             build(category: category, items: items, favorites: favorites, shown: shown,
                   listCount: listCount, removedIDs: removedIDs,
                   version: version, build: verBuild, device: device, weeklyNote: weekly,
@@ -512,7 +512,17 @@ enum ZoneDiag {
         var weekly = 0, pack = 0, cn = 0, noStudio = 0
         var noStudioList: [String] = []
         var removedInZone = 0
+        // 4.483：**每两千条歇 2ms，把核让出来。**
+        //
+        // 12-27 那份报告里 `点诊断：30461ms · 其中主线程卡 869ms` → 判定不通过。
+        // 这一段（连同上一层的 `Task.detached`）本来就已经不在主线程上跑，
+        // 卡的不是它「在主线程」，是它**把一个核占满了**：这台机器两个核，
+        // 诊断这一路连跑十几秒，主线程偶尔得等它一个时间片才转得动 —— 探针就记一次 869ms。
+        // 每两千条松 2ms（整轮多花二十几毫秒），主线程就总有核可用。
+        var tick = 0
         for it in items {
+            tick += 1
+            if tick % 2000 == 0 { Thread.sleep(forTimeInterval: 0.002) }
             let mask = it.inZone(category, favorites: favorites, snapshot: snap)
             if mask { maskHit += 1 }
             if mask, removedIDs.contains(it.id) { removedInZone += 1 }

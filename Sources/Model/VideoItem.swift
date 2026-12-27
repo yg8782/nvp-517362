@@ -2161,11 +2161,33 @@ struct VideoItem: Identifiable, Hashable {
     /// 归一成「小写 + 标点当空格」以后按整词比，连写（`jessirae`）再单独比一次。
     /// 不碰 tags、不碰番号：日本番号片由调用方用 `looksJapanese` 挡住。
     func mentionsActorName(_ name: String) -> Bool {
-        let hay = Self.actorHaystack(self)
-        guard !hay.loose.isEmpty else { return false }
+        guard !name.isEmpty else { return false }
         let want = name.lowercased()
         let wantTight = want.replacingOccurrences(of: " ", with: "")
         if wantTight.isEmpty { return false }
+
+        // 4.483：**先用第一个词做一次不建串的粗筛。**
+        //
+        // 这一段在 Melissa / Jessi 两格是对**整库**两万五千条逐条跑的（`isTagDirect`
+        // 不走位表）。老写法每条都要 `actorHaystack`：小写、逐 unicodeScalar 归一、
+        // 两趟 replacingOccurrences、再拼一个紧凑串 —— 第一次进这两个区（缓存冷）
+        // 就是 651ms / 639ms 那两笔，全压在主线程上。
+        //
+        // 可是「片名里认得出这个人」这件事，最终判据（loose / tight contains）成立时，
+        // 她的**第一个词必然原样出现在片名或真文件名里**（大小写不论）——
+        // `Melissa.Stratton`、`melissastratton`、`Melissa Stratton` 都成立。
+        // 所以先拿第一个词做一次 caseInsensitive 子串扫描：命中的几十条才去建归一化串，
+        // 其余两万四千多条一次分配都没有。
+        //
+        // ⚠️ 这不会漏判：只要 loose 或 tight 命中，第一个词就一定先在原串里出现过。
+        let head = name.split(separator: " ").first.map(String.init) ?? name
+        if head.isEmpty { return false }
+        let rawHit = title.range(of: head, options: .caseInsensitive) != nil
+            || fileName.range(of: head, options: .caseInsensitive) != nil
+        guard rawHit else { return false }
+
+        let hay = Self.actorHaystack(self)
+        guard !hay.loose.isEmpty else { return false }
         if hay.loose.contains(want) { return true }
         return hay.tight.contains(wantTight)
     }
@@ -3697,10 +3719,23 @@ enum QualityFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return true
         case .uhd:
-            return item.res.uppercased().contains("4K") || item.playPath.contains("/4k/")
+            // 4.483：`uppercased()` 每条都新建一次字符串，两万五千条点一下就几百毫秒。
+            // 大小写不敏感的子串扫描不分配（跟原来的语义一致：4K / 4k / UHD 都算）。
+            return item.res.range(of: "4k", options: .caseInsensitive) != nil
+                || item.playPath.contains("/4k/")
         case .fhd:
-            let hay = (item.res + " " + item.title + " " + item.tags.joined(separator: " ")).lowercased()
-            return hay.contains("1080") || hay.contains("fhd")
+            // 4.483：老写法把 `res + title + tags.joined` 拼成一个大串再 `lowercased()` ——
+            // 一条一次整串重分配，整库就是几百毫秒，而且筛选条一点就全跑一遍。
+            // 现在逐个字段直接扫，不拼、不转大小写。
+            if item.res.range(of: "1080", options: .caseInsensitive) != nil { return true }
+            if item.res.range(of: "fhd", options: .caseInsensitive) != nil { return true }
+            if item.title.range(of: "1080", options: .caseInsensitive) != nil { return true }
+            if item.title.range(of: "fhd", options: .caseInsensitive) != nil { return true }
+            for t in item.tags {
+                if t.range(of: "1080", options: .caseInsensitive) != nil { return true }
+                if t.range(of: "fhd", options: .caseInsensitive) != nil { return true }
+            }
+            return false
         }
     }
 }

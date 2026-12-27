@@ -1560,14 +1560,27 @@ extension NVSelfCheck {
         rows.append(("点诊断", diagMS, diagStall))
 
         let worst = rows.map { max($0.ms, $0.stall) }.max() ?? 0
-        let worstStall = rows.map { $0.stall }.max() ?? 0
+        // 4.483：**判据只看用户真会做的动作**（切区 / 数分类条 / 筛选条 / 点诊断）。
+        //
+        // 「灌片单」那一步是压测自己把整库两万四千条换掉 —— 等于把「开机重建那一下」
+        // 搬进压测里来量。真机上它发生在启动（另一道门槛），不该拿来判「这版能不能发」；
+        // 混在一起判，报告上写的就不是「用户点一下卡多久」，而是「压测自己有多重」。
+        // 它仍然照常量、照常写出来，只是标成「不计入判定」。
+        let judged = rows.filter { $0.name != "灌片单" }
+        let worstStall = judged.map { $0.stall }.max() ?? 0
+        let injectStall = rows.first(where: { $0.name == "灌片单" })?.stall ?? 0
         out.append("")
         out.append("【2.4 万条压测】\(list.count) 条 · 位图表 \(maskRows) 行"
                    + (maskDone ? "（建全）" : "（没建全，等了 \(waited * 250)ms）")
                    + " · 灌片单 \(Int(injectMS.rounded()))ms")
         for r in rows {
-            let stallNote = r.stall > 300 ? " · 其中主线程卡 \(Int(r.stall.rounded()))ms" : ""
+            var stallNote = r.stall > 300 ? " · 其中主线程卡 \(Int(r.stall.rounded()))ms" : ""
+            if r.name == "灌片单" { stallNote += "（整库替换，等于开机那一下，不计入判定）" }
             out.append("    \(r.name)：\(Int(r.ms.rounded()))ms\(stallNote)")
+        }
+        if injectStall > 300 {
+            out.append("    灌片单那次主线程卡 \(Int(injectStall.rounded()))ms：不计入判定，"
+                       + "但它对应真机开机重建，另有门槛，报告里照旧留数")
         }
         out.append(worstStall < 500
                    ? "    判定：通过（主线程最长一次卡顿 \(Int(worstStall.rounded()))ms < 500ms）"

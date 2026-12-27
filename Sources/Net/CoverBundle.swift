@@ -81,8 +81,9 @@ enum CoverBundle {
     /// 所以解不出就交给上层继续走原链路。
     static func url(for item: VideoItem) -> URL? {
         let code = CoverStore.mirrorCode(for: item)
-        guard !code.isEmpty, let u = url(forCode: code) else { return nil }
-        return u
+        if !code.isEmpty, let u = url(forCode: code) { return u }
+        // 4.482：欧美片没有番号，退一步按片名词表查（8 大系列 / 女优区那几格）
+        return westernURL(for: item.displayTitle)
     }
 
     /// 这张是不是「只有小图」的兜底封面
@@ -92,5 +93,67 @@ enum CoverBundle {
 
     static func isBundled(_ raw: String) -> Bool {
         url(forCode: raw) != nil
+    }
+
+    // MARK: - 欧美片：没有番号，按片名词表查（4.482）
+
+    /// 欧美片（8 大系列 / 女优区那几格）没有番号，`covers/<番号>.jpg` 那套查不到它们。
+    /// 这里再挂一张表：打包时用 `covers_western.json` 记下「片名词表 → 包内文件名」，
+    /// 键的算法跟做包那支脚本**逐条一致**（小写、抹发行日期、切词、去画质/厂牌/连接词、
+    /// 去重排序后拼起来）。两边只要有一处不一致，图在包里也会查不到。
+    private static let westernIndex: [String: String] = {
+        guard let u = Bundle.main.url(forResource: "covers_western", withExtension: "json"),
+              let d = try? Data(contentsOf: u),
+              let m = try? JSONDecoder().decode([String: String].self, from: d) else { return [:] }
+        return m
+    }()
+
+    /// 判同一部片时要抹掉的词（画质 / 封装 / 下载器尾巴 / 连接词）。
+    private static let westernNoise: Set<String> = [
+        "mp4", "mkv", "avi", "wmv", "mov", "m4v", "wrb", "nfo", "torrent", "torr",
+        "sample", "trailer", "1080p", "2160p", "720p", "480p", "4k", "uhd", "fhd", "hdr",
+        "x264", "x265", "hevc", "h264", "aac", "web", "webdl", "dl", "uncensored",
+        "leak", "www", "com", "hhd800", "la", "98t", "489155",
+        "kakasp", "rarbg", "rbg", "xxx", "scene", "clip", "restored", "prob4", "prob3",
+        "iris2", "iris3", "ixiume",
+        "fetish", "p2p", "nbq", "wrb", "p2b", "xc", "ssa", "jpg", "png",
+        "leaked", "full", "hq", "shq", "sub", "eng",
+        "and", "with", "the", "of", "in", "on", "at", "to", "for", "feat", "ft"
+    ]
+
+    /// 片名 → 查表用的键。跟打包脚本同一套规则，别单方面改这里。
+    static func westernKey(_ raw: String) -> String {
+        var s = raw.lowercased()
+        // 发行日期：四位年或两位年 + 月 + 日，分隔符 . - _ 或空格
+        if let re = try? NSRegularExpression(
+            pattern: "(?<![0-9])(?:20[0-9]{2}|[0-9]{2})[._\\- ]([0-9]{2})[._\\- ]([0-9]{2})(?![0-9])") {
+            let full = NSRange(location: 0, length: (s as NSString).length)
+            s = re.stringByReplacingMatches(in: s, range: full, withTemplate: " ")
+        }
+        // 切词：只认 ASCII 字母和数字（跟脚本的 [a-z0-9]+ 一致）
+        var toks: [String] = []
+        var cur = ""
+        for ch in s {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                toks.append(cur)
+                cur = ""
+            }
+        }
+        if !cur.isEmpty { toks.append(cur) }
+        var set: Set<String> = []
+        for t in toks where !westernNoise.contains(t) && !WesternScene.brands.contains(t) {
+            set.insert(t)
+        }
+        return set.sorted().joined(separator: " ")
+    }
+
+    /// 欧美片这条的包内封面（查不到就是 nil，界面照旧走联网那条）。
+    static func westernURL(for title: String) -> URL? {
+        guard let root else { return nil }
+        let k = westernKey(title)
+        guard !k.isEmpty, let name = westernIndex[k] else { return nil }
+        return root.appendingPathComponent(name)
     }
 }
