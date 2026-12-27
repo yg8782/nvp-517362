@@ -2279,15 +2279,16 @@ private struct StudioWeeklyCard: View {
                     .font(.system(size: 13.5))
                     .foregroundColor(Theme.text)
             }
-            Toggle(isOn: Binding(get: { allow1080 }, set: { v in
-                allow1080 = v
-                StudioWeekly.allow1080 = v
-            })) {
+            // 画质：这一条按用户要求写死 —— 8 大厂每天抓的那批，画质必须是 4K。
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(Theme.gold)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("没有 4K 时收 1080P")
+                    Text("画质：只收 4K")
                         .font(.system(size: 13.5))
                         .foregroundColor(Theme.text)
-                    Text("默认关。开着的话会抓一批 1080 进来，但「欧美TVB」只放 4K，那批在区里看不到。")
+                    Text("每天这一趟只认 4K，没有 4K 的片子这一轮先不收（1080 / 720 / 480 一律不进）。\n「4K」按种子体积再卡一道（低于下面那个 MB 数的不算 4K，是挂了 4K 的皮）。")
                         .font(.system(size: 11))
                         .foregroundColor(Theme.dim.opacity(0.7))
                         .fixedSize(horizontal: false, vertical: true)

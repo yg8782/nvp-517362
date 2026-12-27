@@ -210,13 +210,14 @@ final class StudioWeekly: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: Key.allow4K) }
     }
 
-    /// 没有 4K 时收 1080P。默认关（v291 起）。
+    /// 没有 4K 时收 1080P —— **4.481 起写死「不收」**。
+    ///
+    /// 用户口径：「有一条画质必须抓 4K 画质的」。以前这是个开关（默认关），
+    /// 但开着就会抓一批 1080 进来，而「欧美TVB」这一区只放 4K，那批在区里根本看不到，
+    /// 等于白跑一趟还占了离线队列。现在直接从代码层关死，设置页那一项也换成了说明。
     static var allow1080: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: Key.allow1080) == nil { return false }
-            return UserDefaults.standard.bool(forKey: Key.allow1080)
-        }
-        set { UserDefaults.standard.set(newValue, forKey: Key.allow1080) }
+        get { false }
+        set { UserDefaults.standard.removeObject(forKey: Key.allow1080) }
     }
 
     /// 离线保存目录（"0" = 网盘根目录）
