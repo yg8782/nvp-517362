@@ -1412,7 +1412,8 @@ final class XxxClub: ObservableObject {
         if let cur = coverLease[k] {
             return cur == owner || Self.sameLeaseFilm(cur, owner)
         }
-        if coverLease.count > 20_000 { coverLease.removeAll(keepingCapacity: true) }
+        // 4.484：片墙卡片三千多张 + 欧美各区的借用，20k 太紧；放宽后不再反复清空
+        if coverLease.count > 80_000 { coverLease.removeAll(keepingCapacity: true) }
         coverLease[k] = owner
         return true
     }
@@ -1459,7 +1460,8 @@ final class XxxClub: ObservableObject {
                     ? raw : nil
             }
         coverMemoLock.lock()
-        if coverMemo.count > 12_000 { coverMemo.removeAll(keepingCapacity: true) }
+        // 4.484：真机片库两万五，12k 的上限等于「一开机就整表清空一次」
+        if coverMemo.count > 80_000 { coverMemo.removeAll(keepingCapacity: true) }
         coverMemo[mk] = found ?? ""
         coverMemoLock.unlock()
         return found
@@ -1630,7 +1632,7 @@ final class XxxClub: ObservableObject {
                 if found == nil { found = coverDateLocked(title: one.title, studio: one.studio, date: one.date) }
                 let value = found ?? ""
                 coverMemoLock.lock()
-                if strictMemo.count > 20_000 { strictMemo.removeAll(keepingCapacity: true) }
+                if strictMemo.count > 80_000 { strictMemo.removeAll(keepingCapacity: true) }
                 strictMemo[mk] = value
                 coverMemoLock.unlock()
                 computed += 1

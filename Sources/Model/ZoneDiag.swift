@@ -399,6 +399,19 @@ enum ZoneDiag {
         // 之前几版查卡顿全靠猜：报告里只有功能数字，没有一行说「这一轮主线程被按住过没有」。
         // 批活闸（HeavyGuard）本来就在盯着主线程，只是结论只在设置里的日志里。
         // 现在把它摆到诊断头上：轻量模式开没开、这一轮有没有被掐、最近一次掐在干什么。
+        // 4.484：**帧级卡顿。** 上面那行只管「被按住 ≥300ms」。用户嘴里的卡是
+        // 50~100ms 的掉帧 —— 这一段是它能被看见的唯一地方（真机报告里会有）。
+        let fz = NVFrameProbe.shared
+        let fcur = fz.summary(zone: category.title)
+        out.append("帧级卡顿（这一区）：" + fz.line(zone: category.title)
+                   + (fcur.frames == 0 ? "（探针刚起来，划两下再看）" : ""))
+        out.append("帧级卡顿（全程）：" + fz.line())
+        let frecent = fz.recent.filter { $0.ms > 100 }.suffix(4)
+        if !frecent.isEmpty {
+            out.append("  顿得最明显的几下：" + frecent.map {
+                String(format: "%.0fms（%@）", $0.ms, $0.zone)
+            }.joined(separator: " / "))
+        }
         out.append("卡顿看护：" + (HeavyGuard.lightMode
                                   ? "轻量模式开着（上次批活把界面按死过，顶栏可恢复）"
                                   : "正常（批活全开）")

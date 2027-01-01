@@ -1711,6 +1711,17 @@ struct RootView: View {
                     await store.reload()
                 }
             }
+            // 4.484：**手指在动，就告诉主库一声。**
+            //
+            // 以前「切区 / 后台补位 / 补图」触发的整库重算是不看时机的：正划着，
+            // 后台一拍下来，主线程就得把两万五千条重新筛 + 去重 + 排序（真机 0.3~1.2 秒），
+            // 手感就是「划着划着突然不动了」。现在手势一动就记一笔，
+            // 那段时间里列表只交缓存、不重算，松手之后自然补上。
+            // 用 simultaneousGesture 是为了不打搅滚动本身：它只是「顺便听一下」。
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { _ in store.noteUserInteraction() }
+            )
             .onAppear {
                 CoverStore.shared.claimAll(Array(visibleItems.prefix(80)))
                 // 收藏页：一进来就自己把缺的封面 / 缺的卡片补一遍，

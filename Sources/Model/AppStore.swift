@@ -98,6 +98,9 @@ final class AppStore: ObservableObject {
                 if !actress.isEmpty { actress = "" }
             }
             invalidateFilter()
+            // 4.484：帧探针按区记账 —— 换区就换桶，这样真机那份诊断能写清
+            // 「是哪一区在顿」，而不是一个笼统的总数。
+            NVFrameProbe.shared.beginZone(category.title)
             // 切进 MissAV 区、搜索框里又有词：让站上现搜一遍（别的区不搜）
             kickMissavSearch(appliedQuery)
         }
@@ -360,6 +363,50 @@ final class AppStore: ObservableObject {
     /// 现在只有签名对得上才用缓存，对不上就当场重算。
     private var filterCacheSig: String = ""
     private var filterDirty = true
+    /// 4.484：缓存插入顺序（淘汰用）。以前超 40 份就 `removeAll` ——
+    /// 两万五千条的库上，一次整表清空 = 接下来二十几个区全部重新整库筛一遍，
+    /// 就是用户说的「全区都卡」。现在只按顺序淘汰最老的那几份，当前区永远留着。
+    private var filterCacheOrder: [String] = []
+    /// 4.484：**每个区上一次算好的那一份**（不看画质/搜索/版本，只按「页|区」存）。
+    /// 用户手指还在滑动时，宁可先给他这一份旧的，也不在主线程上算一秒新的。
+    /// 松手之后下一次取数自然会重算，那时算出来的就是新的。
+    private var zoneFallback: [String: [VideoItem]] = [:]
+    /// 4.484：**用户正在滑动的截止时刻。** 这之前不允许在主线程上整库重算 ——
+    /// 一次「切区 / 补位 / 补图」触发的重算是 0.3~1.2 秒（真机两万五千条），
+    /// 正划着的时候撞上一次，手感就是「手划不动」。
+    private var userInteractingUntil: CFAbsoluteTime = 0
+
+    /// 手指在动（滑动 / 拖动）。`RootView` 的滚动区每次手势变化喊一声。
+    func noteUserInteraction() {
+        let now = CFAbsoluteTimeGetCurrent()
+        // 只往后推，不会因为一次手势结束就立刻放开：+0.35 秒是留给惯性滚动的
+        let until = now + 0.35
+        if until > userInteractingUntil { userInteractingUntil = until }
+    }
+
+    /// 现在是不是处在「手指还在动」的窗口里
+    var isUserInteracting: Bool {
+        CFAbsoluteTimeGetCurrent() < userInteractingUntil
+    }
+
+    /// 手指停了之后再叫一屏 —— 缓过来的那一次重算就发生在这里。
+    /// 只在真有需要时排一次（`deferredRefreshPending` 挡重复排队）。
+    private var deferredRefreshPending = false
+    private func scheduleDeferredRefresh() {
+        guard !deferredRefreshPending else { return }
+        deferredRefreshPending = true
+        let delay = max(0.2, userInteractingUntil - CFAbsoluteTimeGetCurrent() + 0.25)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.deferredRefreshPending = false
+            if self.isUserInteracting {
+                self.scheduleDeferredRefresh()
+                return
+            }
+            self.objectWillChange.send()
+        }
+    }
+
     /// 上一次「这一区算出来是空的」是什么时候。
     /// 4.455：空结果留 2 秒再重算 —— 见 `filtered()` 里那段注释（每帧整库重算就是「手划不动」）。
     private var emptyCacheAt: CFAbsoluteTime = 0
@@ -374,6 +421,13 @@ final class AppStore: ObservableObject {
     /// A10X 上这一下就是肉眼可见的一顿；切回上一个区也一样重算。
     /// 现在每个组合算一次就存着，来回切是直接拿现成的（最多留 10 组，超出整批丢掉）。
     private var filterCacheDict: [String: [VideoItem]] = [:]
+    /// 4.484：「去重的精度变了」的版本号（预热跑完，`identity` 从便宜钥匙换成完整版）。
+    ///
+    /// 以前这件事是靠「把 40 份区列表全清空」来表达的。可它跟位表换版是两回事：
+    /// 换版只是让旧列表「可能少几条」，而这里只是「同一部片的两张卡能并成一张」。
+    /// 清空的代价却是接下来每进一个区都整库重算一遍。现在改成签名里带一个数：
+    /// 变了就自然 miss，旧的还留着当占位。
+    private var dedupeRev = 0
 
     private func filterSignature() -> String {
         // 4.455：**签名里必须带「位表版本」和「片库版本」。**
@@ -383,7 +437,7 @@ final class AppStore: ObservableObject {
         // 现在把它们编进签名：谁变了就只是那一组失效，其余的照用。
         "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)"
             + "|\(appliedQuery)|\(favorites.count)|\(hiddenKeys.count)|\(items.count)|\(missavHits.count)"
-            + "|m\(VideoItem.maskGeneration)|r\(CloudLibrary.shared.dataRevision)"
+            + "|m\(VideoItem.maskGeneration)|r\(CloudLibrary.shared.dataRevision)|d\(dedupeRev)"
     }
 
     /// 列表签名（主屏靠它判断要不要重新排队补封面）
@@ -562,7 +616,12 @@ final class AppStore: ObservableObject {
                 // 手划几分钟不动」——界面没死，是在反复重算整库。
                 // 补位在后台慢慢来，界面这边 3 秒收一次就够：慢一点没关系，别把人按死。
                 let now = CFAbsoluteTimeGetCurrent()
-                let wait = 3.0 - (now - self.lastZoneFillRefresh)
+                var wait = 3.0 - (now - self.lastZoneFillRefresh)
+                // 4.484：手指还在动就继续往后推。补位是后台慢慢补的，
+                // 晚两秒铺上来没关系；可它一旦在滑动中触发，就是一次整库重算。
+                if self.isUserInteracting {
+                    wait = max(wait, self.userInteractingUntil - now + 0.2)
+                }
                 if wait > 0 {
                     self.scheduleZoneFillRefresh(after: wait)
                     return
@@ -582,7 +641,10 @@ final class AppStore: ObservableObject {
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.filterDirty = true
-                self.filterCacheDict.removeAll(keepingCapacity: true)
+                // 4.484：不再把 40 份区列表全扔掉（见 `dedupeRev` 的注释）。
+                // 身份键刚换成完整版 → 抬一版去重版本号，旧列表自然 miss，
+                // 但手指不动的时候才真的重算；划着的时候先用旧的垫着。
+                self.dedupeRev &+= 1
                 // 4.415：分类条上的数字也要跟着重算一遍 —— 表没建全那会儿
                 // `zoneMask` 一律返回 0（不再在主线程现算十四条判定），
                 // 不在这里清掉的话，那一排数字会一直停在 0 直到下次片单变化。
@@ -2172,7 +2234,9 @@ final class AppStore: ObservableObject {
         if owner.isEmpty { owner = item.id }
         guard !owner.isEmpty else { return true }
         if let cur = coverURLLease[u] { return cur == owner }
-        if coverURLLease.count > 30_000 { coverURLLease.removeAll(keepingCapacity: true) }
+        // 4.484：真机两万五千条，30k 太紧（一满就把「这张图给了谁」的租约清掉）。
+        // 清掉之后同一张图会被租给另一部片 —— 那就是「两张卡长得一模一样」。
+        if coverURLLease.count > 120_000 { coverURLLease.removeAll(keepingCapacity: true) }
         coverURLLease[u] = owner
         return true
     }
@@ -2402,6 +2466,24 @@ final class AppStore: ObservableObject {
            CFAbsoluteTimeGetCurrent() - emptyCacheAt < 2.0 {
             return filterCache
         }
+        // 4.484：**手指还在动，就不在这时候整库重算。**
+        //
+        // 走到这儿说明这一组的缓存没命中（位表版本 / 片库版本 / 补位 / 补图 动过）。
+        // 以前无条件当场算 —— 真机两万五千条是 0.3~1.2 秒压在主观程上，
+        // 而这类失效在开机后那几分钟里是**连着来**的（补位一轮一轮、截帧一张一张），
+        // 于是每个区都卡。用户的原话「切区之后手划几分钟不动」就是这条链。
+        //
+        // 现在：先把他这个区上一次那份直接给他（内容旧一点，但滑得动），
+        // 松手之后下一次取数再算新的。没有旧的那份就先空着 —— 空着也就一瞬，
+        // 比把界面按住一秒强。
+        if isUserInteracting {
+            // 松手之后得有人把这一屏叫醒，不然会一直停在这份旧列表上
+            scheduleDeferredRefresh()
+            let zoneKey = "\(section.rawValue)|\(category.rawValue)"
+            if let old = zoneFallback[zoneKey] { return old }
+            if !filterCache.isEmpty { return filterCache }
+            return []
+        }
         let tCompute = CFAbsoluteTimeGetCurrent()
         let list = computeFiltered()
         // 4.455：记一笔「整库重算花了多久」——下一份诊断里能看到这一趟到底算了几次。
@@ -2413,8 +2495,28 @@ final class AppStore: ObservableObject {
         filterCacheSig = sig
         // 缓存留 40 份：14 个专区 × 画质/厂牌几种组合，以前只留 10 份，
         // 翻两下就被清空 —— 切回去又得整库重筛一遍，这就是「切回来还是卡」。
-        if filterCacheDict.count >= 40 { filterCacheDict.removeAll(keepingCapacity: true) }
+        //
+        // 4.484：**满了只淘汰最老的几份，绝不整表清空。**
+        // 以前是 `>= 40 → removeAll`：真机上两万五千条，切到第 41 个组合时
+        // 把之前 40 份全扔掉，接下来每进一个区都要重新整库筛 + 去重 + 排序（0.3~1.2 秒），
+        // 用户看到的就是「越用越卡，切哪个区都卡」。
+        let curVer = "m\(VideoItem.maskGeneration)|r\(CloudLibrary.shared.dataRevision)"
+        if filterCacheDict.count >= 40 {
+            // 先把「不是这一版位表 / 这一版片库」算出来的清掉 —— 它们永远不会再命中
+            let stale = filterCacheDict.keys.filter { !$0.hasSuffix(curVer) }
+            for k in stale { filterCacheDict.removeValue(forKey: k) }
+            filterCacheOrder.removeAll { filterCacheDict[$0] == nil }
+            // 还满就按插入顺序淘汰最老的，当前这一组保住
+            while filterCacheDict.count >= 40, let oldest = filterCacheOrder.first {
+                filterCacheOrder.removeFirst()
+                if oldest != sig { filterCacheDict.removeValue(forKey: oldest) }
+            }
+        }
         filterCacheDict[sig] = list
+        filterCacheOrder.removeAll { $0 == sig }
+        filterCacheOrder.append(sig)
+        // 给「手指还在动」那条路留一份占位用的
+        zoneFallback["\(section.rawValue)|\(category.rawValue)"] = list
         if list.isEmpty { emptyCacheAt = CFAbsoluteTimeGetCurrent() }
         // 签名便宜，用来判断主屏要不要重新排队补封面
         listSignature = "\(section.rawValue)|\(category.rawValue)|\(quality.rawValue)|\(studio)|\(actress)|\(appliedQuery.count)|\(list.count)"
@@ -2848,10 +2950,12 @@ final class AppStore: ObservableObject {
         hay += " " + item.actressAll.joined(separator: " ").lowercased()
         if !item.code.isEmpty { hay += " " + JavCode.matchKey(item.code).lowercased() }
         let made = SearchHay(hay: hay, flat: hay.filter { $0.isLetter || $0.isNumber })
-        // 片单一般一万条以内，一条两百来个字符，整体几 MB 封顶；
-        // 真超了就整体丢掉重来，绝不无限涨
-        if searchHayCache.count > 14_000 { searchHayCache.removeAll(keepingCapacity: true) }
-        searchHayCache[item.id] = made
+        // 4.484：**上限必须大过用户那台机器的片库。**
+        // 用户库两万三千多条，以前的 14000 等于「搜到一半就把表清空」——
+        // 清空之后每一次按键都要给整库重新拼串（几百万次字符操作，全在主线程上），
+        // 表现就是「一搜索就卡住、输了半天没反应」。
+        // 现在按库的规模留足（八万条 ≈ 十几 MB），到顶只停止收新的，绝不整表清空。
+        if searchHayCache.count < 80_000 { searchHayCache[item.id] = made }
         return made
     }
 
@@ -2917,8 +3021,10 @@ final class AppStore: ObservableObject {
     private func zoneFilmKey(_ it: VideoItem) -> String {
         if let k = zoneFilmKeyCache[it.id] { return k }
         let k = SophiaVault.nameKey(it)
-        if zoneFilmKeyCache.count > 20_000 { zoneFilmKeyCache.removeAll(keepingCapacity: true) }
-        zoneFilmKeyCache[it.id] = k
+        // 4.484：同上 —— 2 万条的上限比用户库还小，一满就整表清空，
+        // 于是「欧美TVB / 欧美大厂」这些区每切一次都把整库的片名重新规范化一遍。
+        // 现在到顶只停收新的，老的照用。
+        if zoneFilmKeyCache.count < 80_000 { zoneFilmKeyCache[it.id] = k }
         return k
     }
 
@@ -3671,7 +3777,15 @@ final class AppStore: ObservableObject {
         catCountMaskGen = gen
         catCountCache.removeAll(keepingCapacity: true)
         zeroVerified.removeAll(keepingCapacity: true)
-        filterCacheDict.removeAll(keepingCapacity: true)
+        // 4.484：**这里不再 `filterCacheDict.removeAll()`。**
+        //
+        // 位表版本一变（开机建表、补位一轮、目录镜像对齐 —— 一次启动里几十次），
+        // 以前就把 40 份区列表全扔掉。真机两万五千条，接下来每进一个区都要
+        // 重新整库筛 + 去重 + 排序，一次 0.3~1.2 秒 —— 这就是「全区都卡」的主干。
+        //
+        // 其实不用清：`filterSignature()` 里本来就带着 `m\(maskGeneration)`，
+        // 旧版本算出来的那份**自然就 miss 了**。清空只是把「本来还能拿出来先垫一屏」
+        // 的那几份也一起扔了，纯亏。现在留着它们当占位，新的算完再换。
         filterDirty = true
         barListVersion += 1
         return true

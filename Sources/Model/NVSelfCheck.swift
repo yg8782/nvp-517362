@@ -287,12 +287,18 @@ final class NVSelfCheck: ObservableObject {
         NVSelfCheckProbe.shared.setPhase("开量")
         NVSelfCheckProbe.shared.setMeasuring(true)
         startWatch()
+        // 4.484：帧级探针跟主线程探针一起开。主线程探针只抓 ≥300ms 的「冻住」，
+        // 用户说的「划一下顿一下」它一条都记不上 —— 那一档现在由帧探针来量。
+        NVFrameProbe.shared.reset()
+        NVFrameProbe.shared.start()
 
         // 每个区进去之后等一下，让界面把这一屏真的画出来（卡顿就是这么抓到的）
-        let cats: [VaultCategory] = [.magnet, .jasna, .ltx, .missav,
-                                     .kakaSub, .eutvb, .eutvbPack,
-                                     .xxxclub, .melissa, .jessi, .sophia,
-                                     .ltxLadaPack, .local, .cloud115]
+        //
+        // 4.484：**全区**。—— 以前这里写死 14 个区，用户说的「全区都卡」
+        // 里有一半（欧美大厂 / 欧美4K / 女优五格 / 国产 / 115 那几个子区）
+        // 压根没被量过，报告上当然一切正常。现在直接走 `allCases`：
+        // 以后再加区也自动进自检，不用再回来改这个数组。
+        let cats: [VaultCategory] = VaultCategory.allCases
 
         // 4.460：等下一区这 500ms 到底等了多久 —— 上一份报告里 27 秒的卡顿就挂在这个名字下，
         // 可这段代码只有一句 sleep。把「实际等了多久」单独量出来写进报告：
@@ -332,11 +338,20 @@ final class NVSelfCheck: ObservableObject {
             // 卡顿探针记下来的这一刻在哪个区：报告里「2845ms@4.6s」这种
             // 光看秒数根本不知道是谁按住的，带上区名才有用。
             NVStallWatcher.shared.currentZone = cat.title
+            NVFrameProbe.shared.beginZone(cat.title)
             NVStage.enter("切区 \(cat.title)")
             let t0 = CFAbsoluteTimeGetCurrent()
             store.category = cat
             var list = store.visibleList
             let buildMS = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+
+            // 4.484：**切过去之后那半秒的帧间隔，才是用户手上的「卡」。**
+            // 上面那个 buildMS 只量「算列表」这一步；可用户是按下去之后一整段
+            // （列表算完 → 首屏几十张卡建出来 → 封面地址各问一遍 → 首帧画上屏）
+            // 全挤在这半秒里。这一段里掉帧，人就有感觉。
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            let fstat = NVFrameProbe.shared.summary(zone: cat.title)
+            NVFrameProbe.shared.endZone()
 
             // 几个专区是**独立页面**（磁力库 / XXXClub 片墙 / 索菲娅），
             // 不在主片单里筛 —— 上一轮报告把它们记成 0 条，等于没测。
@@ -572,6 +587,11 @@ final class NVSelfCheck: ObservableObject {
                           "known": total,
                           "buildMs": Int(buildMS.rounded()),
                           "countMs": Int(countMS.rounded()),
+                          "frames": fstat.frames,
+                          "hitch50": fstat.hitch50,
+                          "hitch100": fstat.hitch100,
+                          "hitch250": fstat.hitch250,
+                          "frameWorst": Int(fstat.worst.rounded()),
                           "coverURL": withURL,
                           "coverNil": nilURL,
                           "geoMs": geoMS,
@@ -593,13 +613,18 @@ final class NVSelfCheck: ObservableObject {
                 if !logged { zeroWhy += "（先在「设置 → 115 网盘」扫码登录，再扫盘）" }
                 else if nodeCount == 0 { zeroWhy += "（登录了但还没扫到东西：挂载页勾目录 → 扫描本机网盘）" }
             }
+            // 4.484：帧级那三个数放进每一行 —— 这是用户体感最贴的一条，
+            // 以前报告里只有「列表 xxms」，看不出「算完了但画不出来」。
+            let frameText = fstat.frames == 0
+                ? "帧 未采到"
+                : "帧 \(fstat.frames) · 顿>50ms \(fstat.hitch50) · >100ms \(fstat.hitch100) · 最长 \(Int(fstat.worst.rounded()))ms"
             if standalone {
-                lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms\(zeroWhy)")
+                lines.append("\(cat.title)：\(shownCount) 条（独立页面 · 不走主片单）\(pageNote.isEmpty ? "" : " · \(pageNote)") · 列表 \(Int(buildMS.rounded()))ms · \(frameText)\(zeroWhy)")
             } else {
                 let worst = coverMS > 800
                     ? " · 单张最贵 \(Int(coverWorstMS.rounded()))ms（\(coverWorstName)）"
                     : ""
-                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms · 几何 \(geoMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)\(zeroWhy)")
+                lines.append("\(cat.title)：\(shownCount) 条\(pageNote.isEmpty ? "" : "（\(pageNote)）") · 列表 \(Int(buildMS.rounded()))ms · \(frameText) · 计数 \(Int(countMS.rounded()))ms · 封面地址 \(withURL)/\(withURL + nilURL)（\(coverMS)ms · 几何 \(geoMS)ms\(worst)）\(NVPerf.line.isEmpty ? "" : " · " + NVPerf.line)\(zeroWhy)")
             }
             // 每跑完一个区就落一次盘：后面哪怕卡住 / 挂掉，至少前半截数据是能拿走的。
             // 上一版是全跑完才写，一卡就是「一份报告都没有」，什么都查不了。
@@ -641,6 +666,10 @@ final class NVSelfCheck: ObservableObject {
 
         try? await Task.sleep(nanoseconds: 400_000_000)
         stopWatch()
+        // 4.484：帧探针最后再量 400ms 才收 —— 压测那一段的掉帧也要算进总数。
+        NVFrameProbe.shared.endZone()
+        // 探针不停：它在 Release 里是常驻的（开机就起，给真机诊断用），
+        // 这里停掉的话，用户装完这一版点「诊断这一区」就什么都看不到。
         NVStage.reset()
 
         // 汇总
@@ -736,6 +765,40 @@ final class NVSelfCheck: ObservableObject {
         out += "\n【主因判断】\n" + verdict.joined(separator: "\n") + "\n"
         out += "\n【主线程卡顿】\(stalls.count) 次 > 300ms\n  \(stallText)\n"
         if let fg = Self.foregroundNote() { out += "  \(fg)\n" }
+
+        // 4.484：**帧级卡顿（用户真正感觉得到的那一档）**
+        // 上面那行只统计 ≥300ms 的「冻住」。手感上的卡是 50~100ms 的掉帧，
+        // 它在这里。每一区按「切过去之后那半秒」的帧间隔算，一屏 24 帧左右。
+        let fp = NVFrameProbe.shared
+        out += "\n【帧级卡顿】\(fp.line())\n"
+        var worstZone = ""
+        var worstZoneHitch = 0
+        var worstZoneRate = 0.0
+        var zonesWithHitch = 0
+        for z in zones {
+            guard let title = z["title"] as? String,
+                  let frames = z["frames"] as? Int, frames >= 8 else { continue }
+            let h50 = z["hitch50"] as? Int ?? 0
+            let h100 = z["hitch100"] as? Int ?? 0
+            let worst = z["frameWorst"] as? Int ?? 0
+            let rate = Double(h50) / Double(frames) * 100
+            if h50 > 0 { zonesWithHitch += 1 }
+            if h100 > worstZoneHitch || (h100 == worstZoneHitch && rate > worstZoneRate) {
+                worstZoneHitch = h100
+                worstZoneRate = rate
+                worstZone = title
+            }
+            if h50 >= 2 || h100 >= 1 {
+                out += String(format: "  %@：帧 %d · 顿>50ms %d（%.0f%%）· >100ms %d · 最长 %dms\n",
+                              title, frames, h50, rate, h100, worst)
+            }
+        }
+        if worstZone.isEmpty {
+            out += "  各区都没出现明显掉帧\n"
+        } else {
+            out += "  最顿的是 \(worstZone)（>100ms \(worstZoneHitch) 次）；有明显掉帧的区 \(zonesWithHitch)/\(zones.count) 个\n"
+        }
+
         // 4.462：最慢那一次，把卡之前那几步按时刻列出来。
         // 「最后进入的阶段」会说谎（名字设上去以后没人换回，后面所有卡都算在它头上），
         // 一列时间线就露馅：卡了 29 秒，可前一条打点和它的间隔只有几百毫秒。
@@ -872,6 +935,7 @@ final class NVSelfCheck: ObservableObject {
                                     "background": $0.background] as [String: Any] },
             "zones": zones,
             "verdict": verdict,
+            "frameProbe": NVFrameProbe.shared.dict(),
             "geometry": geoDict,
             "mask": ["rows": mask.rows, "total": store.items.count,
                      "finished": mask.finished, "hasCatalog": mask.hasCatalog],
@@ -1529,11 +1593,23 @@ extension NVSelfCheck {
 
         var rows: [(name: String, ms: Double, stall: Double)] = []
         rows.append(probe("灌片单") { store.items = list })
-        for cat in [VaultCategory.eutvb, .jasna, .cloud115, .kakaSub, .missav] {
+        // 4.484：**全区、且在真实规模上。**
+        // 以前这里只按 5 个区（欧美TVB / Jasna / 115 库 / 卡卡 / MissAV），
+        // 用户说的「全区都卡」里剩下的二十几个区在 2.4 万条上压根没被试过。
+        // 现在走 allCases：每个区在整库规模下切一次，同时量「墙钟 / 主线程卡 / 掉帧」。
+        var frameRows: [(name: String, stat: NVFrameProbe.Stat)] = []
+        NVFrameProbe.shared.beginZone("压测")
+        for cat in VaultCategory.allCases {
+            NVFrameProbe.shared.beginZone("压测·\(cat.title)")
             rows.append(probe("切区·\(cat.title)") {
                 store.category = cat
                 _ = store.visibleList
             })
+            // 切过去之后让界面真画一屏：掉帧只在这一段里看得出来
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            frameRows.append((name: cat.title,
+                              stat: NVFrameProbe.shared.summary(zone: "压测·\(cat.title)")))
+            NVFrameProbe.shared.endZone()
         }
         rows.append(probe("分类条计数") {
             for c in VaultCategory.allCases { _ = store.count(for: c) }
@@ -1585,6 +1661,28 @@ extension NVSelfCheck {
         out.append(worstStall < 500
                    ? "    判定：通过（主线程最长一次卡顿 \(Int(worstStall.rounded()))ms < 500ms）"
                    : "    判定：**不通过**（主线程最长一次卡顿 \(Int(worstStall.rounded()))ms ≥ 500ms，这版不能发）")
+
+        // 4.484：**帧级判定。** 主线程只要没被按住 300ms，上面那条永远「通过」——
+        // 可用户手上是「划一下顿一下」。这里按 50~100ms 的掉帧判：
+        // 一个区在整库规模下切过去，掉帧 >100ms 超过 1 次就算这个区「能感觉到卡」。
+        let frZones = frameRows.filter { $0.stat.frames >= 6 }
+        let frWorst100 = frZones.map { $0.stat.hitch100 }.max() ?? 0
+        let frBadZones = frZones.filter { $0.stat.hitch100 > 1 }
+        if let fw = frZones.max(by: { $0.stat.worst < $1.stat.worst }) {
+            out.append("    帧级：全区 \(frZones.count) 个 · 明显掉帧（>100ms）的区 \(frBadZones.count) 个"
+                       + " · 最顿 \(fw.name)（帧 \(fw.stat.frames) · >50ms \(fw.stat.hitch50)"
+                       + " · >100ms \(fw.stat.hitch100) · 最长 \(Int(fw.stat.worst.rounded()))ms）")
+            for z in frBadZones.sorted(by: { $0.stat.hitch100 > $1.stat.hitch100 }).prefix(8) {
+                out.append("      \(z.name)：帧 \(z.stat.frames) · >50ms \(z.stat.hitch50)"
+                           + " · >100ms \(z.stat.hitch100) · 最长 \(Int(z.stat.worst.rounded()))ms")
+            }
+        }
+        out.append(frWorst100 <= 1
+                   ? "    帧级判定：通过（任一分区 >100ms 掉帧最多 \(frWorst100) 次）"
+                   : "    帧级判定：**不通过**（有分区 >100ms 掉帧 \(frWorst100) 次，手感上就是「卡」）")
+        out.append((worstStall < 500 && frWorst100 <= 1)
+                   ? "    总判定：通过"
+                   : "    总判定：**不通过**")
         _ = worst
 
         // 收回现场：压测灌进去的两万四千条不能留在全局状态里（位图表、facts、厂牌缓存、

@@ -876,7 +876,7 @@ final class CoverStore: ObservableObject {
         if let memo { return memo }
         let v = prefersVendorPoster(it)
         vendorPosterMemoLock.lock()
-        if vendorPosterMemo.count > 40_000 { vendorPosterMemo.removeAll(keepingCapacity: true) }
+        if vendorPosterMemo.count > 120_000 { vendorPosterMemo.removeAll(keepingCapacity: true) }
         vendorPosterMemo[key] = v
         vendorPosterMemoLock.unlock()
         return v

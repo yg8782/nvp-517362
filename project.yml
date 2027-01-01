@@ -34,6 +34,7 @@ targets:
       - path: Sources/Model/CloudLibrary.swift
       - path: Sources/Model/JavCode.swift
       - path: Sources/Model/NVTrace.swift
+      - path: Sources/Model/NVFrameProbe.swift
       - path: Sources/Model/NVSelfCheck.swift
       - path: Sources/Model/NVDiag.swift
       - path: Sources/Model/NVSelfCheckProbe.swift
@@ -204,8 +205,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nightvault.player
         PRODUCT_NAME: NightVault
-        MARKETING_VERSION: "4.483.0"
-        CURRENT_PROJECT_VERSION: "551"
+        MARKETING_VERSION: "4.484.0"
+        CURRENT_PROJECT_VERSION: "552"
         INFOPLIST_FILE: Resources/Info.plist
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "2"

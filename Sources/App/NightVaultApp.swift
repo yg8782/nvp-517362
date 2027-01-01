@@ -24,6 +24,14 @@ struct NightVaultApp: App {
     init() {
         // 闪退兜底：崩溃那一刻把信号 / 异常也写进留痕（原来只会停在最后一步，分不清是哪一种死法）
         NVTrace.installCrashCapture()
+        // 4.484：**帧级卡顿从开机起就一直记着。**
+        //
+        // 以前只有「主线程被按住 ≥300ms」这一档会被记下来，而用户嘴里的卡是
+        // 50~100ms 的掉帧 —— 那个数在真机上从来没被采过，报告自然一切正常。
+        // 这里开一条 CADisplayLink 常驻：每帧只做一个减法 + 两次比较，
+        // 按区记账（换区时 `AppStore.category` 会切桶）。用户下次点「诊断这一区」，
+        // 报告里就会出现「这一区 顿>50ms N 次 · 最长 Xms」，不用再靠猜。
+        NVFrameProbe.shared.start()
         // 「只留本地」的联网闸门先装上：这是个 URLProtocol，装晚了
         // 那些静态会话（封面、图床、115）已经建好，就漏了。
         LocalOnlyMode.bootstrap()

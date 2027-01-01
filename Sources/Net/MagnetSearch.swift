@@ -148,7 +148,7 @@ enum MagnetParse {
         studioMemoLock.unlock()
         let v = studioLeadingUncached(title)
         studioMemoLock.lock()
-        if studioMemo.count > 30000 { studioMemo.removeAll(keepingCapacity: true) }
+        if studioMemo.count > 80000 { studioMemo.removeAll(keepingCapacity: true) }
         studioMemo[title] = v
         studioMemoLock.unlock()
         return v
@@ -310,7 +310,7 @@ enum MagnetParse {
         dateMemoLock.unlock()
         let v = dateUncached(text)
         dateMemoLock.lock()
-        if dateMemo.count > 30000 { dateMemo.removeAll(keepingCapacity: true) }
+        if dateMemo.count > 80000 { dateMemo.removeAll(keepingCapacity: true) }
         dateMemo[text] = v
         dateMemoLock.unlock()
         return v

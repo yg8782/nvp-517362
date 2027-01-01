@@ -321,7 +321,9 @@ enum CoverMirror {
 
     static func remember(mirror: URL, original: URL) {
         originalsLock.lock(); defer { originalsLock.unlock() }
-        if originals.count > 4000 { originals.removeAll(keepingCapacity: true) }
+        // 4.484：真机两万五千条，4000 太小 —— 一到上限整张「官网原图」表清空，
+        // 之后每张卡都要重新走一遍官图判定（切区时最明显）。
+        if originals.count > 40_000 { originals.removeAll(keepingCapacity: true) }
         originals[mirror.absoluteString] = original
     }
 

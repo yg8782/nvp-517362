@@ -23,8 +23,8 @@ concurrency:
 jobs:
   simcheck:
     name: 模拟器跑一遍
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: macos-15-intel
+    timeout-minutes: 70
     steps:
       - name: 拉取源码
         uses: actions/checkout@v4
@@ -269,7 +269,8 @@ jobs:
           # 紧接着新一轮又把它覆盖成「进行中」——最后收到的是一份空报告，
           # 断言就误报成「所有专区都是 0 条」（424 云端那次就是这么错的）。
           rm -f "$DATA2/Documents/nv-selfcheck.json" "$DATA2/Documents/nv-selfcheck-progress.json"
-          for i in $(seq 1 45); do
+          # 4.484：自检从 14 个区扩到**全区**（33 个），跑得更久，等待窗口同步放宽。
+          for i in $(seq 1 90); do
             # 注意：自检一开跑就会先落一份「进行中」的（"partial": true），
             # 那不是跑完。要看它变成完整报告（不含 partial）才收，
             # 否则会拿一份空报告去断言，误判成「所有专区都是 0 条」。
@@ -385,6 +386,30 @@ jobs:
               raise SystemExit("FAILED: LTXDA 排序/去重断言没过 "
                                + str(o)
                                + " —— 新片又会沉到几百张卡之后")
+
+          # 4.484：**全区覆盖。**
+          # 用户报的是「全区都卡」，可自检以前只跑 14 个区，剩下二十来个
+          # （欧美大厂 / 欧美4K / 女优五格 / 国产 / 115 那几个子区）从来没被量过 ——
+          # 报告当然一直「通过」。现在必须每一区都进过、都有数。
+          if len(zones) < 30:
+              raise SystemExit("FAILED: 只跑了 %d 个区 —— 全区分区自检没覆盖到" % len(zones))
+          noframes = [z["title"] for z in zones if (z.get("frames") or 0) < 6]
+          print("分区数:", len(zones), "· 帧没采到的区:", noframes)
+          if noframes:
+              raise SystemExit("FAILED: 这些区没采到帧数据（切过去界面没画出来？）" + str(noframes))
+
+          # 4.484：**帧级判定。**
+          # 主线程「≥300ms 卡顿」= 0 也可能照样顿：用户说的是 50~100ms 的掉帧。
+          # 这里按每区「切过去之后那半秒」的掉帧判，超了就不许出包。
+          fp = d.get("frameProbe") or {}
+          print("帧探针合计:", fp)
+          worst100 = max([(z.get("hitch100") or 0) for z in zones], default=0)
+          worst250 = max([(z.get("hitch250") or 0) for z in zones], default=0)
+          bad = [(z["title"], z.get("hitch50"), z.get("hitch100"), z.get("frameWorst"))
+                 for z in zones if (z.get("hitch100") or 0) > 3 or (z.get("hitch250") or 0) > 0]
+          print("分区帧级：>100ms 最多", worst100, "次 · >250ms 最多", worst250, "次")
+          if bad:
+              raise SystemExit("FAILED: 有分区明显掉帧 " + str(bad))
           PY
           grep -iE "crash|fatal|exception|Terminating" simcheck/app.log | head -40 || true
           xcrun simctl listapps "$UDID" | grep -A 3 nightvault || true
